@@ -20,10 +20,11 @@ const (
 	defaultQueryLimit  = 25
 	maxQueryLimit      = 200
 	defaultMaxOutBytes = 256 * 1024
-	pruneEveryNInserts = 100
-	asyncQueueCap      = 1024
-	asyncMaxBatch      = 128
-	asyncCoalesceWait  = 1500 * time.Microsecond
+	pruneEveryNInserts = 500
+	asyncQueueCap      = 2048
+	asyncMaxBatch      = 256
+	asyncCoalesceWait  = 4 * time.Millisecond
+	maxCachedStmts     = 32
 )
 
 // SessionRecord captures metadata for an AI client session.
@@ -91,16 +92,18 @@ type Store struct {
 	cfg             config.HistoryConfig
 	scrubFn         func(string) string
 	inserts         int64
-	totalSessions   int64
-	totalEntries    int64
-	errorEntries    int64
-	elevatedCount   int64
-	dbBytes         int64
-	dbStatAt        time.Time
+	totalSessions   atomic.Int64
+	totalEntries    atomic.Int64
+	errorEntries    atomic.Int64
+	elevatedCount   atomic.Int64
+	dbBytes         atomic.Int64
+	dbStatAtNs      atomic.Int64
+	statRefreshing  atomic.Bool
 	stmtInsertEntry *sql.Stmt
 	stmtBumpSession *sql.Stmt
 	stmtSearchFTS   *sql.Stmt
 	stmtReadEntry   *sql.Stmt
+	queryStmts      map[string]*sql.Stmt
 	writeCh         chan asyncWriteItem
 	writerDone      chan struct{}
 	pendingWrites   atomic.Int64
@@ -119,7 +122,7 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create history dir: %w", err)
 	}
-	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)&_pragma=mmap_size(67108864)"
+	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(2000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)&_pragma=mmap_size(67108864)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open history db: %w", err)
@@ -134,10 +137,11 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 		cfg.MaxOutputStoreBytes = defaultMaxOutBytes
 	}
 	s := &Store{
-		db:      db,
-		dbPath:  dbPath,
-		cfg:     cfg,
-		scrubFn: scrubFn,
+		db:         db,
+		dbPath:     dbPath,
+		cfg:        cfg,
+		scrubFn:    scrubFn,
+		queryStmts: make(map[string]*sql.Stmt, 8),
 	}
 	if err := s.prepareStatements(); err != nil {
 		_ = s.Close()
@@ -154,12 +158,17 @@ func (s *Store) refreshCountersLocked() {
 	if s.db == nil {
 		return
 	}
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&s.totalSessions)
+	var sessions, entries, errs, elev int64
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessions)
 	_ = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(is_error), 0), COALESCE(SUM(elevated), 0) FROM entries`).
-		Scan(&s.totalEntries, &s.errorEntries, &s.elevatedCount)
+		Scan(&entries, &errs, &elev)
+	s.totalSessions.Store(sessions)
+	s.totalEntries.Store(entries)
+	s.errorEntries.Store(errs)
+	s.elevatedCount.Store(elev)
 	if info, err := os.Stat(s.dbPath); err == nil {
-		s.dbBytes = info.Size()
-		s.dbStatAt = time.Now()
+		s.dbBytes.Store(info.Size())
+		s.dbStatAtNs.Store(time.Now().UnixNano())
 	}
 }
 
@@ -225,18 +234,28 @@ func (s *Store) Close() error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, st := range []*sql.Stmt{s.stmtInsertEntry, s.stmtBumpSession, s.stmtSearchFTS, s.stmtReadEntry} {
-		if st != nil {
-			_ = st.Close()
-		}
-	}
-	s.stmtInsertEntry, s.stmtBumpSession, s.stmtSearchFTS, s.stmtReadEntry = nil, nil, nil, nil
+	s.closeStatementsLocked()
 	if s.db == nil {
 		return nil
 	}
 	err := s.db.Close()
 	s.db = nil
 	return err
+}
+
+func (s *Store) closeStatementsLocked() {
+	for _, st := range []*sql.Stmt{s.stmtInsertEntry, s.stmtBumpSession, s.stmtSearchFTS, s.stmtReadEntry} {
+		if st != nil {
+			_ = st.Close()
+		}
+	}
+	for k, st := range s.queryStmts {
+		if st != nil {
+			_ = st.Close()
+		}
+		delete(s.queryStmts, k)
+	}
+	s.stmtInsertEntry, s.stmtBumpSession, s.stmtSearchFTS, s.stmtReadEntry = nil, nil, nil, nil
 }
 
 // RecordCallAsync queues a tool execution for micro-batched SQLite WAL commit without
@@ -414,15 +433,17 @@ func (s *Store) execBatchTxLocked(batch []EntryRecord) error {
 }
 
 func (s *Store) bumpEntryCountersLocked(isErr, elevated, hasSession bool) {
-	s.totalEntries++
+	s.totalEntries.Add(1)
 	if isErr {
-		s.errorEntries++
+		s.errorEntries.Add(1)
 	}
 	if elevated {
-		s.elevatedCount++
+		s.elevatedCount.Add(1)
 	}
-	if s.totalSessions == 0 && hasSession && s.db != nil {
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&s.totalSessions)
+	if s.totalSessions.Load() == 0 && hasSession && s.db != nil {
+		var n int64
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&n)
+		s.totalSessions.Store(n)
 	}
 }
 
@@ -554,7 +575,9 @@ func (s *Store) UpsertSession(rec SessionRecord) error {
 			last_seen_at = excluded.last_seen_at
 	`, rec.SessionID, rec.ClientName, rec.ClientVersion, rec.Hostname, rec.InitialCWD, now, now)
 	if err == nil {
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&s.totalSessions)
+		var n int64
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&n)
+		s.totalSessions.Store(n)
 	}
 	return err
 }
@@ -637,7 +660,7 @@ func (s *Store) pruneLocked() {
 			}
 		}
 	}
-	if s.cfg.MaxEntries > 0 && s.totalEntries > int64(s.cfg.MaxEntries) {
+	if s.cfg.MaxEntries > 0 && s.totalEntries.Load() > int64(s.cfg.MaxEntries) {
 		if res, err := s.db.Exec(`
 			DELETE FROM entries WHERE id <= (
 				SELECT id FROM entries ORDER BY id DESC LIMIT 1 OFFSET ?
@@ -697,12 +720,25 @@ func (s *Store) Recent(sessionID, toolName, target string, limit int) ([]EntrySu
 	if s.db == nil {
 		return []EntrySummary{}, nil
 	}
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.queryCachedLocked(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEntrySummaries(rows)
+	return scanEntrySummaries(rows, limit)
+}
+
+func (s *Store) queryCachedLocked(query string, args ...any) (*sql.Rows, error) {
+	if st, ok := s.queryStmts[query]; ok {
+		return st.Query(args...)
+	}
+	if len(s.queryStmts) < maxCachedStmts {
+		if st, err := s.db.Prepare(query); err == nil {
+			s.queryStmts[query] = st
+			return st.Query(args...)
+		}
+	}
+	return s.db.Query(query, args...)
 }
 
 func buildRecentQuery(sessionID, toolName, target string, limit int) (string, []any) {
@@ -750,7 +786,7 @@ func (s *Store) Search(rawQuery string, limit int) ([]EntrySummary, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEntrySummaries(rows)
+	return scanEntrySummaries(rows, limit)
 }
 
 // ReadEntry returns the complete stored record for a specific entry ID.
@@ -775,27 +811,27 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 	return r, nil
 }
 
-// Stats returns O(1) aggregate history metrics without blocking on WAL flushes or table scans.
+// Stats returns O(1) lock-free aggregate history metrics without blocking on SQLite commits or queries.
 func (s *Store) Stats() Stats {
 	if s == nil {
 		return Stats{Enabled: false}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if time.Since(s.dbStatAt) > 2*time.Second {
+	nowNs := time.Now().UnixNano()
+	if nowNs-s.dbStatAtNs.Load() > int64(2*time.Second) && s.statRefreshing.CompareAndSwap(false, true) {
 		if info, err := os.Stat(s.dbPath); err == nil {
-			s.dbBytes = info.Size()
-			s.dbStatAt = time.Now()
+			s.dbBytes.Store(info.Size())
+			s.dbStatAtNs.Store(nowNs)
 		}
+		s.statRefreshing.Store(false)
 	}
 	return Stats{
 		Enabled:       true,
 		DBPath:        s.dbPath,
-		TotalSessions: s.totalSessions,
-		TotalEntries:  s.totalEntries,
-		ErrorEntries:  s.errorEntries,
-		ElevatedCount: s.elevatedCount,
-		DBBytes:       s.dbBytes,
+		TotalSessions: s.totalSessions.Load(),
+		TotalEntries:  s.totalEntries.Load(),
+		ErrorEntries:  s.errorEntries.Load(),
+		ElevatedCount: s.elevatedCount.Load(),
+		DBBytes:       s.dbBytes.Load(),
 	}
 }
 
@@ -828,8 +864,8 @@ func stripFTSUnsafe(tok string) string {
 	return strings.TrimSpace(sb.String())
 }
 
-func scanEntrySummaries(rows *sql.Rows) ([]EntrySummary, error) {
-	out := make([]EntrySummary, 0, 16)
+func scanEntrySummaries(rows *sql.Rows, limit int) ([]EntrySummary, error) {
+	out := make([]EntrySummary, 0, min(max(limit, 16), 64))
 	for rows.Next() {
 		var r EntrySummary
 		var isErr, elev int

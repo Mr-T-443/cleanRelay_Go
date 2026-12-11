@@ -152,12 +152,12 @@ func (s *Store) SearchFiltered(rawQuery, sessionID, toolName, target string, err
 	if s.db == nil {
 		return []EntrySummary{}, nil
 	}
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.queryCachedLocked(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEntrySummaries(rows)
+	return scanEntrySummaries(rows, limit)
 }
 
 // RecentFiltered lists recent entries with optional session_id, tool_name, target, and errorsOnly filters.
@@ -173,12 +173,12 @@ func (s *Store) RecentFiltered(sessionID, toolName, target string, errorsOnly bo
 	if s.db == nil {
 		return []EntrySummary{}, nil
 	}
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.queryCachedLocked(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEntrySummaries(rows)
+	return scanEntrySummaries(rows, limit)
 }
 
 func buildFilteredSearchQuery(ftsExpr, sessionID, toolName, target string, errorsOnly bool, limit int) (string, []any) {
