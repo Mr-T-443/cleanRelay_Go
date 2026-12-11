@@ -254,7 +254,9 @@ type sessionEntry struct {
 	lastAIAt    time.Time
 	readPos     int
 	log         ringBuffer
+	emuMu       sync.Mutex
 	emu         *vt.SafeEmulator
+	altScreen   atomic.Bool
 	activityCh  chan struct{}
 	persistBuf  []byte
 	lastPersist time.Time
@@ -269,9 +271,7 @@ type sessionEntry struct {
 
 func (se *sessionEntry) Write(p []byte) (int, error) {
 	_, _ = se.log.Write(p)
-	if se.emu != nil {
-		_, _ = se.emu.Write(p)
-	}
+	se.writeEmulator(p)
 	se.mu.Lock()
 	if se.onOutput != nil {
 		if len(se.persistBuf)+len(p) <= 64*1024 {
@@ -658,9 +658,7 @@ func (m *Manager) Resize(id string, cols, rows int) error {
 	se.mu.Lock()
 	se.cols, se.rows = c, r
 	se.mu.Unlock()
-	if se.emu != nil {
-		se.emu.Resize(c, r)
-	}
+	se.resizeEmulator(c, r)
 	if se.resizer == nil {
 		return nil
 	}
@@ -1203,7 +1201,7 @@ func (m *Manager) drainNew(se *sessionEntry) (string, string) {
 func (se *sessionEntry) snapshot() SessionSnapshot {
 	se.mu.Lock()
 	defer se.mu.Unlock()
-	alt := se.emu != nil && se.emu.IsAltScreen()
+	alt := se.altScreen.Load()
 	lastAI := ""
 	if !se.lastAIAt.IsZero() {
 		lastAI = se.lastAIAt.Format("15:04:05")

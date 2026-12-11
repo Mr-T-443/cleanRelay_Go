@@ -159,14 +159,35 @@ func (se *sessionEntry) signalActivity() {
 	}
 }
 
+func (se *sessionEntry) writeEmulator(p []byte) {
+	se.emuMu.Lock()
+	if se.emu != nil {
+		_, _ = se.emu.Write(p)
+		se.altScreen.Store(se.emu.IsAltScreen())
+	}
+	se.emuMu.Unlock()
+}
+
+func (se *sessionEntry) resizeEmulator(c, r int) {
+	se.emuMu.Lock()
+	if se.emu != nil {
+		se.emu.Resize(c, r)
+	}
+	se.emuMu.Unlock()
+}
+
 func (se *sessionEntry) closeEmulator() {
+	se.emuMu.Lock()
 	if se.emu != nil {
 		_ = se.emu.Close()
 	}
+	se.emuMu.Unlock()
 }
 
 func (se *sessionEntry) snapshotLines() []string {
+	se.emuMu.Lock()
 	if se.emu == nil {
+		se.emuMu.Unlock()
 		return splitTrimmedLines(StripANSI(string(se.log.Snapshot())))
 	}
 	sb := se.emu.Scrollback()
@@ -176,18 +197,24 @@ func (se *sessionEntry) snapshotLines() []string {
 	for i := range sbLen {
 		out = append(out, strings.TrimRight(sb.Line(i).String(), " \t"))
 	}
+	se.emuMu.Unlock()
 	out = append(out, screenLines...)
 	return trimTrailingBlankLines(out)
 }
 
 func (se *sessionEntry) renderScreenText() (string, int, int, bool) {
+	se.emuMu.Lock()
 	if se.emu == nil {
+		se.emuMu.Unlock()
 		lines := splitTrimmedLines(StripANSI(se.log.Tail(8192)))
 		return strings.Join(lines, "\n"), 0, 0, false
 	}
-	lines := trimTrailingBlankLines(splitScreenLines(se.emu.String()))
+	raw := se.emu.String()
 	pos := se.emu.CursorPosition()
-	return strings.Join(lines, "\n"), pos.Y + 1, pos.X + 1, se.emu.IsAltScreen()
+	alt := se.emu.IsAltScreen()
+	se.emuMu.Unlock()
+	lines := trimTrailingBlankLines(splitScreenLines(raw))
+	return strings.Join(lines, "\n"), pos.Y + 1, pos.X + 1, alt
 }
 
 func splitScreenLines(raw string) []string {
