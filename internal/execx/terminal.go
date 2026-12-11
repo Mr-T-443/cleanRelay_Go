@@ -363,6 +363,9 @@ func (m *Manager) flushTranscriptChunk(se *sessionEntry, force bool) {
 	tp := m.termPersist
 	m.mu.RUnlock()
 	if tp == nil {
+		se.mu.Lock()
+		se.persistBuf = nil
+		se.mu.Unlock()
 		return
 	}
 	se.mu.Lock()

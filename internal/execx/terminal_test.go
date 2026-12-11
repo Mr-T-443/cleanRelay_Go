@@ -181,3 +181,19 @@ func assertExitNoticeAndRespawn(t *testing.T, ctx context.Context, mgr *Manager,
 		t.Fatalf("RespawnSession = (%+v, %v)", respawned, err)
 	}
 }
+
+func BenchmarkVTEmulatorWriteAndScreen(b *testing.B) {
+	se := &sessionEntry{
+		id: "bench-vt", kind: "pty", status: "running",
+		startedAt: time.Now(), log: ringBuffer{capBytes: 65536},
+	}
+	initTerminalEmulator(se, 120, 36)
+	defer se.closeEmulator()
+	payload := []byte("\x1b[32mbuilding target\x1b[0m 42%\r\x1b[32mbuilding target\x1b[0m 100%\r\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_, _ = se.Write(payload)
+		_, _, _, _ = se.renderScreenText()
+	}
+}

@@ -46,6 +46,8 @@ type benchSuite struct {
 	admin      string
 	inboxQueue *inbox.Queue
 	histStore  *history.Store
+	verMu      sync.RWMutex
+	cachedVer  string
 	cleanup    func()
 }
 
@@ -106,9 +108,11 @@ func main() {
 		{"mcp_batch_read_4x", suite.callMCPBatchRead},
 		{"mcp_search_literal", suite.callMCPSearch},
 		{"mcp_manage_status", suite.callMCPStatus},
+		{"mcp_write_ack", suite.callMCPWrite},
 		{"mcp_live_guidance_loop", suite.callLiveGuidanceRoundtrip},
 		{"webui_api_health", suite.callWebUIHealth},
 		{"webui_api_state", suite.callWebUIState},
+		{"webui_api_state_304", suite.callWebUIState304},
 		{"webui_api_logs_filter", suite.callWebUILogs},
 		{"webui_api_history_fts", suite.callWebUIHistorySearch},
 	}
@@ -287,6 +291,7 @@ var (
 	payloadBatch  = []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"paths":["sample.go","notes.md","sample.go","notes.md"]}}}`)
 	payloadSearch = []byte(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search","arguments":{"query":"hello"}}}`)
 	payloadStat   = []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"manage","arguments":{"op":"status"}}}`)
+	payloadWrite  = []byte(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"write","arguments":{"path":"scratch.txt","content":"bench line 1\nbench line 2\n"}}}`)
 )
 
 func (b *benchSuite) postMCP(client *http.Client, payload []byte) error {
@@ -313,6 +318,7 @@ func (b *benchSuite) callMCPRead(c *http.Client) error      { return b.postMCP(c
 func (b *benchSuite) callMCPBatchRead(c *http.Client) error { return b.postMCP(c, payloadBatch) }
 func (b *benchSuite) callMCPSearch(c *http.Client) error    { return b.postMCP(c, payloadSearch) }
 func (b *benchSuite) callMCPStatus(c *http.Client) error    { return b.postMCP(c, payloadStat) }
+func (b *benchSuite) callMCPWrite(c *http.Client) error     { return b.postMCP(c, payloadWrite) }
 
 func (b *benchSuite) callLiveGuidanceRoundtrip(c *http.Client) error {
 	body, _ := json.Marshal(map[string]string{"text": "keep checking edge cases", "category": "instruction", "priority": "normal"})
@@ -356,6 +362,51 @@ func (b *benchSuite) getAdminAPI(c *http.Client, path string) error {
 
 func (b *benchSuite) callWebUIHealth(c *http.Client) error { return b.getAdminAPI(c, "/api/health") }
 func (b *benchSuite) callWebUIState(c *http.Client) error  { return b.getAdminAPI(c, "/api/state") }
+func (b *benchSuite) callWebUIState304(c *http.Client) error {
+	ver := b.fetchStateVer(c)
+	req, err := http.NewRequest(http.MethodGet, b.server.URL+"/api/state?since_ver="+ver, nil)
+	if err != nil {
+		return err
+	}
+	req.Host = "127.0.0.1:9494"
+	req.Header.Set("X-Web2Pc-Admin", b.admin)
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotModified && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("/api/state?since_ver status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (b *benchSuite) fetchStateVer(c *http.Client) string {
+	b.verMu.RLock()
+	v := b.cachedVer
+	b.verMu.RUnlock()
+	if v != "" {
+		return v
+	}
+	req, err := http.NewRequest(http.MethodGet, b.server.URL+"/api/state", nil)
+	if err != nil {
+		return ""
+	}
+	req.Host = "127.0.0.1:9494"
+	req.Header.Set("X-Web2Pc-Admin", b.admin)
+	resp, err := c.Do(req)
+	if err != nil {
+		return ""
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	v = resp.Header.Get("X-State-Ver")
+	b.verMu.Lock()
+	b.cachedVer = v
+	b.verMu.Unlock()
+	return v
+}
 func (b *benchSuite) callWebUILogs(c *http.Client) error {
 	return b.getAdminAPI(c, "/api/logs?level=all&limit=50")
 }

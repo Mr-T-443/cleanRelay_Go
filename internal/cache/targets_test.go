@@ -71,3 +71,16 @@ func TestMultiRootLocalRefreshAndExcludeGlobs(t *testing.T) {
 		t.Fatalf("expected 2 indexed files (excluding *.tmp), got %d (roots=%+v)", stats.IndexedFiles, stats.Targets[0].Roots)
 	}
 }
+
+func BenchmarkCacheRemoteHit(b *testing.B) {
+	c := New(8, nil)
+	c.ConfigureRemoteTargets([]RemoteTargetConfig{{Target: "openwrt", Enabled: true, TTLSec: 300}})
+	c.PutRemote("openwrt", "read:/etc/config/network", "config interface 'lan'\n\toption proto 'static'\n", 5*time.Minute)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, ok := c.GetRemote("openwrt", "read:/etc/config/network", false); !ok {
+			b.Fatal("expected remote cache hit")
+		}
+	}
+}

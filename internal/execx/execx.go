@@ -273,7 +273,17 @@ func (se *sessionEntry) Write(p []byte) (int, error) {
 		_, _ = se.emu.Write(p)
 	}
 	se.mu.Lock()
-	se.persistBuf = append(se.persistBuf, p...)
+	if se.onOutput != nil {
+		if len(se.persistBuf)+len(p) <= 64*1024 {
+			se.persistBuf = append(se.persistBuf, p...)
+		} else if len(p) >= 64*1024 {
+			se.persistBuf = append(se.persistBuf[:0], p[len(p)-64*1024:]...)
+		} else {
+			keep := 64*1024 - len(p)
+			copy(se.persistBuf, se.persistBuf[len(se.persistBuf)-keep:])
+			se.persistBuf = append(se.persistBuf[:keep], p...)
+		}
+	}
 	for _, ch := range se.subs {
 		cp := slices.Clone(p)
 		select {

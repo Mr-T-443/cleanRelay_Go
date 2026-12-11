@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -81,8 +82,8 @@ type remoteTargetState struct {
 	cfg           RemoteTargetConfig
 	entries       map[string]remoteCacheEntry
 	bytesUsed     int64
-	hits          int64
-	misses        int64
+	hits          atomic.Int64
+	misses        atomic.Int64
 	indexedFiles  int
 	lastIndexedAt time.Time
 	rootStats     map[string]*rootIndexState
@@ -346,34 +347,58 @@ func (c *WorkspaceCache) ConfigureRemoteTargets(cfgs []RemoteTargetConfig) {
 	}
 }
 
-// GetRemote looks up a target-namespaced TTL-cached remote response.
+// GetRemote looks up a target-namespaced TTL-cached remote response using an RLock fast path.
 func (c *WorkspaceCache) GetRemote(target, key string, forceRefresh bool) (string, bool) {
 	if forceRefresh {
 		return "", false
 	}
-	tKey := strings.ToLower(strings.TrimSpace(target))
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	tKey := normalizeTargetKey(target)
+	now := time.Now()
+	c.mu.RLock()
 	rt, ok := c.remoteTargets[tKey]
 	if !ok || !rt.cfg.Enabled {
+		c.mu.RUnlock()
 		return "", false
 	}
-	fullKey := tKey + "::" + key
-	ent, ok := rt.entries[fullKey]
-	if !ok {
-		rt.misses++
+	ent, found := rt.entries[key]
+	if !found {
+		rt.misses.Add(1)
+		c.mu.RUnlock()
 		return "", false
 	}
-	if time.Now().After(ent.expiresAt) {
-		delete(rt.entries, fullKey)
-		rt.bytesUsed -= ent.size
-		c.usedBytes.Add(-ent.size)
-		rt.misses++
-		return "", false
+	if !now.After(ent.expiresAt) {
+		val := ent.value
+		rt.hits.Add(1)
+		c.mu.RUnlock()
+		c.hits.Add(1)
+		return val, true
 	}
-	rt.hits++
-	c.hits.Add(1)
-	return ent.value, true
+	c.mu.RUnlock()
+	c.expireRemoteKey(tKey, key, now)
+	return "", false
+}
+
+func (c *WorkspaceCache) expireRemoteKey(tKey, key string, now time.Time) {
+	c.mu.Lock()
+	if rt, ok := c.remoteTargets[tKey]; ok {
+		if ent, found := rt.entries[key]; found && now.After(ent.expiresAt) {
+			delete(rt.entries, key)
+			rt.bytesUsed -= ent.size
+			c.usedBytes.Add(-ent.size)
+		}
+		rt.misses.Add(1)
+	}
+	c.mu.Unlock()
+}
+
+func normalizeTargetKey(target string) string {
+	s := strings.TrimSpace(target)
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
 }
 
 // PutRemote stores a target-namespaced remote value under the shared global cache budget.
@@ -382,22 +407,21 @@ func (c *WorkspaceCache) PutRemote(target, key, value string, ttl time.Duration)
 	if size == 0 || size > maxRemoteEntryBytes || ttl <= 0 {
 		return
 	}
-	tKey := strings.ToLower(strings.TrimSpace(target))
+	tKey := normalizeTargetKey(target)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	rt, ok := c.remoteTargets[tKey]
 	if !ok || !rt.cfg.Enabled {
 		return
 	}
-	fullKey := tKey + "::" + key
-	c.removeRemoteEntryLocked(rt, fullKey)
+	c.removeRemoteEntryLocked(rt, key)
 	if !c.hasRemoteSpaceLocked(rt, size) {
 		c.evictExpiredRemoteLocked(rt)
 		if !c.hasRemoteSpaceLocked(rt, size) {
 			return
 		}
 	}
-	rt.entries[fullKey] = remoteCacheEntry{value: value, size: size, expiresAt: time.Now().Add(ttl)}
+	rt.entries[key] = remoteCacheEntry{value: value, size: size, expiresAt: time.Now().Add(ttl)}
 	rt.bytesUsed += size
 	c.usedBytes.Add(size)
 	c.misses.Add(1)
@@ -561,9 +585,10 @@ func localRootStatus(r WatchRoot, truncated bool, st *rootIndexState) string {
 }
 
 func buildRemoteTargetMetrics(rt *remoteTargetState) TargetCacheMetrics {
+	hits, misses := rt.hits.Load(), rt.misses.Load()
 	rate := 0
-	if rt.hits+rt.misses > 0 {
-		rate = int((rt.hits * 100) / (rt.hits + rt.misses))
+	if hits+misses > 0 {
+		rate = int((hits * 100) / (hits + misses))
 	}
 	lastIdx := ""
 	if !rt.lastIndexedAt.IsZero() {
@@ -593,8 +618,8 @@ func buildRemoteTargetMetrics(rt *remoteTargetState) TargetCacheMetrics {
 		Files:         len(rt.entries),
 		IndexedFiles:  rt.indexedFiles,
 		BytesUsed:     rt.bytesUsed,
-		Hits:          rt.hits,
-		Misses:        rt.misses,
+		Hits:          hits,
+		Misses:        misses,
 		HitRatePct:    rate,
 		LastIndexedAt: lastIdx,
 		Roots:         roots,

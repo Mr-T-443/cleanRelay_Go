@@ -139,7 +139,8 @@ pgo:
 	$(GO) test -run=^$$ -bench=BenchmarkMCP -benchtime=1s -cpuprofile=profiles/mcp.pgo ./internal/mcpserver
 	$(GO) test -run=^$$ -bench=BenchmarkFSReadCached -benchtime=1s -cpuprofile=profiles/fs.pgo ./internal/fsops
 	$(GO) test -run=^$$ -bench=BenchmarkHistoryRecordAndSearch -benchtime=1s -cpuprofile=profiles/hist.pgo ./internal/history
-	$(GO) tool pprof -proto profiles/mcp.pgo profiles/fs.pgo profiles/hist.pgo > $(PKG)/default.pgo
+	$(GO) run ./cmd/cr-bench -workers=8 -duration=750ms -cpuprofile=profiles/stress.pgo > /dev/null
+	$(GO) tool pprof -proto profiles/mcp.pgo profiles/fs.pgo profiles/hist.pgo profiles/stress.pgo > $(PKG)/default.pgo
 	@ls -lh $(PKG)/default.pgo
 
 pgo-release: $(WEB_DIST)/index.html pgo
