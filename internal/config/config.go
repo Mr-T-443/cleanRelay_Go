@@ -40,6 +40,7 @@ const (
 	defaultHistoryMaxOutBytes  = 256 * 1024
 	defaultTermCols            = 120
 	defaultTermRows            = 36
+	defaultLogMaxEntries       = 2000
 	maxRecentProjects          = 10
 	tokenRandomBytes           = 24
 )
@@ -94,6 +95,7 @@ type Settings struct {
 	DefaultCmdTimeoutSec   int               `json:"default_cmd_timeout_sec"`
 	MaxCmdTimeoutSec       int               `json:"max_cmd_timeout_sec"`
 	LogLevel               string            `json:"log_level"`
+	LogMaxEntries          int               `json:"log_max_entries"`
 	CFToken                string            `json:"cf_token,omitempty"`
 	CFBin                  string            `json:"cf_bin,omitempty"`
 	Safety                 safety.Policy     `json:"safety"`
@@ -181,6 +183,7 @@ func defaultSettings() Settings {
 		DefaultCmdTimeoutSec: defaultCmdTimeoutSec,
 		MaxCmdTimeoutSec:     defaultMaxCmdTimeoutSec,
 		LogLevel:             "info",
+		LogMaxEntries:        defaultLogMaxEntries,
 		Safety:               safety.DefaultPolicy(),
 		History: HistoryConfig{
 			Enabled:             true,
@@ -357,6 +360,9 @@ func (s *Store) applyPersistedLimits(loaded Settings) {
 	}
 	if ValidLogLevel(loaded.LogLevel) {
 		s.settings.LogLevel = strings.ToLower(loaded.LogLevel)
+	}
+	if loaded.LogMaxEntries > 0 {
+		s.settings.LogMaxEntries = max(200, min(loaded.LogMaxEntries, 20000))
 	}
 	s.settings.CFToken = loaded.CFToken
 	s.settings.CFBin = loaded.CFBin
@@ -569,6 +575,55 @@ func (s *Store) MaxFileSizeBytes() int64 {
 	n := s.settings.MaxFileSizeBytes
 	s.mu.RUnlock()
 	return n
+}
+
+// MaxBatchSteps returns the configured maximum DAG batch step count.
+func (s *Store) MaxBatchSteps() int {
+	s.mu.RLock()
+	n := s.settings.MaxBatchSteps
+	s.mu.RUnlock()
+	if n <= 0 {
+		return defaultMaxBatchSteps
+	}
+	return n
+}
+
+// CmdTimeouts returns (defaultTimeoutSec, maxTimeoutSec).
+func (s *Store) CmdTimeouts() (int, int) {
+	s.mu.RLock()
+	def, mx := s.settings.DefaultCmdTimeoutSec, s.settings.MaxCmdTimeoutSec
+	s.mu.RUnlock()
+	return def, mx
+}
+
+// TerminalConfig returns the active terminal defaults.
+func (s *Store) TerminalConfig() TerminalConfig {
+	s.mu.RLock()
+	tc := s.settings.Terminal
+	s.mu.RUnlock()
+	return tc
+}
+
+// MCPConfig returns the active MCP bootstrap/context behavior settings.
+func (s *Store) MCPConfig() MCPBehaviorConfig {
+	s.mu.RLock()
+	mc := s.settings.MCP
+	mc.AutoDiscoverNames = slices.Clone(s.settings.MCP.AutoDiscoverNames)
+	s.mu.RUnlock()
+	return mc
+}
+
+// SetLogMaxEntries updates the diagnostic log ring buffer capacity (200-20000).
+func (s *Store) SetLogMaxEntries(n int) error {
+	if n < 200 || n > 20000 {
+		return fmt.Errorf("log_max_entries must be between 200 and 20000")
+	}
+	s.mu.Lock()
+	s.settings.LogMaxEntries = n
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	s.persistAndNotify(snap)
+	return nil
 }
 
 func (s *Store) pathSettings() (string, bool, bool) {

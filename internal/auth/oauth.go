@@ -115,6 +115,32 @@ func (m *Manager) SetMasterToken(tok string) {
 	m.mu.Unlock()
 }
 
+// RevokeAllTokens invalidates all minted OAuth access/refresh tokens and auth codes.
+func (m *Manager) RevokeAllTokens() int {
+	m.mu.Lock()
+	n := len(m.tokens) + len(m.codes)
+	clear(m.tokens)
+	clear(m.codes)
+	m.mu.Unlock()
+	if n > 0 {
+		m.persistAsync()
+	}
+	return n
+}
+
+func (m *Manager) pruneExpiredLocked(now int64) {
+	for k, t := range m.tokens {
+		if t.Exp > 0 && t.Exp <= now {
+			delete(m.tokens, k)
+		}
+	}
+	for k, c := range m.codes {
+		if c.Exp > 0 && c.Exp <= now {
+			delete(m.codes, k)
+		}
+	}
+}
+
 func (m *Manager) masterTokenSnapshot() string {
 	m.mu.RLock()
 	tok := m.masterToken
@@ -362,6 +388,7 @@ func (m *Manager) mintTokens(clientID, keepRefresh string) map[string]any {
 	refresh := keepRefresh
 
 	m.mu.Lock()
+	m.pruneExpiredLocked(now)
 	m.tokens[sha256Hex(access)] = oauthToken{Type: "access", ClientID: clientID, Exp: now + 86400_000, CreatedAt: now}
 	if refresh == "" {
 		refresh = "w2p_rt_" + randHex(32)

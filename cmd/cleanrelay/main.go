@@ -253,6 +253,8 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	execMgr := execx.NewManager(func() {
 		hub.Broadcast(telemetry.Event{Type: "execs_changed", Data: map[string]bool{"ok": true}})
 	})
+	execMgr.ConfigureLimits(st.DefaultCmdTimeoutSec, st.MaxCmdTimeoutSec)
+	execMgr.ConfigureTerminal(st.Terminal)
 	execMgr.ConfigureSSH(hub, filepath.Join(store.HomeDir(), "known_hosts"), store.LookupSSHProfile)
 	execMgr.ConfigureSudo(func() (bool, string) {
 		cur := store.Get()

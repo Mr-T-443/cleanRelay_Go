@@ -735,10 +735,11 @@ func (s *Server) handleRotateToken(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	s.auth.SetMasterToken(tok)
+	revoked := s.auth.RevokeAllTokens()
 	if s.redactor != nil {
 		s.redactor.Update(s.store.Secrets())
 	}
-	s.hub.Log(telemetry.LevelWarn, "SEC", "Master MCP token rotated")
+	s.hub.Log(telemetry.LevelWarn, "SEC", "Master MCP token rotated (revoked %d OAuth token(s))", revoked)
 	mcpURL := s.currentMCPURL()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":        "rotated",

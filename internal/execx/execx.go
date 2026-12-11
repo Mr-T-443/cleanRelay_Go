@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -116,10 +115,11 @@ type ExecParams struct {
 	Port            int    `json:"port,omitempty"`
 	Password        string `json:"password,omitempty"`
 	Passphrase      string `json:"passphrase,omitempty"`
-	KeyPath         string `json:"key_path,omitempty"`
-	DefaultCWD      string `json:"default_cwd,omitempty"`
-	AllowSudo       bool   `json:"-"`
-	InsecureHostKey bool   `json:"insecure_host_key,omitempty"`
+	KeyPath           string `json:"key_path,omitempty"`
+	DefaultCWD        string `json:"default_cwd,omitempty"`
+	ConnectTimeoutSec int    `json:"connect_timeout_sec,omitempty"`
+	AllowSudo         bool   `json:"-"`
+	InsecureHostKey   bool   `json:"insecure_host_key,omitempty"`
 }
 
 type SessionSnapshot struct {
@@ -135,15 +135,24 @@ type SessionSnapshot struct {
 }
 
 type ringBuffer struct {
-	mu  sync.Mutex
-	buf []byte
+	mu       sync.Mutex
+	buf      []byte
+	capBytes int
+}
+
+func (r *ringBuffer) limit() int {
+	if r.capBytes > 0 {
+		return r.capBytes
+	}
+	return maxLogBytes
 }
 
 func (r *ringBuffer) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	r.buf = append(r.buf, p...)
-	if len(r.buf) > maxLogBytes {
-		r.buf = slices.Clone(r.buf[len(r.buf)-maxLogBytes:])
+	lim := r.limit()
+	if len(r.buf) > lim {
+		r.buf = slices.Clone(r.buf[len(r.buf)-lim:])
 	}
 	r.mu.Unlock()
 	return len(p), nil
@@ -218,6 +227,70 @@ type Manager struct {
 	sudoConfigFn   func() (bool, string)
 	knownHostsPath string
 	pool           *sshPool
+	defaultTimeout int
+	maxTimeout     int
+	termCfg        config.TerminalConfig
+}
+
+// ConfigureLimits applies command timeout defaults from config.ini.
+func (m *Manager) ConfigureLimits(defaultTimeoutSec, maxTimeoutSec int) {
+	m.mu.Lock()
+	if defaultTimeoutSec > 0 {
+		m.defaultTimeout = defaultTimeoutSec
+	}
+	if maxTimeoutSec > 0 {
+		m.maxTimeout = maxTimeoutSec
+	}
+	m.mu.Unlock()
+}
+
+// ConfigureTerminal applies PTY defaults, ring buffer size, and session cap from config.ini.
+func (m *Manager) ConfigureTerminal(cfg config.TerminalConfig) {
+	m.mu.Lock()
+	m.termCfg = cfg
+	m.mu.Unlock()
+}
+
+func (m *Manager) clampCmdTimeout(sec int) time.Duration {
+	m.mu.RLock()
+	def, mx := m.defaultTimeout, m.maxTimeout
+	m.mu.RUnlock()
+	if def <= 0 {
+		def = defaultTimeoutSec
+	}
+	if mx <= 0 {
+		mx = maxTimeoutSec
+	}
+	if sec <= 0 {
+		sec = def
+	}
+	if sec > mx {
+		sec = mx
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func (m *Manager) terminalDefaults() (string, int, int, int, int) {
+	m.mu.RLock()
+	tc := m.termCfg
+	m.mu.RUnlock()
+	cols := tc.DefaultCols
+	if cols < 20 || cols > 500 {
+		cols = defaultTermCols
+	}
+	rows := tc.DefaultRows
+	if rows < 10 || rows > 200 {
+		rows = defaultTermRows
+	}
+	ring := tc.RingBytes
+	if ring < 4096 {
+		ring = maxLogBytes
+	}
+	maxTerms := tc.MaxTerminals
+	if maxTerms <= 0 {
+		maxTerms = 32
+	}
+	return strings.TrimSpace(tc.DefaultShell), cols, rows, ring, maxTerms
 }
 
 // ConfigureSudo registers a live provider for global allow_sudo and sudo_command settings.
@@ -361,6 +434,9 @@ func mergeExecProfile(p ExecParams, prof config.SSHProfile) ExecParams {
 	if out.DefaultCWD == "" {
 		out.DefaultCWD = prof.DefaultCWD
 	}
+	if out.ConnectTimeoutSec <= 0 {
+		out.ConnectTimeoutSec = prof.ConnectTimeoutSec
+	}
 	out.AllowSudo = prof.AllowSudo
 	if !out.InsecureHostKey {
 		out.InsecureHostKey = prof.InsecureHostKey
@@ -373,7 +449,8 @@ func (m *Manager) executeLocal(ctx context.Context, action string, p ExecParams,
 	case "run":
 		return m.runOnce(ctx, p, defaultDir)
 	case "start":
-		cols, rows := clampTermSize(p.Cols, p.Rows)
+		_, defCols, defRows, _, _ := m.terminalDefaults()
+		cols, rows := clampTermSizeWithDefault(p.Cols, p.Rows, defCols, defRows)
 		return m.startLocalSession(p, defaultDir, cols, rows)
 	case "send":
 		return m.sendToSession(p.ID, p.Input, p.WaitMs)
@@ -409,7 +486,8 @@ func (m *Manager) executeLocalControl(action string, p ExecParams) (string, erro
 
 // StartWebSession starts an interactive local PTY or SSH profile shell for the WebUI terminal.
 func (m *Manager) StartWebSession(ctx context.Context, target, profileName, dir string, cols, rows int) (SessionSnapshot, error) {
-	cols, rows = clampTermSize(cols, rows)
+	defShell, defCols, defRows, _, _ := m.terminalDefaults()
+	cols, rows = clampTermSizeWithDefault(cols, rows, defCols, defRows)
 	if strings.EqualFold(target, "ssh") || profileName != "" {
 		p, err := m.resolveSSHParams(ExecParams{Profile: profileName, Action: "start"})
 		if err != nil {
@@ -424,7 +502,7 @@ func (m *Manager) StartWebSession(ctx context.Context, target, profileName, dir 
 		}
 		return se.snapshot(), nil
 	}
-	command := defaultInteractiveShell()
+	command := defaultInteractiveShell(defShell)
 	snap, _, err := m.startPTYSession(command, dir, 0, cols, rows)
 	if err == nil {
 		return snap, nil
@@ -568,12 +646,13 @@ func (m *Manager) runOnce(ctx context.Context, p ExecParams, defaultDir string) 
 	if p.Dir != "" {
 		dir = p.Dir
 	}
-	timeout := clampTimeout(p.TimeoutSec)
+	timeout := m.clampCmdTimeout(p.TimeoutSec)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	_, _, _, ringCap, _ := m.terminalDefaults()
 	cmd := shellCommand(cctx, rawCmd, dir)
-	var out ringBuffer
+	out := ringBuffer{capBytes: ringCap}
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Start(); err != nil {
@@ -581,7 +660,7 @@ func (m *Manager) runOnce(ctx context.Context, p ExecParams, defaultDir string) 
 	}
 	err := cmd.Wait()
 	code := extractExitCode(err)
-	txt := strings.TrimSpace(out.Tail(maxLogBytes))
+	txt := strings.TrimSpace(out.Tail(ringCap))
 	if cctx.Err() == context.DeadlineExceeded {
 		txt += fmt.Sprintf("\n[timed out after %s]", timeout)
 	}
@@ -592,9 +671,10 @@ func (m *Manager) runOnce(ctx context.Context, p ExecParams, defaultDir string) 
 }
 
 func (m *Manager) startLocalSession(p ExecParams, defaultDir string, cols, rows int) (string, error) {
+	defShell, _, _, _, _ := m.terminalDefaults()
 	command := strings.TrimSpace(p.Cmd)
 	if command == "" {
-		command = defaultInteractiveShell()
+		command = defaultInteractiveShell(defShell)
 	}
 	if p.Elevated {
 		var err error
@@ -639,6 +719,7 @@ func (m *Manager) startPTYSessionElevated(command, dir string, waitMs, cols, row
 		return SessionSnapshot{}, "", err
 	}
 
+	_, _, _, ringCap, _ := m.terminalDefaults()
 	id := fmt.Sprintf("sess-%d", m.seq.Add(1))
 	se := &sessionEntry{
 		id:        id,
@@ -647,6 +728,7 @@ func (m *Manager) startPTYSessionElevated(command, dir string, waitMs, cols, row
 		status:    "running",
 		elevated:  elevated,
 		startedAt: time.Now(),
+		log:       ringBuffer{capBytes: ringCap},
 		stdin:     pt,
 		resizer:   func(c, r int) error { return pt.Resize(c, r) },
 		signaler:  func(sig string) error { return sendOSProcessSignal(cmd.Process, sig) },
@@ -682,6 +764,7 @@ func (m *Manager) startPipeSessionElevated(command, dir string, waitMs int, elev
 	if err != nil {
 		return SessionSnapshot{}, "", err
 	}
+	_, _, _, ringCap, _ := m.terminalDefaults()
 	id := fmt.Sprintf("sess-%d", m.seq.Add(1))
 	se := &sessionEntry{
 		id:        id,
@@ -690,6 +773,7 @@ func (m *Manager) startPipeSessionElevated(command, dir string, waitMs int, elev
 		status:    "running",
 		elevated:  elevated,
 		startedAt: time.Now(),
+		log:       ringBuffer{capBytes: ringCap},
 		stdin:     stdin,
 		signaler:  func(sig string) error { return sendOSProcessSignal(cmd.Process, sig) },
 		closer: func() {
@@ -794,10 +878,33 @@ func (m *Manager) List() []SessionSnapshot {
 }
 
 func (m *Manager) registerSession(se *sessionEntry) {
+	_, _, _, _, maxTerms := m.terminalDefaults()
 	m.mu.Lock()
+	m.evictStoppedSessionsLocked(maxTerms)
 	m.sessions[se.id] = se
 	m.mu.Unlock()
 	m.notify()
+}
+
+func (m *Manager) evictStoppedSessionsLocked(maxTerms int) {
+	for len(m.sessions) >= maxTerms {
+		oldestID := ""
+		var oldestAt time.Time
+		for id, s := range m.sessions {
+			s.mu.Lock()
+			inactive := s.status != "running"
+			started := s.startedAt
+			s.mu.Unlock()
+			if inactive && (oldestID == "" || started.Before(oldestAt)) {
+				oldestID = id
+				oldestAt = started
+			}
+		}
+		if oldestID == "" {
+			return
+		}
+		delete(m.sessions, oldestID)
+	}
 }
 
 func (m *Manager) finishSession(se *sessionEntry, code int) {
@@ -864,7 +971,10 @@ func shellArgs(command string) (string, []string) {
 	return "/bin/sh", []string{"-c", command}
 }
 
-func defaultInteractiveShell() string {
+func defaultInteractiveShell(configured string) string {
+	if strings.TrimSpace(configured) != "" {
+		return strings.TrimSpace(configured)
+	}
 	if runtime.GOOS == "windows" {
 		return "cmd.exe"
 	}
@@ -876,6 +986,7 @@ func shellCommand(ctx context.Context, command, dir string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Env = sanitizedEnv()
+	configureCmdProcessGroup(cmd)
 	return cmd
 }
 
@@ -906,17 +1017,6 @@ func sendOSProcessSignal(proc *os.Process, sig string) error {
 	default:
 		return proc.Signal(os.Interrupt)
 	}
-}
-
-func killProcessTree(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	if runtime.GOOS == "windows" {
-		_ = exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F").Start()
-		return
-	}
-	_ = cmd.Process.Kill()
 }
 
 func extractExitCode(err error) int {
@@ -951,11 +1051,15 @@ func clampWait(ms int) time.Duration {
 }
 
 func clampTermSize(cols, rows int) (int, int) {
+	return clampTermSizeWithDefault(cols, rows, defaultTermCols, defaultTermRows)
+}
+
+func clampTermSizeWithDefault(cols, rows, defCols, defRows int) (int, int) {
 	if cols < 20 || cols > 500 {
-		cols = defaultTermCols
+		cols = defCols
 	}
 	if rows < 10 || rows > 200 {
-		rows = defaultTermRows
+		rows = defRows
 	}
 	return cols, rows
 }

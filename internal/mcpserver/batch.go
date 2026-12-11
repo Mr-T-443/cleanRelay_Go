@@ -73,7 +73,7 @@ func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolR
 			err  error
 		}
 		res := scheduler.RunPool(ctx, limit, in.Paths, func(c context.Context, _ int, p string) itemRes {
-			if blk := s.checkSafetyItem("read", p, false, readInput{Path: p}); blk != "" {
+			if blk := s.checkSafetyItem(c, "read", p, false, readInput{Path: p}); blk != "" {
 				return itemRes{path: p, err: fmt.Errorf("%s", blk)}
 			}
 			rp := fsops.ReadParams{
@@ -141,7 +141,7 @@ func (s *Server) runBatchWrite(ctx context.Context, in writeInput) (*mcp.CallToo
 			break
 		}
 	}
-	if blk := s.preflightWriteBatch(in.Files); blk != nil {
+	if blk := s.preflightWriteBatch(ctx, in.Files); blk != nil {
 		return blk, nil, nil
 	}
 	target := fmt.Sprintf("batch(%d files)", len(in.Files))
@@ -154,9 +154,9 @@ func (s *Server) runBatchWrite(ctx context.Context, in writeInput) (*mcp.CallToo
 		})
 }
 
-func (s *Server) preflightWriteBatch(files []WriteBatchItem) *mcp.CallToolResult {
+func (s *Server) preflightWriteBatch(ctx context.Context, files []WriteBatchItem) *mcp.CallToolResult {
 	for _, f := range files {
-		if blk := s.checkSafetyItem("write", f.Path, !f.DryRun, writeInput{Path: f.Path}); blk != "" {
+		if blk := s.checkSafetyItem(ctx, "write", f.Path, !f.DryRun, writeInput{Path: f.Path}); blk != "" {
 			return errResult(blk)
 		}
 	}
@@ -247,7 +247,7 @@ func (s *Server) runSingleExec(ctx context.Context, in execInput) (*mcp.CallTool
 
 func (s *Server) runBatchExec(ctx context.Context, in execInput) (*mcp.CallToolResult, any, error) {
 	for _, cmd := range in.Cmds {
-		if blk := s.checkSafetyItem("exec", cmd, true, execInput{Cmd: cmd}); blk != "" {
+		if blk := s.checkSafetyItem(ctx, "exec", cmd, true, execInput{Cmd: cmd}); blk != "" {
 			return errResult(blk), nil, nil
 		}
 	}
@@ -297,20 +297,27 @@ func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, b
 }
 
 func (s *Server) handleBatch(ctx context.Context, in batchInput) (*mcp.CallToolResult, any, error) {
+	maxSteps := s.store.MaxBatchSteps()
+	if len(in.Steps) > maxSteps {
+		return errResult(fmt.Sprintf("batch exceeds max_batch_steps (%d > %d)", len(in.Steps), maxSteps)), nil, nil
+	}
 	steps, err := s.buildDAGSteps(in.Steps)
 	if err != nil {
 		return errResult(err.Error()), nil, nil
 	}
-	_, _, _, limit := s.store.FastLimits()
-	t0 := time.Now()
-	s.hub.Log(telemetry.LevelInfo, "CONC", "DAG batch start steps=%d workers=%d fail_fast=%v", len(steps), limit, in.FailFast)
-	results, err := scheduler.RunDAG(ctx, limit, in.FailFast, steps)
-	if err != nil {
-		return errResult(err.Error()), nil, nil
-	}
-	s.hub.Log(telemetry.LevelInfo, "CONC", "DAG batch done steps=%d (%dms)", len(steps), time.Since(t0).Milliseconds())
-	out := formatBatchResults(results)
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: s.injectHostContext(ctx, "batch", out)}}}, nil, nil
+	target := fmt.Sprintf("dag(%d steps)", len(steps))
+	return s.runTool(ctx, "batch", target, in, false, nil, func() (string, bool, error) {
+		_, _, _, limit := s.store.FastLimits()
+		t0 := time.Now()
+		s.hub.Log(telemetry.LevelInfo, "CONC", "DAG batch start steps=%d workers=%d fail_fast=%v", len(steps), limit, in.FailFast)
+		nestedCtx := context.WithValue(ctx, inBatchCtxKey, true)
+		results, runErr := scheduler.RunDAG(nestedCtx, limit, in.FailFast, steps)
+		if runErr != nil {
+			return "", false, runErr
+		}
+		s.hub.Log(telemetry.LevelInfo, "CONC", "DAG batch done steps=%d (%dms)", len(steps), time.Since(t0).Milliseconds())
+		return formatBatchResults(results), false, nil
+	})
 }
 
 func (s *Server) buildDAGSteps(raw []BatchStep) ([]scheduler.Step, error) {
@@ -414,7 +421,7 @@ func formatBatchResults(results []scheduler.StepResult) string {
 	return sb.String()
 }
 
-func (s *Server) checkSafetyItem(tool, target string, mutating bool, args any) string {
+func (s *Server) checkSafetyItem(ctx context.Context, tool, target string, mutating bool, args any) string {
 	if s.safety == nil {
 		return ""
 	}
@@ -430,8 +437,8 @@ func (s *Server) checkSafetyItem(tool, target string, mutating bool, args any) s
 		return "blocked by safety hook (" + v.RuleID + "): " + v.Reason
 	}
 	if v.Action == safety.ActionConfirm {
-		st := s.store.Get()
-		dec, err := s.gate.RequestApproval(context.Background(), "", tool, target, "SAFETY ESCALATION: "+v.Reason, target, "", time.Duration(st.ApprovalTimeoutSec)*time.Second)
+		_, _, approvalSec, _ := s.store.FastLimits()
+		dec, err := s.gate.RequestApproval(ctx, "", tool, target, "SAFETY ESCALATION: "+v.Reason, target, "", time.Duration(approvalSec)*time.Second)
 		if err != nil || !dec.Approved {
 			return "safety approval denied: " + v.Reason
 		}

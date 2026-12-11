@@ -22,6 +22,7 @@ type RuntimeFlags struct {
 	NoQR       *bool
 	LogJSON    *bool
 	LogFile    string
+	Pprof      *bool
 	Quiet      *bool
 	NoOpen     *bool
 	Stdio      *bool
@@ -397,6 +398,15 @@ func (s *Store) applyINILogging(kv map[string]string) error {
 	if f := strings.TrimSpace(kv["file"]); f != "" {
 		s.iniRuntime.LogFile = expandHome(f)
 	}
+	if err := parseINIOptionalInt(kv["max_entries"], &s.settings.LogMaxEntries); err != nil {
+		return fmt.Errorf("logging.max_entries: %w", err)
+	}
+	if s.settings.LogMaxEntries > 0 {
+		s.settings.LogMaxEntries = max(200, min(s.settings.LogMaxEntries, 20000))
+	}
+	if err := parseINIOptionalBoolPtr(kv["pprof"], &s.iniRuntime.Pprof); err != nil {
+		return fmt.Errorf("logging.pprof: %w", err)
+	}
 	return nil
 }
 
@@ -532,7 +542,7 @@ func (s *Store) DumpINI() string {
 		st.MCP.IncludeTimestampAck, st.MCP.AutoInjectBootstrap, st.MCP.IncludeSystemInfo, st.MCP.IncludeSSHRoster)
 	fmt.Fprintf(&sb, "[history]\nenabled = %v\ndb_path = %s\nmax_entries = %d\nretention_days = %d\nmax_output_store_bytes = %d\nredact_secrets = %v\n\n",
 		st.History.Enabled, st.History.DBPath, st.History.MaxEntries, st.History.RetentionDays, st.History.MaxOutputStoreBytes, st.History.RedactSecrets)
-	fmt.Fprintf(&sb, "[logging]\nlevel = %s\njson = %v\nfile = %s\n\n", st.LogLevel, boolPtrVal(rt.LogJSON), rt.LogFile)
+	fmt.Fprintf(&sb, "[logging]\nlevel = %s\njson = %v\nfile = %s\nmax_entries = %d\npprof = %v\n\n", st.LogLevel, boolPtrVal(rt.LogJSON), rt.LogFile, st.LogMaxEntries, boolPtrVal(rt.Pprof))
 	fmt.Fprintf(&sb, "[safety]\nenabled = %v\nblock_destructive = %v\nblock_system_paths = %v\nblock_credentials = %v\nescalate_high_risk = %v\nstrict_git = %v\n",
 		st.Safety.Enabled, st.Safety.BlockDestructive, st.Safety.BlockSystemPaths, st.Safety.BlockCredentials, st.Safety.EscalateHighRisk, st.Safety.StrictGit)
 	for _, p := range st.SSHProfiles {

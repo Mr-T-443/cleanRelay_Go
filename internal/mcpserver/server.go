@@ -144,8 +144,9 @@ type Server struct {
 type ctxKey string
 
 const (
-	remoteCtxKey ctxKey = "remote_meta"
-	sessCtxKey   ctxKey = "session_key"
+	remoteCtxKey  ctxKey = "remote_meta"
+	sessCtxKey    ctxKey = "session_key"
+	inBatchCtxKey ctxKey = "in_batch_step"
 )
 
 type remoteMeta struct {
@@ -437,7 +438,7 @@ func (s *Server) handleManage(ctx context.Context, in manageInput) (*mcp.CallToo
 	p := fsops.ManageParams{
 		Op: op, Path: in.Path, Dest: in.Dest, Recursive: in.Recursive, Overwrite: in.Overwrite, Args: in.Args,
 	}
-	mut := s.fs.ManageMutating(op)
+	mut := s.fs.ManageMutating(op, in.Args...)
 	return s.runTool(ctx, "manage", op+" "+in.Path, in, mut,
 		func() (string, string, string, error) { return s.fs.PreviewManage(p) },
 		func() (string, bool, error) {
@@ -629,22 +630,15 @@ func deriveDecision(mode config.PermissionMode, status string, v safety.Verdict)
 }
 
 func (s *Server) injectHostContext(ctx context.Context, toolName, body string) string {
+	if nested, _ := ctx.Value(inBatchCtxKey).(bool); nested {
+		return body
+	}
+	mc := s.store.MCPConfig()
 	var out strings.Builder
 	out.Grow(len(body) + 80)
-	if s.sys != nil {
-		out.WriteString(s.sys.NowHeader())
-		out.WriteByte('\n')
-		if s.markFirstSessionSys(ctx) {
-			out.WriteString(s.sys.CompactSummary())
-			out.WriteByte('\n')
-		}
-	}
-	if banner := s.modeBannerForSession(ctx, s.store.Mode()); banner != "" {
-		out.WriteString(banner)
-		out.WriteByte('\n')
-	}
-	if instrBanner := s.instrBannerForSession(ctx); instrBanner != "" {
-		out.WriteString(instrBanner)
+	s.writeSysContext(&out, ctx, mc)
+	if mc.AutoInjectBootstrap {
+		s.writeBootstrapBanners(&out, ctx)
 	}
 	if s.inbox != nil && s.inbox.HasActive() {
 		if msgs := s.inbox.DeliverNext(s.sessionKey(ctx), toolName); len(msgs) > 0 {
@@ -653,6 +647,28 @@ func (s *Server) injectHostContext(ctx context.Context, toolName, body string) s
 	}
 	out.WriteString(body)
 	return out.String()
+}
+
+func (s *Server) writeSysContext(out *strings.Builder, ctx context.Context, mc config.MCPBehaviorConfig) {
+	if s.sys == nil || !mc.IncludeTimestampAck {
+		return
+	}
+	out.WriteString(s.sys.NowHeader())
+	out.WriteByte('\n')
+	if mc.AutoInjectBootstrap && mc.IncludeSystemInfo && s.markFirstSessionSys(ctx) {
+		out.WriteString(s.sys.CompactSummary())
+		out.WriteByte('\n')
+	}
+}
+
+func (s *Server) writeBootstrapBanners(out *strings.Builder, ctx context.Context) {
+	if banner := s.modeBannerForSession(ctx, s.store.Mode()); banner != "" {
+		out.WriteString(banner)
+		out.WriteByte('\n')
+	}
+	if instrBanner := s.instrBannerForSession(ctx); instrBanner != "" {
+		out.WriteString(instrBanner)
+	}
 }
 
 func (s *Server) sessionKey(ctx context.Context) string {
@@ -857,16 +873,18 @@ func (s *Server) buildInstructions() string {
 	if len(rules) > 0 {
 		fmt.Fprintf(&sb, "Instruction files detected (%s): read and strictly follow them.\n", strings.Join(rules, ", "))
 	}
-	if sshLine := formatSSHProfilesSummary(st.SSHProfiles); sshLine != "" {
-		sb.WriteString(sshLine)
-		sb.WriteByte('\n')
+	if st.MCP.IncludeSSHRoster {
+		if sshLine := formatSSHProfilesSummary(st.SSHProfiles); sshLine != "" {
+			sb.WriteString(sshLine)
+			sb.WriteByte('\n')
+		}
 	}
 	if custom, _ := s.store.ResolveSystemInstructions(); custom != "" {
 		sb.WriteString("[System Instructions]\n")
 		sb.WriteString(custom)
 		sb.WriteByte('\n')
 	}
-	if s.sys != nil {
+	if s.sys != nil && st.MCP.IncludeSystemInfo {
 		sb.WriteString(s.sys.CompactSummary())
 		sb.WriteByte('\n')
 	}

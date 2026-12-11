@@ -208,15 +208,54 @@ func splitRawLines(s string) []string {
 	return strings.Split(s, "\n")
 }
 
-func (s *Service) ManageMutating(op string) bool {
+func (s *Service) ManageMutating(op string, args ...string) bool {
 	switch op {
 	case "pwd", "":
 		return false
 	case "git":
-		return false
+		return !isReadOnlyGitArgs(args)
 	default:
 		return true
 	}
+}
+
+func isReadOnlyGitArgs(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "status", "log", "diff", "show", "rev-parse", "ls-files", "describe", "shortlog", "blame", "cat-file", "ls-tree", "grep":
+		return true
+	case "branch", "tag", "remote":
+		return isReadOnlyGitListOp(args[1:])
+	default:
+		return false
+	}
+}
+
+var readOnlyGitListFlags = map[string]bool{
+	"":               true,
+	"-a":             true,
+	"--all":          true,
+	"-v":             true,
+	"-vv":            true,
+	"--verbose":      true,
+	"-r":             true,
+	"--remotes":      true,
+	"-l":             true,
+	"--list":         true,
+	"--show-current": true,
+	"show":           true,
+}
+
+func isReadOnlyGitListOp(rest []string) bool {
+	for _, a := range rest {
+		if !readOnlyGitListFlags[strings.ToLower(strings.TrimSpace(a))] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) PreviewManage(p ManageParams) (string, string, string, error) {

@@ -68,4 +68,10 @@ func TestOAuthPKCEAndTokens(t *testing.T) {
 	if mgr.Authorized(httptest.NewRequest(http.MethodGet, "/mcp", nil), "bad") {
 		t.Fatal("expected bad token rejected")
 	}
+	if n := mgr.RevokeAllTokens(); n < 2 {
+		t.Fatalf("expected >=2 revoked tokens, got %d", n)
+	}
+	if mgr.Authorized(authed, "") {
+		t.Fatal("expected revoked OAuth token to fail authorization")
+	}
 }

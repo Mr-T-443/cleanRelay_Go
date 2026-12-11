@@ -80,3 +80,19 @@ func TestSSRFIPBlocking(t *testing.T) {
 		t.Fatal("expected http:// rejected")
 	}
 }
+
+func TestManageMutatingGit(t *testing.T) {
+	svc := &Service{}
+	if svc.ManageMutating("git", "status", "--short") {
+		t.Fatal("git status must be read-only")
+	}
+	if svc.ManageMutating("git", "branch", "-a") {
+		t.Fatal("git branch -a must be read-only")
+	}
+	if !svc.ManageMutating("git", "branch", "-D", "tmp") {
+		t.Fatal("git branch -D must be mutating")
+	}
+	if !svc.ManageMutating("git", "commit", "-m", "hi") {
+		t.Fatal("git commit must be mutating")
+	}
+}

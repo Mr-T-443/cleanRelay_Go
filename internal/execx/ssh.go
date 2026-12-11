@@ -125,7 +125,9 @@ func (m *Manager) execSSH(ctx context.Context, action string, p ExecParams) (str
 	if action == "run" {
 		return m.runSSHPooled(ctx, p)
 	}
-	se, _, err := m.dialAndStartSSHShell(ctx, p, defaultTermCols, defaultTermRows, p.WaitMs)
+	_, defCols, defRows, _, _ := m.terminalDefaults()
+	cols, rows := clampTermSizeWithDefault(p.Cols, p.Rows, defCols, defRows)
+	se, _, err := m.dialAndStartSSHShell(ctx, p, cols, rows, p.WaitMs)
 	if err != nil {
 		return "", err
 	}
@@ -135,6 +137,20 @@ func (m *Manager) execSSH(ctx context.Context, action string, p ExecParams) (str
 	time.Sleep(clampWait(p.WaitMs))
 	out, _ := m.drainNew(se)
 	return fmt.Sprintf("Started SSH session %s (%s)\n\n%s", se.id, se.host, out), nil
+}
+
+func effectiveRemoteDir(dir, defaultCWD string) string {
+	if d := strings.TrimSpace(dir); d != "" {
+		return d
+	}
+	return strings.TrimSpace(defaultCWD)
+}
+
+func wrapRemoteCommand(cmd, dir string) string {
+	if dir == "" {
+		return cmd
+	}
+	return fmt.Sprintf("cd %s && %s", ShellQuote(dir), cmd)
 }
 
 func (m *Manager) runSSHPooled(ctx context.Context, p ExecParams) (string, error) {
@@ -160,7 +176,8 @@ func (m *Manager) runSSHPooled(ctx context.Context, p ExecParams) (string, error
 		}
 	}
 	defer sess.Close()
-	out, code, err := waitSSHCommand(ctx, sess, p.Cmd, clampTimeout(p.TimeoutSec))
+	remoteCmd := wrapRemoteCommand(p.Cmd, effectiveRemoteDir(p.Dir, p.DefaultCWD))
+	out, code, err := waitSSHCommand(ctx, sess, remoteCmd, m.clampCmdTimeout(p.TimeoutSec))
 	if err != nil {
 		m.logSSH(telemetry.LevelWarn, "cmd failed target=%s profile=%q err=%v (%dms)",
 			entry.target, p.Profile, err, time.Since(t0).Milliseconds())
@@ -228,6 +245,9 @@ func (m *Manager) dialAndStartSSHShell(ctx context.Context, p ExecParams, cols, 
 		_ = sess.Close()
 		return nil, nil, err
 	}
+	if dir := effectiveRemoteDir(p.Dir, p.DefaultCWD); dir != "" {
+		_, _ = io.WriteString(stdin, "cd "+ShellQuote(dir)+"\n")
+	}
 	m.registerSession(se)
 	m.logSSH(telemetry.LevelInfo, "shell open id=%s target=%s profile=%q pty=%dx%d",
 		se.id, se.host, p.Profile, cols, rows)
@@ -242,6 +262,7 @@ func (m *Manager) dialAndStartSSHShell(ctx context.Context, p ExecParams, cols, 
 }
 
 func (m *Manager) buildSSHSessionEntry(entry *pooledSSH, profile string, elevated bool, sess *ssh.Session, stdin io.WriteCloser) *sessionEntry {
+	_, _, _, ringCap, _ := m.terminalDefaults()
 	id := fmt.Sprintf("ssh-%d", m.seq.Add(1))
 	cmdLabel := "ssh " + entry.target
 	if profile != "" {
@@ -256,6 +277,7 @@ func (m *Manager) buildSSHSessionEntry(entry *pooledSSH, profile string, elevate
 		status:    "running",
 		elevated:  elevated,
 		startedAt: time.Now(),
+		log:       ringBuffer{capBytes: ringCap},
 		stdin:     stdin,
 		resizer:   func(c, r int) error { return sess.WindowChange(r, c) },
 		signaler: func(sig string) error {
@@ -323,17 +345,21 @@ func (m *Manager) dialSSHDirect(ctx context.Context, user, hostPort string, p Ex
 	if err != nil {
 		return nil, "", "", err
 	}
-	return dialWithConfig(ctx, user, hostPort, auths, authLabel, hkCallback)
+	return dialWithConfig(ctx, user, hostPort, auths, authLabel, hkCallback, p.ConnectTimeoutSec)
 }
 
-func dialWithConfig(ctx context.Context, user, hostPort string, auths []ssh.AuthMethod, authLabel string, hk ssh.HostKeyCallback) (*ssh.Client, string, string, error) {
+func dialWithConfig(ctx context.Context, user, hostPort string, auths []ssh.AuthMethod, authLabel string, hk ssh.HostKeyCallback, timeoutSec int) (*ssh.Client, string, string, error) {
+	dialTimeout := 15 * time.Second
+	if timeoutSec > 0 {
+		dialTimeout = time.Duration(min(timeoutSec, 120)) * time.Second
+	}
 	cfg := &ssh.ClientConfig{
 		User:            user,
 		Auth:            auths,
 		HostKeyCallback: hk,
-		Timeout:         15 * time.Second,
+		Timeout:         dialTimeout,
 	}
-	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	conn, err := dialTCPWithFallback(ctx, dialer, hostPort)
 	if err != nil {
 		return nil, "", "", err
@@ -373,7 +399,7 @@ func (m *Manager) TestSSH(ctx context.Context, p ExecParams) SSHTestResult {
 		}
 		return baseHK(hostname, remote, key)
 	}
-	client, _, usedAuth, dialErr := dialWithConfig(ctx, user, hostPort, auths, authLabel, probeHK)
+	client, _, usedAuth, dialErr := dialWithConfig(ctx, user, hostPort, auths, authLabel, probeHK, resolved.ConnectTimeoutSec)
 	res.DialMs = time.Since(t0).Milliseconds()
 	res.AuthUsed = usedAuth
 	if seenKey != nil {

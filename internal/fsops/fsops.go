@@ -515,8 +515,15 @@ func (s *Service) FetchURL(ctx context.Context, rawURL string) (string, error) {
 }
 
 func (s *Service) DetectInstructionFiles() []string {
-	root := s.store.Get().ProjectRoot
-	candidates := []string{"GEMINI.md", "CLAUDE.md", "AGENTS.md", ".cursorrules"}
+	mc := s.store.MCPConfig()
+	if !mc.AutoDiscoverFiles {
+		return nil
+	}
+	root := s.store.ProjectRoot()
+	candidates := mc.AutoDiscoverNames
+	if len(candidates) == 0 {
+		candidates = []string{"GEMINI.md", "CLAUDE.md", "AGENTS.md", ".cursorrules"}
+	}
 	var found []string
 	for _, name := range candidates {
 		if st, err := os.Stat(filepath.Join(root, name)); err == nil && !st.IsDir() {

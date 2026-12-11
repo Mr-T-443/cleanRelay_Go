@@ -2,8 +2,12 @@ package execx
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
+
+	"cleanrelay/internal/config"
 )
 
 func TestRunOnceAndInteractiveSession(t *testing.T) {
@@ -37,5 +41,27 @@ func TestRunOnceAndInteractiveSession(t *testing.T) {
 
 	if _, err := m.Execute(context.Background(), ExecParams{Action: "kill", ID: sid}, dir); err != nil {
 		t.Fatalf("Kill failed: %v", err)
+	}
+}
+
+func TestWrapRemoteCommandAndSessionEviction(t *testing.T) {
+	if got := wrapRemoteCommand("ls -la", "/srv/app"); got != "cd '/srv/app' && ls -la" {
+		t.Fatalf("unexpected wrapped cmd: %q", got)
+	}
+	if got := effectiveRemoteDir("", "/root"); got != "/root" {
+		t.Fatalf("expected default cwd /root, got %q", got)
+	}
+	m := NewManager(nil)
+	m.ConfigureTerminal(config.TerminalConfig{MaxTerminals: 2, RingBytes: 8192})
+	for i := range 3 {
+		se := &sessionEntry{
+			id:        fmt.Sprintf("s-%d", i),
+			status:    "exited",
+			startedAt: time.Now().Add(time.Duration(i) * time.Second),
+		}
+		m.registerSession(se)
+	}
+	if len(m.List()) != 2 {
+		t.Fatalf("expected evicted session list length 2, got %d", len(m.List()))
 	}
 }
