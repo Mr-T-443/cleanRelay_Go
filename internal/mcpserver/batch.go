@@ -310,7 +310,7 @@ func (s *Server) handleBatch(ctx context.Context, in batchInput) (*mcp.CallToolR
 	}
 	s.hub.Log(telemetry.LevelInfo, "CONC", "DAG batch done steps=%d (%dms)", len(steps), time.Since(t0).Milliseconds())
 	out := formatBatchResults(results)
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: s.injectHostContext(ctx, out)}}}, nil, nil
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: s.injectHostContext(ctx, "batch", out)}}}, nil, nil
 }
 
 func (s *Server) buildDAGSteps(raw []BatchStep) ([]scheduler.Step, error) {

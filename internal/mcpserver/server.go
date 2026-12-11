@@ -18,6 +18,7 @@ import (
 	"cleanrelay/internal/fsops"
 	"cleanrelay/internal/gate"
 	"cleanrelay/internal/history"
+	"cleanrelay/internal/inbox"
 	"cleanrelay/internal/safety"
 	"cleanrelay/internal/scheduler"
 	"cleanrelay/internal/security"
@@ -82,7 +83,7 @@ type searchInput struct {
 
 type manageInput struct {
 	Target    string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
-	Op        string   `json:"op" jsonschema:"mkdir | mv | cp | rm | git | pwd | cd | devices | status"`
+	Op        string   `json:"op" jsonschema:"mkdir | mv | cp | rm | git | pwd | cd | devices | status | ack"`
 	Path      string   `json:"path,omitempty" jsonschema:"Target path"`
 	Dest      string   `json:"dest,omitempty" jsonschema:"Destination for mv/cp"`
 	Recursive bool     `json:"recursive,omitempty" jsonschema:"Recursive rm"`
@@ -126,6 +127,7 @@ type Server struct {
 	sys       *sysinfo.Collector
 	history   *history.Store
 	redactor  *security.Redactor
+	inbox     *inbox.Queue
 	sdk       *mcp.Server
 	streamH   http.Handler
 	sseH      http.Handler
@@ -210,6 +212,9 @@ func (s *Server) SetHistory(h *history.Store) { s.history = h }
 
 // SetRedactor attaches the shared secret redactor for tool output scrubbing.
 func (s *Server) SetRedactor(r *security.Redactor) { s.redactor = r }
+
+// SetInbox attaches the live user guidance queue injected into MCP responses.
+func (s *Server) SetInbox(q *inbox.Queue) { s.inbox = q }
 
 func (s *Server) Tools() []ToolDescriptor {
 	return slices.Clone(s.toolsList)
@@ -424,6 +429,11 @@ func (s *Server) handleManage(ctx context.Context, in manageInput) (*mcp.CallToo
 			return out, false, err
 		})
 	}
+	if op == "ack" {
+		return s.runTool(ctx, "manage", "ack "+in.Path, in, false, nil, func() (string, bool, error) {
+			return s.handleManageAck(in.Path, in.Dest), false, nil
+		})
+	}
 	p := fsops.ManageParams{
 		Op: op, Path: in.Path, Dest: in.Dest, Recursive: in.Recursive, Overwrite: in.Overwrite, Args: in.Args,
 	}
@@ -518,7 +528,7 @@ func (s *Server) runTool(
 		e.Usage = usage
 	})
 	s.recordToolHistory(ctx, name, args, string(argsJSON), out, false, time.Since(t0).Milliseconds())
-	injected := s.injectHostContext(ctx, out)
+	injected := s.injectHostContext(ctx, name, out)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: injected}}}, nil, nil
 }
 
@@ -527,7 +537,7 @@ func (s *Server) recordToolHistory(ctx context.Context, name string, args any, a
 		return
 	}
 	target, elevated := extractHistoryMeta(args)
-	_, _ = s.history.RecordCall(history.EntryRecord{
+	s.history.RecordCallAsync(history.EntryRecord{
 		SessionID:     s.sessionKey(ctx),
 		ToolName:      name,
 		Target:        target,
@@ -618,7 +628,7 @@ func deriveDecision(mode config.PermissionMode, status string, v safety.Verdict)
 	return "auto-read"
 }
 
-func (s *Server) injectHostContext(ctx context.Context, body string) string {
+func (s *Server) injectHostContext(ctx context.Context, toolName, body string) string {
 	var prefix strings.Builder
 	if s.sys != nil {
 		prefix.WriteString(s.sys.NowHeader())
@@ -634,6 +644,11 @@ func (s *Server) injectHostContext(ctx context.Context, body string) string {
 	}
 	if instrBanner := s.instrBannerForSession(ctx); instrBanner != "" {
 		prefix.WriteString(instrBanner)
+	}
+	if s.inbox != nil && s.inbox.HasActive() {
+		if msgs := s.inbox.DeliverNext(s.sessionKey(ctx), toolName); len(msgs) > 0 {
+			prefix.WriteString(inbox.FormatForMCP(msgs))
+		}
 	}
 	return prefix.String() + body
 }

@@ -357,6 +357,32 @@ export interface LogEntry {
   message: string;
 }
 
+export interface InboxMessage {
+  id: string;
+  text: string;
+  category: 'instruction' | 'correction' | 'feature' | 'feedback' | string;
+  priority: 'normal' | 'high' | string;
+  status: 'pending' | 'delivered' | 'acknowledged' | string;
+  created_at: string;
+  delivered_at?: string;
+  acknowledged_at?: string;
+  session_id?: string;
+  delivered_tool?: string;
+  ack_note?: string;
+}
+
+export interface InboxCounts {
+  pending: number;
+  delivered: number;
+  acknowledged: number;
+  total: number;
+}
+
+export interface InboxSnapshot {
+  messages: InboxMessage[];
+  counts: InboxCounts;
+}
+
 export interface DashboardState {
   version: string;
   settings: Settings;
@@ -371,6 +397,7 @@ export interface DashboardState {
   mcp_url: string;
   stats: StatsSnapshot;
   history_stats?: HistoryStats;
+  inbox?: InboxSnapshot;
   cache: CacheMetrics;
   clients: ClientRecord[];
   tools: ToolDescriptor[];
@@ -395,6 +422,7 @@ export interface LiveTickPayload {
 
 export type NavTab =
   | 'overview'
+  | 'guidance'
   | 'approvals'
   | 'activity'
   | 'history'

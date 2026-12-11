@@ -18,10 +18,12 @@ import (
 )
 
 const (
-	defaultQueryLimit   = 25
-	maxQueryLimit       = 200
-	defaultMaxOutBytes  = 256 * 1024
-	pruneEveryNInserts  = 100
+	defaultQueryLimit  = 25
+	maxQueryLimit      = 200
+	defaultMaxOutBytes = 256 * 1024
+	pruneEveryNInserts = 100
+	asyncQueueCap      = 512
+	asyncMaxBatch      = 64
 )
 
 // SessionRecord captures metadata for an AI client session.
@@ -75,18 +77,29 @@ type Stats struct {
 	DBBytes       int64  `json:"db_bytes"`
 }
 
-// Store manages the SQLite WAL + FTS5 history database.
+type asyncWriteItem struct {
+	rec   EntryRecord
+	flush chan struct{}
+}
+
+// Store manages the SQLite WAL + FTS5 history database with async micro-batched commits.
 type Store struct {
 	mu              sync.Mutex
+	closeMu         sync.RWMutex
 	db              *sql.DB
 	dbPath          string
 	cfg             config.HistoryConfig
 	scrubFn         func(string) string
 	inserts         int64
+	statsDirty      bool
+	cachedStats     Stats
 	stmtInsertEntry *sql.Stmt
 	stmtBumpSession *sql.Stmt
 	stmtSearchFTS   *sql.Stmt
 	stmtReadEntry   *sql.Stmt
+	writeCh         chan asyncWriteItem
+	writerDone      chan struct{}
+	closed          bool
 }
 
 // Open initializes the SQLite database at cfg.DBPath (or <homeDir>/history.db).
@@ -115,11 +128,20 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 	if cfg.MaxOutputStoreBytes <= 0 {
 		cfg.MaxOutputStoreBytes = defaultMaxOutBytes
 	}
-	s := &Store{db: db, dbPath: dbPath, cfg: cfg, scrubFn: scrubFn}
+	s := &Store{
+		db:         db,
+		dbPath:     dbPath,
+		cfg:        cfg,
+		scrubFn:    scrubFn,
+		statsDirty: true,
+		writeCh:    make(chan asyncWriteItem, asyncQueueCap),
+		writerDone: make(chan struct{}),
+	}
 	if err := s.prepareStatements(); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
+	go s.writerLoop()
 	return s, nil
 }
 
@@ -161,11 +183,28 @@ func (s *Store) prepareStatements() error {
 	return nil
 }
 
-// Close releases prepared statements and the underlying SQLite connection.
+// Close flushes pending async writes and releases prepared statements and SQLite connection.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		return nil
+	}
+	s.closed = true
+	ch := s.writeCh
+	done := s.writerDone
+	if ch != nil {
+		close(ch)
+	}
+	s.closeMu.Unlock()
+
+	if ch != nil {
+		<-done
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, st := range []*sql.Stmt{s.stmtInsertEntry, s.stmtBumpSession, s.stmtSearchFTS, s.stmtReadEntry} {
@@ -180,6 +219,135 @@ func (s *Store) Close() error {
 	err := s.db.Close()
 	s.db = nil
 	return err
+}
+
+// RecordCallAsync queues a tool execution for micro-batched SQLite WAL commit without
+// blocking the MCP response hot path. Falls back to synchronous commit if the buffer is full.
+func (s *Store) RecordCallAsync(rec EntryRecord) {
+	if s == nil {
+		return
+	}
+	prepared := s.prepareRecord(rec)
+	s.closeMu.RLock()
+	if s.closed || s.writeCh == nil {
+		s.closeMu.RUnlock()
+		return
+	}
+	queued := false
+	select {
+	case s.writeCh <- asyncWriteItem{rec: prepared}:
+		queued = true
+	default:
+	}
+	s.closeMu.RUnlock()
+	if !queued {
+		_, _ = s.RecordCall(prepared)
+	}
+}
+
+// Flush blocks until all previously queued async history records are committed.
+func (s *Store) Flush() {
+	if s == nil {
+		return
+	}
+	s.closeMu.RLock()
+	if s.closed || s.writeCh == nil {
+		s.closeMu.RUnlock()
+		return
+	}
+	done := make(chan struct{})
+	s.writeCh <- asyncWriteItem{flush: done}
+	s.closeMu.RUnlock()
+	<-done
+}
+
+func (s *Store) writerLoop() {
+	defer close(s.writerDone)
+	batch := make([]EntryRecord, 0, asyncMaxBatch)
+	var flushes []chan struct{}
+	for item := range s.writeCh {
+		batch, flushes = appendAsyncItem(batch, flushes, item)
+		batch, flushes = drainQueuedAsync(s.writeCh, batch, flushes)
+		if len(batch) > 0 {
+			s.commitBatch(batch)
+			batch = batch[:0]
+		}
+		for _, f := range flushes {
+			close(f)
+		}
+		flushes = flushes[:0]
+	}
+}
+
+func appendAsyncItem(batch []EntryRecord, flushes []chan struct{}, item asyncWriteItem) ([]EntryRecord, []chan struct{}) {
+	if item.flush != nil {
+		return batch, append(flushes, item.flush)
+	}
+	return append(batch, item.rec), flushes
+}
+
+func drainQueuedAsync(ch chan asyncWriteItem, batch []EntryRecord, flushes []chan struct{}) ([]EntryRecord, []chan struct{}) {
+	for len(batch) < asyncMaxBatch {
+		select {
+		case next, ok := <-ch:
+			if !ok {
+				return batch, flushes
+			}
+			batch, flushes = appendAsyncItem(batch, flushes, next)
+		default:
+			return batch, flushes
+		}
+	}
+	return batch, flushes
+}
+
+func (s *Store) commitBatch(batch []EntryRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil || len(batch) == 0 {
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return
+	}
+	ins := tx.Stmt(s.stmtInsertEntry)
+	bump := tx.Stmt(s.stmtBumpSession)
+	for _, r := range batch {
+		if _, err := ins.Exec(r.SessionID, r.TimestampUTC, r.ToolName, r.Target, r.ArgumentsJSON, r.OutputText, boolToInt(r.IsError), r.DurationMs, boolToInt(r.Elevated)); err != nil {
+			_ = tx.Rollback()
+			return
+		}
+		if r.SessionID != "" {
+			if _, err := bump.Exec(r.SessionID, r.TimestampUTC, r.TimestampUTC); err != nil {
+				_ = tx.Rollback()
+				return
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return
+	}
+	s.statsDirty = true
+	prevBucket := s.inserts / pruneEveryNInserts
+	s.inserts += int64(len(batch))
+	if s.inserts/pruneEveryNInserts > prevBucket {
+		s.pruneLocked()
+	}
+}
+
+func (s *Store) prepareRecord(rec EntryRecord) EntryRecord {
+	if rec.TimestampUTC == "" {
+		rec.TimestampUTC = time.Now().UTC().Format(time.RFC3339)
+	}
+	if strings.TrimSpace(rec.Target) == "" {
+		rec.Target = "local"
+	} else {
+		rec.Target = strings.TrimSpace(rec.Target)
+	}
+	rec.ArgumentsJSON = s.cleanText(rec.ArgumentsJSON, 16*1024)
+	rec.OutputText = s.cleanText(rec.OutputText, s.cfg.MaxOutputStoreBytes)
+	return rec
 }
 
 func initSchema(db *sql.DB) error {
@@ -277,6 +445,7 @@ func (s *Store) RecordCall(rec EntryRecord) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	s.statsDirty = true
 	s.inserts++
 	if s.inserts%pruneEveryNInserts == 0 {
 		s.pruneLocked()
@@ -338,6 +507,7 @@ func (s *Store) Sessions(limit int) ([]SessionRecord, error) {
 	if s == nil {
 		return []SessionRecord{}, nil
 	}
+	s.Flush()
 	limit = clampLimit(limit)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -368,6 +538,7 @@ func (s *Store) Recent(sessionID, toolName, target string, limit int) ([]EntrySu
 	if s == nil {
 		return []EntrySummary{}, nil
 	}
+	s.Flush()
 	limit = clampLimit(limit)
 	query, args := buildRecentQuery(sessionID, toolName, target, limit)
 	s.mu.Lock()
@@ -412,6 +583,7 @@ func (s *Store) Search(rawQuery string, limit int) ([]EntrySummary, error) {
 	if s == nil {
 		return []EntrySummary{}, nil
 	}
+	s.Flush()
 	ftsExpr := SanitizeFTS(rawQuery)
 	if ftsExpr == "" {
 		return s.Recent("", "", "", limit)
@@ -435,6 +607,7 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 	if s == nil {
 		return EntryRecord{}, errors.New("history store is disabled")
 	}
+	s.Flush()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -451,13 +624,17 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 	return r, nil
 }
 
-// Stats returns aggregate history database metrics.
+// Stats returns aggregate history database metrics, caching results when no writes occurred.
 func (s *Store) Stats() Stats {
 	if s == nil {
 		return Stats{Enabled: false}
 	}
+	s.Flush()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.statsDirty {
+		return s.cachedStats
+	}
 	st := Stats{Enabled: true, DBPath: s.dbPath}
 	if s.db == nil {
 		return st
@@ -468,6 +645,8 @@ func (s *Store) Stats() Stats {
 	if info, err := os.Stat(s.dbPath); err == nil {
 		st.DBBytes = info.Size()
 	}
+	s.cachedStats = st
+	s.statsDirty = false
 	return st
 }
 

@@ -23,6 +23,7 @@ import (
 	"cleanrelay/internal/fsops"
 	"cleanrelay/internal/gate"
 	"cleanrelay/internal/history"
+	"cleanrelay/internal/inbox"
 	"cleanrelay/internal/mcpserver"
 	"cleanrelay/internal/netinfo"
 	"cleanrelay/internal/safety"
@@ -218,6 +219,10 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	st := store.Get()
 	redactor := security.NewRedactor(store.Secrets()...)
 	hub.SetRedactor(redactor.Scrub)
+	var liveInbox *inbox.Queue
+	liveInbox = inbox.New(func() {
+		hub.Broadcast(telemetry.Event{Type: "inbox_changed", Data: liveInbox.Snapshot()})
+	}, redactor.Scrub)
 	histStore, err := history.Open(store.HomeDir(), st.History, redactor.Scrub)
 	if err != nil {
 		hub.Log(telemetry.LevelWarn, "HIST", "history db unavailable: %v", err)
@@ -275,9 +280,11 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	mcpSrv := mcpserver.New(store, hub, wsCache, fsSvc, execMgr, gateMgr, authMgr, safetyEval, sysCol)
 	mcpSrv.SetHistory(histStore)
 	mcpSrv.SetRedactor(redactor)
+	mcpSrv.SetInbox(liveInbox)
 	uiSrv = webui.NewServer(port, store, hub, wsCache, gateMgr, execMgr, tunMgr, authMgr, mcpSrv, safetyEval, sysCol)
 	uiSrv.SetRedactor(redactor)
 	uiSrv.SetHistory(histStore)
+	uiSrv.SetInbox(liveInbox)
 	uiSrv.SetLAN(f.lan)
 	uiSrv.SetPublicURL(f.publicURL)
 	uiSrv.SetStdio(f.stdio)

@@ -101,8 +101,11 @@ func NewCollector() *Collector {
 
 // NowHeader returns the uncached host date, time, timezone, and UTC offset.
 func (c *Collector) NowHeader() string {
-	now := time.Now()
-	return fmt.Sprintf("[HostTime: %s]", now.Format("2006-01-02 15:04:05 MST (-07:00)"))
+	var buf [64]byte
+	b := append(buf[:0], "[HostTime: "...)
+	b = time.Now().AppendFormat(b, "2006-01-02 15:04:05 MST (-07:00)")
+	b = append(b, ']')
+	return string(b)
 }
 
 func (c *Collector) Snapshot() Snapshot {

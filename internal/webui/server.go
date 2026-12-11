@@ -25,6 +25,7 @@ import (
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/gate"
 	"cleanrelay/internal/history"
+	"cleanrelay/internal/inbox"
 	"cleanrelay/internal/mcpserver"
 	"cleanrelay/internal/netinfo"
 	"cleanrelay/internal/safety"
@@ -56,8 +57,9 @@ type Server struct {
 	mcp     *mcpserver.Server
 	safety    *safety.Evaluator
 	sys       *sysinfo.Collector
-	redactor  *security.Redactor
-	history   *history.Store
+	redactor   *security.Redactor
+	history    *history.Store
+	inbox      *inbox.Queue
 	lan        bool
 	stdio      bool
 	publicURL  string
@@ -76,6 +78,9 @@ func (s *Server) SetRedactor(r *security.Redactor) { s.redactor = r }
 
 // SetHistory attaches the persistent SQLite history store for /api/history/*.
 func (s *Server) SetHistory(h *history.Store) { s.history = h }
+
+// SetInbox attaches the live user guidance queue for /api/inbox*.
+func (s *Server) SetInbox(q *inbox.Queue) { s.inbox = q }
 
 // SetLAN enables dual-stack private-LAN access to the WebUI dashboard.
 func (s *Server) SetLAN(enabled bool) { s.lan = enabled }
@@ -239,6 +244,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/history/search", s.handleHistorySearch)
 	mux.HandleFunc("GET /api/history/entry/{id}", s.handleHistoryEntry)
 	mux.HandleFunc("GET /api/history/stats", s.handleHistoryStats)
+	mux.HandleFunc("GET /api/inbox", s.handleGetInbox)
+	mux.HandleFunc("POST /api/inbox", s.handleEnqueueInbox)
+	mux.HandleFunc("DELETE /api/inbox/{id}", s.handleDeleteInbox)
+	mux.HandleFunc("POST /api/inbox/clear", s.handleClearInbox)
 	mux.HandleFunc("POST /api/project", s.handleSetProject)
 	mux.HandleFunc("POST /api/pick-folder", s.handlePickFolder)
 	mux.HandleFunc("POST /api/tunnel/restart", s.handleRestartTunnel)
@@ -438,6 +447,10 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 	if s.history != nil {
 		histStats = s.history.Stats()
 	}
+	inboxSnap := inbox.Snapshot{Messages: []inbox.Message{}}
+	if s.inbox != nil {
+		inboxSnap = s.inbox.Snapshot()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":            mcpserver.ServerVersion,
 		"settings":           s.store.Redacted(),
@@ -452,6 +465,7 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 		"mcp_url":            mcpURL,
 		"stats":              statsSnap,
 		"history_stats":      histStats,
+		"inbox":              inboxSnap,
 		"cache":              s.cache.Stats(),
 		"clients":            s.hub.ListClients(),
 		"tools":              s.mcp.Tools(),

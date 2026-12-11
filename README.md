@@ -12,7 +12,7 @@
   - `batch` — Dependency-aware DAG executor (`steps[]` with `depends_on`, Kahn cycle detection, `fail_fast`, bounded concurrency) across mixed `local` + SSH targets.
   - `exec` — One-shot `cmd`, concurrent `cmds[]`, persistent interactive PTYs (`start`, `send`, `read`, `resize`, `signal`, `list`, `kill`, `kill_elevated`), ANSI stripping for LLM reads, and explicit opt-in `elevated` (`sudo -n`).
   - `history` — Persistent SQLite WAL + FTS5 query tool (`sessions`, `recent`, `search`, `read`, `stats`) with automatic secret redaction.
-  - `manage` — `mkdir`, `mv`, `cp`, `rm`, argv-safe `git`, workspace `pwd`/`cd`, `devices` (lists `local` + all SSH profiles), and `status` across `local` or any SSH target.
+  - `manage` — `mkdir`, `mv`, `cp`, `rm`, argv-safe `git`, workspace `pwd`/`cd`, `devices` (lists `local` + all SSH profiles), `status`, and `ack` (explicitly acknowledges live user guidance messages) across `local` or any SSH target.
   - `read` — File/line-slice reads, concurrent `paths[]`, directory listings/trees, metadata + SHA-256, unified `diff_with`, or SSRF-safe `https://` fetch across `local` or SSH targets (SFTP + SSH fallback).
   - `search` — Parallel grep/regex content search and filename search on `local` or SSH targets.
   - `write` — Atomic full writes, `append`, line patches, snippet `old`/`new` or `edits[]`, `dry_run` diffs, and concurrent `files[]` with deadlock-free per-path locks locally and atomic SFTP temp+rename (with base64-over-SSH fallback) remotely.
@@ -24,7 +24,7 @@
   - Dual-stack IPv4/IPv6 listener, Cloudflare Quick/Named Tunnel supervisor, native Tailscale Funnel (`-public-url`, `-no-tunnel`), and OAuth 2.1 (DCR + PKCE).
 - **Embedded TypeScript WebUI (`web/` → `internal/webui/dist`):**
   - React 19 + Tailwind CSS v4 + `xterm.js` + `uPlot` compiled into static assets and embedded via `//go:embed`.
-  - **8 Views:** Overview, Approvals & Safety, MCP Activity, **History (FTS5)**, System & Cache, Clients & Terminal (with `^C`/`^D` signals, `Kill Elevated`, and live AI terminal attach), Diagnostic Logs, and Settings & SSH (with `allow_sudo`, `protect_data_dir`, live **Rotate Token**, **View INI**, and SSH profile CRUD/Test/Trust).
+  - **9 Views:** Overview, **Live Guidance** (non-interrupting user-to-AI steering queue with `pending` → `delivered` → `acknowledged` status), Approvals & Safety, MCP Activity, **History (FTS5)**, System & Cache, Clients & Terminal (with `^C`/`^D` signals, `Kill Elevated`, and live AI terminal attach), Diagnostic Logs, and Settings & SSH (with `allow_sudo`, `protect_data_dir`, live **Rotate Token**, **View INI**, and SSH profile CRUD/Test/Trust).
 - **Complete Single-File INI Config:**
   - Every knob configurable via `config.ini` (`[server]`, `[limits]`, `[security]`, `[mcp]`, `[instructions]`, `[history]`, `[terminal]`, `[tunnel]`, `[logging]`, `[safety]`, `[ssh.<name>]`).
   - Precedence: `CLI flags > CLEANRELAY_* env > config.ini > ~/.cleanrelay/config.json > defaults`.
@@ -105,6 +105,7 @@ make cross-build  # Parallel build of 12 OS/arch targets into dist/
 make test         # Run go test -race -v ./...
 make fuzz         # Run native Go fuzz tests (INI, path jail, FTS5, shell quoting)
 make bench        # Run all package benchmarks with -benchmem
+make stress       # Run end-to-end concurrent HTTP/MCP/WebUI load & leak tester (cmd/cr-bench)
 make profile      # Capture pprof CPU/memory profiles in profiles/ and print top hotspots
 make audit        # Run lizard (CC <= 10), go vet ./..., and tsc --noEmit
 make install      # Install ./cleanrelay into ~/.local/bin

@@ -23,7 +23,7 @@ ifeq ($(GO),)
 $(error "go toolchain not found in PATH — install Go 1.24+ before building")
 endif
 
-.PHONY: run debug release native cross-build kill download install uninstall test fuzz bench profile pgo pgo-release clean clean-all audit web web-install web-check web-dev
+.PHONY: run debug release native cross-build kill download install uninstall test fuzz bench stress profile pgo pgo-release clean clean-all audit web web-install web-check web-dev
 
 web-install:
 ifeq ($(NPM),)
@@ -122,6 +122,9 @@ fuzz:
 
 bench:
 	$(GO) test -run=^$$ -bench=. -benchmem -benchtime=500ms ./internal/...
+
+stress:
+	$(GO) run ./cmd/cr-bench -workers=8 -duration=1500ms
 
 profile:
 	@mkdir -p profiles

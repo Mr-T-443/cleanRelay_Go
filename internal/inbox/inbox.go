@@ -1,0 +1,376 @@
+// Package inbox implements a non-interrupting live user guidance queue.
+// Users submit instructions, feedback, feature requests, or corrections from the WebUI
+// while the AI is actively working; queued messages are injected into the next MCP
+// response and transition through pending -> delivered -> acknowledged.
+package inbox
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	StatusPending      = "pending"
+	StatusDelivered    = "delivered"
+	StatusAcknowledged = "acknowledged"
+
+	maxMessages     = 200
+	maxMessageChars = 8192
+)
+
+// Message represents a single queued user guidance item.
+type Message struct {
+	ID             string `json:"id"`
+	Text           string `json:"text"`
+	Category       string `json:"category"` // instruction | correction | feature | feedback
+	Priority       string `json:"priority"` // normal | high
+	Status         string `json:"status"`   // pending | delivered | acknowledged
+	CreatedAt      string `json:"created_at"`
+	DeliveredAt    string `json:"delivered_at,omitempty"`
+	AcknowledgedAt string `json:"acknowledged_at,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	DeliveredTool  string `json:"delivered_tool,omitempty"`
+	AckNote        string `json:"ack_note,omitempty"`
+}
+
+// Counts summarizes message totals by lifecycle status.
+type Counts struct {
+	Pending      int `json:"pending"`
+	Delivered    int `json:"delivered"`
+	Acknowledged int `json:"acknowledged"`
+	Total        int `json:"total"`
+}
+
+// Snapshot is returned by /api/inbox and /api/state.
+type Snapshot struct {
+	Messages []Message `json:"messages"`
+	Counts   Counts    `json:"counts"`
+}
+
+// Queue manages live user steering messages with zero-lock fast path when idle.
+type Queue struct {
+	mu       sync.RWMutex
+	seq      atomic.Uint64
+	active   atomic.Int64 // pending + delivered count for lock-free hot-path check
+	msgs     []Message
+	onChange func()
+	scrubFn  func(string) string
+}
+
+// New constructs an empty live guidance Queue.
+func New(onChange func(), scrubFn func(string) string) *Queue {
+	return &Queue{
+		msgs:     make([]Message, 0, 16),
+		onChange: onChange,
+		scrubFn:  scrubFn,
+	}
+}
+
+// SetRedactor updates the secret scrubbing function.
+func (q *Queue) SetRedactor(fn func(string) string) {
+	q.mu.Lock()
+	q.scrubFn = fn
+	q.mu.Unlock()
+}
+
+// HasActive reports whether any pending or delivered messages require MCP lifecycle processing.
+func (q *Queue) HasActive() bool {
+	return q != nil && q.active.Load() > 0
+}
+
+// Enqueue adds a new pending user guidance message.
+func (q *Queue) Enqueue(text, category, priority string) (Message, error) {
+	clean := strings.TrimSpace(text)
+	if clean == "" {
+		return Message{}, errors.New("message text cannot be empty")
+	}
+	if len(clean) > maxMessageChars {
+		clean = clean[:maxMessageChars]
+	}
+	cat := normalizeCategory(category)
+	prio := normalizePriority(priority)
+
+	q.mu.Lock()
+	if q.scrubFn != nil {
+		clean = q.scrubFn(clean)
+	}
+	id := "msg-" + strconv.FormatUint(q.seq.Add(1), 10)
+	msg := Message{
+		ID:        id,
+		Text:      clean,
+		Category:  cat,
+		Priority:  prio,
+		Status:    StatusPending,
+		CreatedAt: time.Now().Format("15:04:05"),
+	}
+	q.msgs = append(q.msgs, msg)
+	q.trimLocked()
+	q.recountActiveLocked()
+	q.mu.Unlock()
+
+	q.notify()
+	return msg, nil
+}
+
+// DeliverNext acknowledges previously delivered messages for sessionID (since the AI
+// has now continued to a subsequent tool call) and marks all pending messages as delivered.
+func (q *Queue) DeliverNext(sessionID, toolName string) []Message {
+	if !q.HasActive() {
+		return nil
+	}
+	now := time.Now().Format("15:04:05")
+	changed := false
+	var delivered []Message
+
+	q.mu.Lock()
+	for i := range q.msgs {
+		m := &q.msgs[i]
+		if m.Status == StatusDelivered && (m.SessionID == "" || m.SessionID == sessionID) {
+			m.Status = StatusAcknowledged
+			m.AcknowledgedAt = now
+			if m.AckNote == "" {
+				m.AckNote = "acknowledged on subsequent tool call"
+			}
+			changed = true
+		}
+	}
+	delivered = q.collectPendingLocked(sessionID, toolName, now)
+	if len(delivered) > 0 {
+		changed = true
+	}
+	if changed {
+		q.recountActiveLocked()
+	}
+	q.mu.Unlock()
+
+	if changed {
+		q.notify()
+	}
+	return delivered
+}
+
+func (q *Queue) collectPendingLocked(sessionID, toolName, now string) []Message {
+	var high, normal []Message
+	for i := range q.msgs {
+		m := &q.msgs[i]
+		if m.Status != StatusPending {
+			continue
+		}
+		m.Status = StatusDelivered
+		m.DeliveredAt = now
+		m.SessionID = sessionID
+		m.DeliveredTool = toolName
+		if m.Priority == "high" {
+			high = append(high, *m)
+		} else {
+			normal = append(normal, *m)
+		}
+	}
+	if len(high) == 0 && len(normal) == 0 {
+		return nil
+	}
+	return append(high, normal...)
+}
+
+// Acknowledge explicitly marks one message ID (or "all"/empty for all active) as acknowledged.
+func (q *Queue) Acknowledge(idOrAll, note string) int {
+	if q == nil {
+		return 0
+	}
+	target := strings.TrimSpace(idOrAll)
+	ackAll := target == "" || strings.EqualFold(target, "all")
+	cleanNote := strings.TrimSpace(note)
+	now := time.Now().Format("15:04:05")
+
+	q.mu.Lock()
+	if q.scrubFn != nil && cleanNote != "" {
+		cleanNote = q.scrubFn(cleanNote)
+	}
+	count := q.ackMatchingLocked(target, ackAll, cleanNote, now)
+	if count > 0 {
+		q.recountActiveLocked()
+	}
+	q.mu.Unlock()
+
+	if count > 0 {
+		q.notify()
+	}
+	return count
+}
+
+func (q *Queue) ackMatchingLocked(target string, ackAll bool, cleanNote, now string) int {
+	count := 0
+	for i := range q.msgs {
+		m := &q.msgs[i]
+		if m.Status == StatusAcknowledged {
+			continue
+		}
+		if !ackAll && !strings.EqualFold(m.ID, target) {
+			continue
+		}
+		if m.DeliveredAt == "" {
+			m.DeliveredAt = now
+		}
+		m.Status = StatusAcknowledged
+		m.AcknowledgedAt = now
+		if cleanNote != "" {
+			m.AckNote = cleanNote
+		}
+		count++
+	}
+	return count
+}
+
+// Delete removes a message by ID.
+func (q *Queue) Delete(id string) bool {
+	if q == nil || strings.TrimSpace(id) == "" {
+		return false
+	}
+	found := false
+	q.mu.Lock()
+	for i := range q.msgs {
+		if q.msgs[i].ID == id {
+			q.msgs = append(q.msgs[:i], q.msgs[i+1:]...)
+			found = true
+			break
+		}
+	}
+	if found {
+		q.recountActiveLocked()
+	}
+	q.mu.Unlock()
+	if found {
+		q.notify()
+	}
+	return found
+}
+
+// Clear removes acknowledged messages (or all messages when onlyAcknowledged is false).
+func (q *Queue) Clear(onlyAcknowledged bool) int {
+	if q == nil {
+		return 0
+	}
+	removed := 0
+	q.mu.Lock()
+	if !onlyAcknowledged {
+		removed = len(q.msgs)
+		q.msgs = q.msgs[:0]
+	} else {
+		kept := q.msgs[:0]
+		for _, m := range q.msgs {
+			if m.Status == StatusAcknowledged {
+				removed++
+				continue
+			}
+			kept = append(kept, m)
+		}
+		q.msgs = kept
+	}
+	if removed > 0 {
+		q.recountActiveLocked()
+	}
+	q.mu.Unlock()
+	if removed > 0 {
+		q.notify()
+	}
+	return removed
+}
+
+// Snapshot returns newest-first messages and lifecycle counts.
+func (q *Queue) Snapshot() Snapshot {
+	if q == nil {
+		return Snapshot{Messages: []Message{}}
+	}
+	q.mu.RLock()
+	n := len(q.msgs)
+	out := make([]Message, n)
+	var counts Counts
+	counts.Total = n
+	for i := range n {
+		m := q.msgs[n-1-i]
+		out[i] = m
+		switch m.Status {
+		case StatusPending:
+			counts.Pending++
+		case StatusDelivered:
+			counts.Delivered++
+		case StatusAcknowledged:
+			counts.Acknowledged++
+		}
+	}
+	q.mu.RUnlock()
+	return Snapshot{Messages: out, Counts: counts}
+}
+
+// FormatForMCP renders delivered messages as a clearly delimited steering banner.
+func FormatForMCP(msgs []Message) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[NEW USER INSTRUCTIONS — Live Steering Queue (%d message(s))]\n", len(msgs))
+	sb.WriteString("The user submitted live guidance while you were working. Acknowledge, retain this context, and adapt your ongoing work without restarting:\n")
+	for _, m := range msgs {
+		prio := ""
+		if m.Priority == "high" {
+			prio = " | HIGH"
+		}
+		fmt.Fprintf(&sb, "- [%s%s | %s | %s] %s\n", m.ID, prio, m.Category, m.CreatedAt, m.Text)
+	}
+	sb.WriteString("(Optional: call manage(op=\"ack\", path=\"all\", dest=\"short note\") to confirm immediately; otherwise auto-acknowledged on your next tool call.)\n")
+	return sb.String()
+}
+
+func (q *Queue) trimLocked() {
+	if len(q.msgs) <= maxMessages {
+		return
+	}
+	for i := 0; i < len(q.msgs) && len(q.msgs) > maxMessages; {
+		if q.msgs[i].Status == StatusAcknowledged {
+			q.msgs = slices.Delete(q.msgs, i, i+1)
+			continue
+		}
+		i++
+	}
+	if len(q.msgs) > maxMessages {
+		q.msgs = slices.Clone(q.msgs[len(q.msgs)-maxMessages:])
+	}
+}
+
+func (q *Queue) recountActiveLocked() {
+	var n int64
+	for _, m := range q.msgs {
+		if m.Status == StatusPending || m.Status == StatusDelivered {
+			n++
+		}
+	}
+	q.active.Store(n)
+}
+
+func (q *Queue) notify() {
+	if q.onChange != nil {
+		q.onChange()
+	}
+}
+
+func normalizeCategory(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "correction", "feature", "feedback", "instruction":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "instruction"
+	}
+}
+
+func normalizePriority(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "high") {
+		return "high"
+	}
+	return "normal"
+}

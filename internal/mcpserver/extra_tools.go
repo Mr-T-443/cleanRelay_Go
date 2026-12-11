@@ -122,6 +122,14 @@ func (s *Server) handleManageStatus() (string, error) {
 	return string(b), err
 }
 
+func (s *Server) handleManageAck(idOrAll, note string) string {
+	if s.inbox == nil {
+		return "Live guidance inbox is not configured."
+	}
+	n := s.inbox.Acknowledge(idOrAll, note)
+	return fmt.Sprintf("Acknowledged %d live guidance message(s).", n)
+}
+
 func (s *Server) writeRemoteFile(ctx context.Context, target string, p fsops.WriteParams) (string, error) {
 	rp, oldText, err := s.exec.RemoteReadText(ctx, target, p.Path)
 	if err != nil {

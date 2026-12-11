@@ -3,6 +3,16 @@ package sysinfo
 import (
 	"os"
 	"runtime"
+	"sync"
+	"time"
+)
+
+const runtimeCacheTTL = 1 * time.Second
+
+var (
+	rtMu     sync.Mutex
+	rtLastAt time.Time
+	rtCached RuntimeStats
 )
 
 // RuntimeStats reports lightweight Go process memory, goroutine, GC, and process metadata.
@@ -18,8 +28,16 @@ type RuntimeStats struct {
 	LastGCPauseM float64 `json:"last_gc_pause_ms"`
 }
 
-// ProcessRuntime samples current Go runtime memory and goroutine counts.
+// ProcessRuntime samples Go runtime memory and goroutine counts with a 1s TTL cache
+// to avoid stop-the-world runtime.ReadMemStats pauses under concurrent /api/state traffic.
 func ProcessRuntime() RuntimeStats {
+	rtMu.Lock()
+	defer rtMu.Unlock()
+	if !rtLastAt.IsZero() && time.Since(rtLastAt) < runtimeCacheTTL {
+		snap := rtCached
+		snap.Goroutines = runtime.NumGoroutine()
+		return snap
+	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	var pauseMs float64
@@ -27,7 +45,7 @@ func ProcessRuntime() RuntimeStats {
 		idx := (ms.NumGC + 255) % 256
 		pauseMs = float64(ms.PauseNs[idx]) / 1e6
 	}
-	return RuntimeStats{
+	rtCached = RuntimeStats{
 		PID:          os.Getpid(),
 		GoVersion:    runtime.Version(),
 		NumCPU:       runtime.NumCPU(),
@@ -38,6 +56,8 @@ func ProcessRuntime() RuntimeStats {
 		NumGC:        ms.NumGC,
 		LastGCPauseM: round2Dec(pauseMs),
 	}
+	rtLastAt = time.Now()
+	return rtCached
 }
 
 func round1Dec(v float64) float64 {
@@ -47,4 +67,3 @@ func round1Dec(v float64) float64 {
 func round2Dec(v float64) float64 {
 	return float64(int(v*100)) / 100
 }
-

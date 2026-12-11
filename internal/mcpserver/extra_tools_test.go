@@ -7,6 +7,7 @@ import (
 
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/history"
+	"cleanrelay/internal/inbox"
 	"cleanrelay/internal/security"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -71,4 +72,35 @@ func mustToolText(t *testing.T, res *mcp.CallToolResult, err error) string {
 		t.Fatalf("expected TextContent, got %T", res.Content[0])
 	}
 	return tc.Text
+}
+
+func TestLiveGuidanceInjectionAndAck(t *testing.T) {
+	srv, _ := newTestMCPServer(t)
+	q := inbox.New(nil, nil)
+	srv.SetInbox(q)
+	ctx := context.WithValue(context.Background(), sessCtxKey, "steer-sess")
+
+	msg, err := q.Enqueue("use strict error checking everywhere", "instruction", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Next MCP tool response automatically injects pending guidance -> status becomes delivered
+	res1, _, err := srv.handleManage(ctx, manageInput{Op: "status"})
+	txt1 := mustToolText(t, res1, err)
+	if !strings.Contains(txt1, "NEW USER INSTRUCTIONS") || !strings.Contains(txt1, msg.ID) {
+		t.Fatalf("expected live guidance injected in MCP response, got: %s", txt1)
+	}
+	if snap := q.Snapshot(); snap.Counts.Delivered != 1 || snap.Counts.Pending != 0 {
+		t.Fatalf("expected 1 delivered message, got %+v", snap.Counts)
+	}
+
+	// Explicit ack or next tool call transitions delivered -> acknowledged
+	res2, _, err := srv.handleManage(ctx, manageInput{Op: "ack", Path: msg.ID, Dest: "applied"})
+	txt2 := mustToolText(t, res2, err)
+	if !strings.Contains(txt2, "Acknowledged 1") {
+		t.Fatalf("unexpected ack output: %s", txt2)
+	}
+	if snap := q.Snapshot(); snap.Counts.Acknowledged != 1 || snap.Messages[0].AckNote != "applied" {
+		t.Fatalf("expected acknowledged message with note, got %+v", snap)
+	}
 }

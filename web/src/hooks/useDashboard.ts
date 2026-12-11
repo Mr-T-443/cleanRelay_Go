@@ -5,6 +5,7 @@ import type {
   CacheMetrics,
   ClientRecord,
   DashboardState,
+  InboxSnapshot,
   LiveTickPayload,
   LogEntry,
   PendingRequest,
@@ -43,6 +44,7 @@ function normalizeState(data: DashboardState): DashboardState {
     tool_metrics: data.tool_metrics ?? [],
     execs: data.execs ?? [],
     pending: data.pending ?? [],
+    inbox: data.inbox ?? { messages: [], counts: { pending: 0, delivered: 0, acknowledged: 0, total: 0 } },
     audit: data.audit ?? [],
     safety_events: data.safety_events ?? [],
     logs: data.logs ?? [],
@@ -199,6 +201,11 @@ export function useDashboard() {
     es.addEventListener('safety_event', (e) => {
       const ev = JSON.parse((e as MessageEvent).data) as SafetyEvent;
       setState((prev) => (prev ? { ...prev, safety_events: [ev, ...(prev.safety_events ?? [])].slice(0, 100) } : prev));
+    });
+
+    es.addEventListener('inbox_changed', (e) => {
+      const inbox = JSON.parse((e as MessageEvent).data) as InboxSnapshot;
+      setState((prev) => (prev ? { ...prev, inbox } : prev));
     });
 
     return () => {

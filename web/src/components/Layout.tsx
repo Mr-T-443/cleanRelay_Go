@@ -7,6 +7,7 @@ import {
   Database,
   FileText,
   LayoutDashboard,
+  MessageSquarePlus,
   Moon,
   Settings as SettingsIcon,
   ShieldAlert,
@@ -31,6 +32,7 @@ interface LayoutProps {
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'guidance', label: 'Live Guidance', icon: MessageSquarePlus },
   { id: 'approvals', label: 'Approvals & Safety', icon: ShieldAlert },
   { id: 'activity', label: 'MCP Activity', icon: Activity },
   { id: 'history', label: 'History (FTS5)', icon: Database },
@@ -85,11 +87,13 @@ export function Layout({
             const badge =
               id === 'approvals'
                 ? state.pending.length
-                : id === 'terminal'
-                  ? activeExecs
-                  : id === 'history'
-                    ? (state.history_stats?.total_entries ?? 0)
-                    : 0;
+                : id === 'guidance'
+                  ? (state.inbox?.counts.pending ?? 0)
+                  : id === 'terminal'
+                    ? activeExecs
+                    : id === 'history'
+                      ? (state.history_stats?.total_entries ?? 0)
+                      : 0;
             return (
               <button
                 key={id}

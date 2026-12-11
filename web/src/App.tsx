@@ -5,6 +5,7 @@ import { useDashboard } from './hooks/useDashboard';
 import type { NavTab } from './types/api';
 import { ActivityView } from './views/ActivityView';
 import { ApprovalsView } from './views/ApprovalsView';
+import { GuidanceView } from './views/GuidanceView';
 import { HistoryView } from './views/HistoryView';
 import { LogsView } from './views/LogsView';
 import { OverviewView } from './views/OverviewView';
@@ -58,6 +59,9 @@ export function App() {
             onNavigate={setActiveTab}
             onCopyUrl={copyUrl}
           />
+        )}
+        {activeTab === 'guidance' && (
+          <GuidanceView state={state} onNotify={notify} onRefresh={() => void refresh()} />
         )}
         {activeTab === 'approvals' && (
           <ApprovalsView state={state} onNotify={notify} onRefresh={() => void refresh()} />
