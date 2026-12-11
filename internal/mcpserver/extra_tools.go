@@ -48,7 +48,7 @@ func (s *Server) execHistoryOp(op string, in historyInput) (string, error) {
 	case "recent":
 		payload, err = s.history.Recent(in.SessionID, in.Tool, in.Target, in.Limit)
 	case "search":
-		payload, err = s.history.Search(in.Query, in.Limit)
+		payload, err = s.history.SearchFiltered(in.Query, in.SessionID, in.Tool, in.Target, false, in.Limit)
 	case "read":
 		if in.ID <= 0 {
 			return "", errors.New("id > 0 is required for history op=read")
@@ -128,6 +128,48 @@ func (s *Server) handleManageAck(idOrAll, note string) string {
 	}
 	n := s.inbox.Acknowledge(idOrAll, note)
 	return fmt.Sprintf("Acknowledged %d live guidance message(s).", n)
+}
+
+func (s *Server) handleManageTransfer(ctx context.Context, op string, in manageInput) (*mcp.CallToolResult, any, error) {
+	if !execx.IsRemoteTarget(in.Target) {
+		return errResult(fmt.Sprintf("manage op=%s requires a non-local SSH target profile", op)), nil, nil
+	}
+	if strings.TrimSpace(in.Path) == "" || strings.TrimSpace(in.Dest) == "" {
+		return errResult(fmt.Sprintf("manage op=%s requires both path and dest", op)), nil, nil
+	}
+	label := fmt.Sprintf("%s %s -> [%s] %s", op, in.Path, in.Target, in.Dest)
+	return s.runTool(ctx, "manage", label, in, true,
+		func() (string, string, string, error) {
+			return label, strings.ToUpper(op) + " transfer", label, nil
+		},
+		func() (string, bool, error) {
+			out, err := s.execManageTransfer(ctx, op, in)
+			return out, false, err
+		})
+}
+
+func (s *Server) execManageTransfer(ctx context.Context, op string, in manageInput) (string, error) {
+	if op == "push" {
+		localPath, _, err := s.store.ResolvePath(in.Path)
+		if err != nil {
+			return "", err
+		}
+		return s.exec.TransferToRemote(ctx, in.Target, localPath, in.Dest)
+	}
+	localDest, _, err := s.store.ResolvePath(in.Dest)
+	if err != nil {
+		return "", err
+	}
+	if err := s.store.AssertWritable(localDest); err != nil {
+		return "", err
+	}
+	unlock := s.pathLock.Lock(localDest)
+	defer unlock()
+	out, err := s.exec.TransferFromRemote(ctx, in.Target, in.Path, localDest)
+	if err == nil {
+		s.cache.InvalidatePath(localDest)
+	}
+	return out, err
 }
 
 func (s *Server) writeRemoteFile(ctx context.Context, target string, p fsops.WriteParams) (string, error) {

@@ -443,3 +443,82 @@ func randSuffix() string {
 	}
 	return hex.EncodeToString(b[:])
 }
+
+// TransferToRemote copies a local file to a remote SSH target with atomic write and SHA-256 verification.
+func (m *Manager) TransferToRemote(ctx context.Context, target, localPath, remotePath string) (string, error) {
+	raw, err := os.ReadFile(localPath)
+	if err != nil {
+		return "", fmt.Errorf("read local %s: %w", localPath, err)
+	}
+	if len(raw) > remoteMaxReadBytes {
+		return "", fmt.Errorf("local file %s exceeds transfer limit (%d bytes)", localPath, remoteMaxReadBytes)
+	}
+	rp, err := m.RemoteWriteAtomic(ctx, target, remotePath, raw)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("Pushed %s -> [%s] %s (%d bytes, sha256=%s)", localPath, target, rp, len(raw), hex.EncodeToString(sum[:8])), nil
+}
+
+// TransferFromRemote downloads a file from a remote SSH target to a local path atomically.
+func (m *Manager) TransferFromRemote(ctx context.Context, target, remotePath, localPath string) (string, error) {
+	entry, p, err := m.acquireTargetClient(ctx, target)
+	if err != nil {
+		return "", err
+	}
+	rp := resolveRemotePath(remotePath, p.DefaultCWD)
+	raw, err := m.readRemoteBytes(ctx, entry.client, rp)
+	if err != nil {
+		return "", err
+	}
+	if err := writeLocalAtomicFile(localPath, raw); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("Pulled [%s] %s -> %s (%d bytes, sha256=%s)", target, rp, localPath, len(raw), hex.EncodeToString(sum[:8])), nil
+}
+
+func (m *Manager) readRemoteBytes(ctx context.Context, client *ssh.Client, rp string) ([]byte, error) {
+	if sc, sErr := sftp.NewClient(client); sErr == nil {
+		defer sc.Close()
+		f, err := sc.Open(rp)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, remoteMaxReadBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > remoteMaxReadBytes {
+			return nil, fmt.Errorf("remote file %s exceeds transfer limit (%d bytes)", rp, remoteMaxReadBytes)
+		}
+		return raw, nil
+	}
+	cmd := fmt.Sprintf("base64 %s", ShellQuote(rp))
+	out, code, err := m.runRemoteRaw(ctx, client, cmd, 60)
+	if err != nil || code != 0 {
+		return nil, fmt.Errorf("remote pull %s failed (exit %d): %v %s", rp, code, err, out)
+	}
+	cleaned := strings.NewReplacer("\r", "", "\n", "", " ", "").Replace(out)
+	return base64.StdEncoding.DecodeString(cleaned)
+}
+
+func writeLocalAtomicFile(dst string, data []byte) error {
+	dir := path.Dir(strings.ReplaceAll(dst, "\\", "/"))
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	tmp := dst + ".cr-tmp-" + randSuffix()
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}

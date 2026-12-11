@@ -83,7 +83,7 @@ type searchInput struct {
 
 type manageInput struct {
 	Target    string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
-	Op        string   `json:"op" jsonschema:"mkdir | mv | cp | rm | git | pwd | cd | devices | status | ack"`
+	Op        string   `json:"op" jsonschema:"mkdir | mv | cp | rm | git | pwd | cd | devices | status | ack | push | pull"`
 	Path      string   `json:"path,omitempty" jsonschema:"Target path"`
 	Dest      string   `json:"dest,omitempty" jsonschema:"Destination for mv/cp"`
 	Recursive bool     `json:"recursive,omitempty" jsonschema:"Recursive rm"`
@@ -446,6 +446,9 @@ func (s *Server) handleManage(ctx context.Context, in manageInput) (*mcp.CallToo
 		return s.runTool(ctx, "manage", "ack "+in.Path, in, false, nil, func() (string, bool, error) {
 			return s.handleManageAck(in.Path, in.Dest), false, nil
 		})
+	}
+	if op == "push" || op == "pull" {
+		return s.handleManageTransfer(ctx, op, in)
 	}
 	p := fsops.ManageParams{
 		Op: op, Path: in.Path, Dest: in.Dest, Recursive: in.Recursive, Overwrite: in.Overwrite, Args: in.Args,

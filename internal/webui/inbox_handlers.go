@@ -22,15 +22,16 @@ func (s *Server) handleEnqueueInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Text     string `json:"text"`
-		Category string `json:"category"`
-		Priority string `json:"priority"`
+		Text          string `json:"text"`
+		Category      string `json:"category"`
+		Priority      string `json:"priority"`
+		TargetSession string `json:"target_session"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	msg, err := s.inbox.Enqueue(body.Text, body.Category, body.Priority)
+	msg, err := s.inbox.EnqueueForSession(body.Text, body.Category, body.Priority, body.TargetSession)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return

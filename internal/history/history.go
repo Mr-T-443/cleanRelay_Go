@@ -429,6 +429,9 @@ func initSchema(db *sql.DB) error {
 			return fmt.Errorf("init history schema: %w", err)
 		}
 	}
+	if err := initInboxSchema(db); err != nil {
+		return err
+	}
 	return migrateSessionsSchema(db)
 }
 

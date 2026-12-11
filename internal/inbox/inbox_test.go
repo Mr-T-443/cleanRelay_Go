@@ -69,3 +69,17 @@ func TestInboxExplicitAckDeleteAndClear(t *testing.T) {
 		t.Fatalf("expected 1 cleared and empty queue, cleared=%d", cleared)
 	}
 }
+
+func TestInboxTargetSessionScoping(t *testing.T) {
+	q := New(nil, nil)
+	if _, err := q.EnqueueForSession("only for sess-2", "instruction", "high", "sess-2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.DeliverNext("sess-1", "read"); len(got) != 0 {
+		t.Fatalf("expected sess-1 not to receive sess-2 message, got %+v", got)
+	}
+	got := q.DeliverNext("sess-2", "read")
+	if len(got) != 1 || got[0].TargetSession != "sess-2" {
+		t.Fatalf("expected sess-2 to receive targeted message, got %+v", got)
+	}
+}

@@ -1,0 +1,273 @@
+package history
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// InboxRecord mirrors a persisted live user guidance message in SQLite.
+type InboxRecord struct {
+	ID             string
+	Text           string
+	Category       string
+	Priority       string
+	Status         string
+	TargetSession  string
+	CreatedAt      string
+	DeliveredAt    string
+	AcknowledgedAt string
+	SessionID      string
+	DeliveredTool  string
+	AckNote        string
+}
+
+func initInboxSchema(db *sql.DB) error {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS inbox_messages (
+		id TEXT PRIMARY KEY,
+		text TEXT NOT NULL,
+		category TEXT NOT NULL DEFAULT 'instruction',
+		priority TEXT NOT NULL DEFAULT 'normal',
+		status TEXT NOT NULL DEFAULT 'pending',
+		target_session TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		delivered_at TEXT NOT NULL DEFAULT '',
+		acknowledged_at TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
+		delivered_tool TEXT NOT NULL DEFAULT '',
+		ack_note TEXT NOT NULL DEFAULT ''
+	);`)
+	if err != nil {
+		return fmt.Errorf("init inbox schema: %w", err)
+	}
+	return nil
+}
+
+// UpsertInboxMessage persists a live guidance message into history.db.
+func (s *Store) UpsertInboxMessage(r InboxRecord) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO inbox_messages (id, text, category, priority, status, target_session, created_at, delivered_at, acknowledged_at, session_id, delivered_tool, ack_note)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			status = excluded.status,
+			target_session = excluded.target_session,
+			delivered_at = excluded.delivered_at,
+			acknowledged_at = excluded.acknowledged_at,
+			session_id = excluded.session_id,
+			delivered_tool = excluded.delivered_tool,
+			ack_note = excluded.ack_note
+	`, r.ID, r.Text, r.Category, r.Priority, r.Status, r.TargetSession, r.CreatedAt, r.DeliveredAt, r.AcknowledgedAt, r.SessionID, r.DeliveredTool, r.AckNote)
+	return err
+}
+
+// DeleteInboxMessage removes a persisted guidance message by ID.
+func (s *Store) DeleteInboxMessage(id string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM inbox_messages WHERE id = ?`, id)
+	return err
+}
+
+// ClearInboxMessages deletes acknowledged (or all) persisted guidance messages.
+func (s *Store) ClearInboxMessages(onlyAcknowledged bool) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	if onlyAcknowledged {
+		_, err := s.db.Exec(`DELETE FROM inbox_messages WHERE status = 'acknowledged'`)
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM inbox_messages`)
+	return err
+}
+
+// LoadInboxMessages loads up to limit persisted guidance messages ordered oldest-first.
+func (s *Store) LoadInboxMessages(limit int) ([]InboxRecord, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT id, text, category, priority, status, target_session, created_at, delivered_at, acknowledged_at, session_id, delivered_tool, ack_note
+		FROM inbox_messages ORDER BY rowid ASC LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InboxRecord
+	for rows.Next() {
+		var r InboxRecord
+		if err := rows.Scan(&r.ID, &r.Text, &r.Category, &r.Priority, &r.Status, &r.TargetSession,
+			&r.CreatedAt, &r.DeliveredAt, &r.AcknowledgedAt, &r.SessionID, &r.DeliveredTool, &r.AckNote); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SearchFiltered runs FTS5 full-text search combined with optional session, tool, target, and error filters.
+func (s *Store) SearchFiltered(rawQuery, sessionID, toolName, target string, errorsOnly bool, limit int) ([]EntrySummary, error) {
+	if s == nil {
+		return []EntrySummary{}, nil
+	}
+	s.Flush()
+	ftsExpr := SanitizeFTS(rawQuery)
+	if ftsExpr == "" {
+		return s.RecentFiltered(sessionID, toolName, target, errorsOnly, limit)
+	}
+	limit = clampLimit(limit)
+	query, args := buildFilteredSearchQuery(ftsExpr, sessionID, toolName, target, errorsOnly, limit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return []EntrySummary{}, nil
+	}
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanEntrySummaries(rows)
+}
+
+// RecentFiltered lists recent entries with optional session_id, tool_name, target, and errorsOnly filters.
+func (s *Store) RecentFiltered(sessionID, toolName, target string, errorsOnly bool, limit int) ([]EntrySummary, error) {
+	if s == nil {
+		return []EntrySummary{}, nil
+	}
+	s.Flush()
+	limit = clampLimit(limit)
+	query, args := buildFilteredRecentQuery(sessionID, toolName, target, errorsOnly, limit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return []EntrySummary{}, nil
+	}
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanEntrySummaries(rows)
+}
+
+func buildFilteredSearchQuery(ftsExpr, sessionID, toolName, target string, errorsOnly bool, limit int) (string, []any) {
+	conds := []string{"entries_fts MATCH ?"}
+	args := []any{ftsExpr}
+	conds, args = appendEntryFilterConds(conds, args, "e.", sessionID, toolName, target, errorsOnly)
+	q := `SELECT e.id, e.session_id, e.timestamp_utc, e.tool_name, e.target, e.arguments_json,
+		snippet(entries_fts, 3, '[', ']', '...', 24), e.is_error, e.duration_ms, e.elevated
+		FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid WHERE ` +
+		strings.Join(conds, " AND ") + ` ORDER BY e.id DESC LIMIT ?`
+	args = append(args, limit)
+	return q, args
+}
+
+func buildFilteredRecentQuery(sessionID, toolName, target string, errorsOnly bool, limit int) (string, []any) {
+	conds, args := appendEntryFilterConds(nil, nil, "", sessionID, toolName, target, errorsOnly)
+	q := `SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, substr(output_text, 1, 240), is_error, duration_ms, elevated FROM entries`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit)
+	return q, args
+}
+
+func appendEntryFilterConds(conds []string, args []any, prefix, sessionID, toolName, target string, errorsOnly bool) ([]string, []any) {
+	if v := strings.TrimSpace(sessionID); v != "" {
+		conds = append(conds, prefix+"session_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(toolName); v != "" {
+		conds = append(conds, prefix+"tool_name = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(target); v != "" {
+		conds = append(conds, prefix+"target = ?")
+		args = append(args, v)
+	}
+	if errorsOnly {
+		conds = append(conds, prefix+"is_error = 1")
+	}
+	return conds, args
+}
+
+// ExportJSONL streams full filtered history records as newline-delimited JSON.
+func (s *Store) ExportJSONL(w io.Writer, sessionID, toolName, target string, errorsOnly bool, limit int) (int, error) {
+	if s == nil {
+		return 0, nil
+	}
+	s.Flush()
+	if limit <= 0 || limit > 5000 {
+		limit = 1000
+	}
+	conds, args := appendEntryFilterConds(nil, nil, "", sessionID, toolName, target, errorsOnly)
+	q := `SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated FROM entries`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, nil
+	}
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	return writeJSONLRows(w, rows)
+}
+
+func writeJSONLRows(w io.Writer, rows *sql.Rows) (int, error) {
+	enc := json.NewEncoder(w)
+	count := 0
+	for rows.Next() {
+		var r EntryRecord
+		var isErr, elev int
+		if err := rows.Scan(&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.OutputText, &isErr, &r.DurationMs, &elev); err != nil {
+			return count, err
+		}
+		r.IsError = isErr != 0
+		r.Elevated = elev != 0
+		if err := enc.Encode(r); err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, rows.Err()
+}

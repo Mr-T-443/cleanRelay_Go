@@ -62,6 +62,7 @@ type cliFlags struct {
 	logLevel               string
 	logJSON                bool
 	logFile                string
+	pprof                  bool
 	token                  string
 	rotateToken            bool
 	stdio                  bool
@@ -109,6 +110,7 @@ func parseFlags() (cliFlags, string) {
 	flag.StringVar(&f.logLevel, "log-level", "", "log level: trace, debug, info, warn, error")
 	flag.BoolVar(&f.logJSON, "log-json", false, "emit JSON log lines")
 	flag.StringVar(&f.logFile, "log-file", "", "optional log file path")
+	flag.BoolVar(&f.pprof, "pprof", false, "enable local-only /debug/pprof/* endpoints (stealth 404 over tunnels)")
 	flag.StringVar(&f.token, "token", envFirst("CLEANRELAY_TOKEN", "WEB2PC_TOKEN"), "override MCP bearer token")
 	flag.BoolVar(&f.rotateToken, "rotate-token", false, "generate and persist a new MCP token")
 	flag.BoolVar(&f.stdio, "stdio", false, "also serve MCP over stdin/stdout")
@@ -186,6 +188,9 @@ func handleEarlyCommands(f cliFlags, proj string) bool {
 		}
 		return true
 	}
+	if proj == "doctor" {
+		os.Exit(runDoctorCommand(f))
+	}
 	return false
 }
 
@@ -234,6 +239,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	}
 	if histStore != nil {
 		defer histStore.Close()
+		liveInbox.AttachPersistence(historyInboxAdapter{hist: histStore})
 	}
 
 	var wsCache *cache.WorkspaceCache
@@ -297,6 +303,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	uiSrv.SetLAN(f.lan)
 	uiSrv.SetPublicURL(f.publicURL)
 	uiSrv.SetStdio(f.stdio)
+	uiSrv.SetPprof(f.pprof)
 	uiSrv.SetAccess(access)
 
 	httpSrv := &http.Server{Handler: uiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
@@ -365,7 +372,7 @@ func logStartup(f cliFlags, st config.Settings, store *config.Store, fsSvc *fsop
 }
 
 func printHelp() {
-	fmt.Fprintf(os.Stderr, "Usage:\n  cleanrelay [flags] [project_dir]\n  cleanrelay conf                 Open config.ini in $VISUAL / $EDITOR\n  cleanrelay version              Print version\n  cleanrelay help                 Show this help message\n\nExamples:\n  cleanrelay .                    Random free port, dual-stack IPv4+IPv6 loopback\n  cleanrelay -lan .               Expose WebUI on whole LAN (IPv4+IPv6+hostname+QR)\n  cleanrelay -lan -port 9494 .    Pin port 9494 on whole LAN\n  cleanrelay -dump-config         Print active INI configuration\n\nFlags:\n")
+	fmt.Fprintf(os.Stderr, "Usage:\n  cleanrelay [flags] [project_dir]\n  cleanrelay conf                 Open config.ini in $VISUAL / $EDITOR\n  cleanrelay doctor               Verify config, history DB, binaries, port & SSH profiles\n  cleanrelay version              Print version\n  cleanrelay help                 Show this help message\n\nExamples:\n  cleanrelay .                    Random free port, dual-stack IPv4+IPv6 loopback\n  cleanrelay -lan .               Expose WebUI on whole LAN (IPv4+IPv6+hostname+QR)\n  cleanrelay -lan -port 9494 .    Pin port 9494 on whole LAN\n  cleanrelay -dump-config         Print active INI configuration\n\nFlags:\n")
 	flag.PrintDefaults()
 }
 
@@ -399,6 +406,7 @@ func applyINIRuntimeFlags(f *cliFlags, rt config.RuntimeFlags) {
 		{"no-tunnel", rt.NoTunnel, &f.noTunnel},
 		{"no-qr", rt.NoQR, &f.noQR},
 		{"log-json", rt.LogJSON, &f.logJSON},
+		{"pprof", rt.Pprof, &f.pprof},
 		{"quiet", rt.Quiet, &f.quiet},
 		{"no-open", rt.NoOpen, &f.noOpen},
 		{"stdio", rt.Stdio, &f.stdio},

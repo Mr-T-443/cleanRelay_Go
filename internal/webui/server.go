@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"net/netip"
 	"net/url"
 	"os"
@@ -63,6 +64,7 @@ type Server struct {
 	inbox      *inbox.Queue
 	lan        bool
 	stdio      bool
+	pprofOn    bool
 	publicURL  string
 	publicHost string
 	access     netinfo.AccessInfo
@@ -106,6 +108,9 @@ func (s *Server) SetLAN(enabled bool) { s.lan = enabled }
 
 // SetStdio records whether stdio MCP transport is active alongside HTTP.
 func (s *Server) SetStdio(enabled bool) { s.stdio = enabled }
+
+// SetPprof enables opt-in local-only /debug/pprof/* handlers (stealth 404 over tunnels).
+func (s *Server) SetPprof(enabled bool) { s.pprofOn = enabled }
 
 // SetAccess stores discovered dual-stack and LAN access URLs for /api/state.
 func (s *Server) SetAccess(info netinfo.AccessInfo) { s.access = info }
@@ -263,6 +268,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/history/search", s.handleHistorySearch)
 	mux.HandleFunc("GET /api/history/entry/{id}", s.handleHistoryEntry)
 	mux.HandleFunc("GET /api/history/stats", s.handleHistoryStats)
+	mux.HandleFunc("GET /api/history/export", s.handleHistoryExport)
 	mux.HandleFunc("GET /api/inbox", s.handleGetInbox)
 	mux.HandleFunc("POST /api/inbox", s.handleEnqueueInbox)
 	mux.HandleFunc("DELETE /api/inbox/{id}", s.handleDeleteInbox)
@@ -273,6 +279,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/cache/refresh", s.handleRefreshCache)
 	mux.HandleFunc("POST /api/cache/clear", s.handleClearCache)
 	mux.HandleFunc("POST /api/approvals/{id}", s.handleApproval)
+	mux.HandleFunc("DELETE /api/approvals/rules/{id}", s.handleDeleteApprovalRule)
+	mux.HandleFunc("POST /api/approvals/rules/clear", s.handleClearApprovalRules)
 	mux.HandleFunc("POST /api/sessions/start", s.handleStartSession)
 	mux.HandleFunc("POST /api/sessions/kill", s.handleKillSession)
 	mux.HandleFunc("POST /api/sessions/signal", s.handleSignalSession)
@@ -284,6 +292,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/audit/clear", s.handleClearAudit)
 	mux.HandleFunc("GET /api/logs", s.handleGetLogs)
 	mux.HandleFunc("POST /api/logs/clear", s.handleClearLogs)
+
+	if s.pprofOn {
+		mux.HandleFunc("GET /debug/pprof/", pprof.Index)
+		mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+	}
 
 	mux.HandleFunc("/mcp", s.mcp.HandleHTTPMCP)
 	mux.HandleFunc("/sse", s.mcp.HandleLegacySSE)
@@ -352,7 +368,8 @@ func applyCORS(w http.ResponseWriter, p string) {
 }
 
 func isAdminPath(p string) bool {
-	return p == "/" || strings.HasPrefix(p, "/assets/") || p == "/favicon.svg" || strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/ws/")
+	return p == "/" || strings.HasPrefix(p, "/assets/") || p == "/favicon.svg" ||
+		strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/ws/") || strings.HasPrefix(p, "/debug/")
 }
 
 func (s *Server) authorizeRequest(w http.ResponseWriter, r *http.Request, pathToken string) bool {
@@ -457,6 +474,7 @@ type stateResponse struct {
 	Sessions          int                       `json:"sessions"`
 	Execs             []execx.SessionSnapshot   `json:"execs"`
 	Pending           []gate.PendingRequest     `json:"pending"`
+	ApprovalRules     []gate.SessionRule        `json:"approval_rules"`
 	Audit             []telemetry.AuditEntry    `json:"audit"`
 	SafetyEvents      []telemetry.SafetyEvent   `json:"safety_events"`
 	Logs              []telemetry.LogEntry      `json:"logs"`
@@ -593,6 +611,7 @@ func (s *Server) buildStateResponse(tun tunnel.State, histStats history.Stats) s
 		Sessions:          s.mcp.ActiveSessions(),
 		Execs:             s.exec.List(),
 		Pending:           s.gate.ListPending(),
+		ApprovalRules:     s.gate.ListRules(),
 		Audit:             s.hub.ListAudit(),
 		SafetyEvents:      s.hub.ListSafety(),
 		Logs:              s.hub.ListLogs(),
@@ -860,6 +879,20 @@ func (s *Server) handleApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleDeleteApprovalRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.gate.DeleteRule(id) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "rule not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "rules": s.gate.ListRules()})
+}
+
+func (s *Server) handleClearApprovalRules(w http.ResponseWriter, _ *http.Request) {
+	removed := s.gate.ClearRules()
+	writeJSON(w, http.StatusOK, map[string]any{"removed": removed, "rules": []gate.SessionRule{}})
 }
 
 func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {

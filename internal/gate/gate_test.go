@@ -53,3 +53,19 @@ func TestCheckModeFlows(t *testing.T) {
 	}
 	_ = stTimeout
 }
+
+func TestSessionApprovalRules(t *testing.T) {
+	gm := NewManager(nil)
+	rule := gm.AddRule("exec", "go test")
+	if len(gm.ListRules()) != 1 {
+		t.Fatalf("expected 1 rule, got %d", len(gm.ListRules()))
+	}
+	stPerm := config.Settings{Mode: config.ModePermission, ApprovalTimeoutSec: 1}
+	status, err := gm.CheckMode(context.Background(), stPerm, "a1", "exec", "go test ./...", "", "", "{}", true)
+	if err != nil || status != "approved" {
+		t.Fatalf("expected session rule auto-approval, got status=%s err=%v", status, err)
+	}
+	if !gm.DeleteRule(rule.ID) || len(gm.ListRules()) != 0 {
+		t.Fatal("expected rule deletion")
+	}
+}

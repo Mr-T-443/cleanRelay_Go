@@ -31,7 +31,8 @@ func (s *Server) handleHistoryRecent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	list, err := s.history.Recent(q.Get("session_id"), q.Get("tool"), q.Get("target"), parseQueryInt(r, "limit", 50))
+	errOnly := strings.EqualFold(q.Get("errors_only"), "true") || q.Get("errors_only") == "1"
+	list, err := s.history.RecentFiltered(q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryInt(r, "limit", 50))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -44,13 +45,27 @@ func (s *Server) handleHistorySearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"entries": []history.EntrySummary{}})
 		return
 	}
-	raw := strings.TrimSpace(r.URL.Query().Get("q"))
-	list, err := s.history.Search(raw, parseQueryInt(r, "limit", 50))
+	q := r.URL.Query()
+	raw := strings.TrimSpace(q.Get("q"))
+	errOnly := strings.EqualFold(q.Get("errors_only"), "true") || q.Get("errors_only") == "1"
+	list, err := s.history.SearchFiltered(raw, q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryInt(r, "limit", 50))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": list, "query": raw})
+}
+
+func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
+	if s.history == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "history disabled"})
+		return
+	}
+	q := r.URL.Query()
+	errOnly := strings.EqualFold(q.Get("errors_only"), "true") || q.Get("errors_only") == "1"
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Content-Disposition", `attachment; filename="cleanrelay-history.jsonl"`)
+	_, _ = s.history.ExportJSONL(w, q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryInt(r, "limit", 1000))
 }
 
 func (s *Server) handleHistoryEntry(w http.ResponseWriter, r *http.Request) {

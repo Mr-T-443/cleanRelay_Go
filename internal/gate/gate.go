@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,8 +16,18 @@ import (
 const maxPreviewChars = 20_000
 
 type Decision struct {
-	Approved bool   `json:"approved"`
-	Reason   string `json:"reason"`
+	Approved   bool   `json:"approved"`
+	Reason     string `json:"reason"`
+	Remember   bool   `json:"remember,omitempty"`
+	RulePrefix string `json:"rule_prefix,omitempty"`
+}
+
+// SessionRule auto-approves matching mutating calls in permission mode for the current server lifetime.
+type SessionRule struct {
+	ID        string    `json:"id"`
+	Tool      string    `json:"tool"`
+	Prefix    string    `json:"prefix"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type PendingRequest struct {
@@ -38,8 +49,10 @@ type pendingItem struct {
 type Manager struct {
 	mu      sync.RWMutex
 	seq     atomic.Uint64
+	ruleSeq atomic.Uint64
 	hub     *telemetry.Hub
 	pending map[string]*pendingItem
+	rules   []SessionRule
 }
 
 func NewManager(hub *telemetry.Hub) *Manager {
@@ -47,6 +60,80 @@ func NewManager(hub *telemetry.Hub) *Manager {
 		hub:     hub,
 		pending: make(map[string]*pendingItem),
 	}
+}
+
+// AddRule adds an in-memory session-scoped approval rule (deduplicated).
+func (m *Manager) AddRule(tool, prefix string) SessionRule {
+	tl := strings.ToLower(strings.TrimSpace(tool))
+	pre := strings.TrimSpace(prefix)
+	m.mu.Lock()
+	for _, r := range m.rules {
+		if r.Tool == tl && r.Prefix == pre {
+			m.mu.Unlock()
+			return r
+		}
+	}
+	rule := SessionRule{
+		ID:        fmt.Sprintf("rule-%d", m.ruleSeq.Add(1)),
+		Tool:      tl,
+		Prefix:    pre,
+		CreatedAt: time.Now(),
+	}
+	m.rules = append(m.rules, rule)
+	m.mu.Unlock()
+	if m.hub != nil {
+		m.hub.Log(telemetry.LevelInfo, "GATE", "Added session approval rule %s (%s: %q)", rule.ID, rule.Tool, rule.Prefix)
+	}
+	return rule
+}
+
+// DeleteRule removes one session rule by ID.
+func (m *Manager) DeleteRule(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, r := range m.rules {
+		if r.ID == id {
+			m.rules = append(m.rules[:i], m.rules[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// ClearRules removes all session-scoped approval rules.
+func (m *Manager) ClearRules() int {
+	m.mu.Lock()
+	n := len(m.rules)
+	m.rules = nil
+	m.mu.Unlock()
+	return n
+}
+
+// ListRules returns active session approval rules.
+func (m *Manager) ListRules() []SessionRule {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.rules) == 0 {
+		return []SessionRule{}
+	}
+	return slices.Clone(m.rules)
+}
+
+// MatchesRule reports whether (tool, target) is covered by an active session approval rule.
+func (m *Manager) MatchesRule(tool, target string) (SessionRule, bool) {
+	tl := strings.ToLower(strings.TrimSpace(tool))
+	tgt := strings.TrimSpace(target)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, r := range m.rules {
+		if r.Tool != tl && r.Tool != "*" {
+			continue
+		}
+		if r.Prefix == "" || strings.HasPrefix(tgt, r.Prefix) {
+			return r, true
+		}
+	}
+	return SessionRule{}, false
 }
 
 func (m *Manager) RequestApproval(
@@ -98,6 +185,13 @@ func (m *Manager) RequestApproval(
 	select {
 	case dec := <-item.ch:
 		m.logDecision(id, item.req.Tool, dec, time.Since(item.req.CreatedAt))
+		if dec.Approved && dec.Remember {
+			pre := strings.TrimSpace(dec.RulePrefix)
+			if pre == "" {
+				pre = defaultRulePrefix(item.req.Tool, item.req.Target)
+			}
+			m.AddRule(item.req.Tool, pre)
+		}
 		return dec, nil
 	case <-timer.C:
 		m.logDecision(id, item.req.Tool, Decision{Approved: false, Reason: "approval timed out"}, time.Since(item.req.CreatedAt))
@@ -163,22 +257,49 @@ func (m *Manager) CheckMode(
 	case config.ModeReadOnly:
 		return "blocked_readonly", fmt.Errorf("server is in read-only mode; %q is not permitted", tool)
 	case config.ModePermission:
-		dec, err := m.RequestApproval(ctx, auditID, tool, target, summary, preview, argsJSON, time.Duration(st.ApprovalTimeoutSec)*time.Second)
-		if err != nil {
-			if err == context.DeadlineExceeded {
-				return "timeout", err
-			}
-			return "cancelled", err
-		}
-		if !dec.Approved {
-			reason := dec.Reason
-			if reason == "" {
-				reason = "denied by user in WebUI"
-			}
-			return "denied", fmt.Errorf("permission denied: %s", reason)
-		}
-		return "approved", nil
+		return m.checkPermissionMode(ctx, st, auditID, tool, target, summary, preview, argsJSON)
 	default:
 		return "error", fmt.Errorf("unknown mode: %s", st.Mode)
 	}
+}
+
+func (m *Manager) checkPermissionMode(
+	ctx context.Context,
+	st config.Settings,
+	auditID, tool, target, summary, preview, argsJSON string,
+) (string, error) {
+	if rule, ok := m.MatchesRule(tool, target); ok {
+		if m.hub != nil {
+			m.hub.Log(telemetry.LevelInfo, "GATE", "+++ auto-approved via session rule %s tool=%s target=%s", rule.ID, tool, target)
+		}
+		return "approved", nil
+	}
+	dec, err := m.RequestApproval(ctx, auditID, tool, target, summary, preview, argsJSON, time.Duration(st.ApprovalTimeoutSec)*time.Second)
+	if err != nil {
+		if err == context.DeadlineExceeded {
+			return "timeout", err
+		}
+		return "cancelled", err
+	}
+	if !dec.Approved {
+		reason := dec.Reason
+		if reason == "" {
+			reason = "denied by user in WebUI"
+		}
+		return "denied", fmt.Errorf("permission denied: %s", reason)
+	}
+	return "approved", nil
+}
+
+func defaultRulePrefix(tool, target string) string {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return ""
+	}
+	if strings.EqualFold(tool, "exec") {
+		if fields := strings.Fields(t); len(fields) > 0 {
+			return fields[0]
+		}
+	}
+	return t
 }

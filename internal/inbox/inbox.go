@@ -31,12 +31,21 @@ type Message struct {
 	Category       string `json:"category"` // instruction | correction | feature | feedback
 	Priority       string `json:"priority"` // normal | high
 	Status         string `json:"status"`   // pending | delivered | acknowledged
+	TargetSession  string `json:"target_session,omitempty"`
 	CreatedAt      string `json:"created_at"`
 	DeliveredAt    string `json:"delivered_at,omitempty"`
 	AcknowledgedAt string `json:"acknowledged_at,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
 	DeliveredTool  string `json:"delivered_tool,omitempty"`
 	AckNote        string `json:"ack_note,omitempty"`
+}
+
+// PersistenceStore optionally persists live guidance messages across restarts.
+type PersistenceStore interface {
+	SaveMessage(m Message)
+	DeleteMessage(id string)
+	ClearMessages(onlyAcknowledged bool)
+	LoadMessages(limit int) []Message
 }
 
 // Counts summarizes message totals by lifecycle status.
@@ -62,6 +71,40 @@ type Queue struct {
 	msgs     []Message
 	onChange func()
 	scrubFn  func(string) string
+	store    PersistenceStore
+}
+
+// AttachPersistence binds an optional persistent store and hydrates any saved messages.
+func (q *Queue) AttachPersistence(ps PersistenceStore) {
+	if q == nil || ps == nil {
+		return
+	}
+	loaded := ps.LoadMessages(maxMessages)
+	q.mu.Lock()
+	q.store = ps
+	if len(loaded) > 0 {
+		q.msgs = loaded
+		q.syncSeqFromLoadedLocked(loaded)
+		q.recountActiveLocked()
+	}
+	q.mu.Unlock()
+	if len(loaded) > 0 {
+		q.version.Add(1)
+	}
+}
+
+func (q *Queue) syncSeqFromLoadedLocked(loaded []Message) {
+	var maxID uint64
+	for _, m := range loaded {
+		if strings.HasPrefix(m.ID, "msg-") {
+			if n, err := strconv.ParseUint(strings.TrimPrefix(m.ID, "msg-"), 10, 64); err == nil && n > maxID {
+				maxID = n
+			}
+		}
+	}
+	if maxID > q.seq.Load() {
+		q.seq.Store(maxID)
+	}
 }
 
 // New constructs an empty live guidance Queue.
@@ -93,8 +136,13 @@ func (q *Queue) HasActive() bool {
 	return q != nil && q.active.Load() > 0
 }
 
-// Enqueue adds a new pending user guidance message.
+// Enqueue adds a new pending user guidance message (targeted to any session).
 func (q *Queue) Enqueue(text, category, priority string) (Message, error) {
+	return q.EnqueueForSession(text, category, priority, "")
+}
+
+// EnqueueForSession adds a pending user guidance message optionally scoped to one session ID.
+func (q *Queue) EnqueueForSession(text, category, priority, targetSession string) (Message, error) {
 	clean := strings.TrimSpace(text)
 	if clean == "" {
 		return Message{}, errors.New("message text cannot be empty")
@@ -104,6 +152,7 @@ func (q *Queue) Enqueue(text, category, priority string) (Message, error) {
 	}
 	cat := normalizeCategory(category)
 	prio := normalizePriority(priority)
+	tgt := normalizeTargetSession(targetSession)
 
 	q.mu.Lock()
 	if q.scrubFn != nil {
@@ -111,57 +160,83 @@ func (q *Queue) Enqueue(text, category, priority string) (Message, error) {
 	}
 	id := "msg-" + strconv.FormatUint(q.seq.Add(1), 10)
 	msg := Message{
-		ID:        id,
-		Text:      clean,
-		Category:  cat,
-		Priority:  prio,
-		Status:    StatusPending,
-		CreatedAt: time.Now().Format("15:04:05"),
+		ID:            id,
+		Text:          clean,
+		Category:      cat,
+		Priority:      prio,
+		Status:        StatusPending,
+		TargetSession: tgt,
+		CreatedAt:     time.Now().Format("15:04:05"),
 	}
 	q.msgs = append(q.msgs, msg)
 	q.trimLocked()
 	q.recountActiveLocked()
+	ps := q.store
 	q.mu.Unlock()
 
+	if ps != nil {
+		ps.SaveMessage(msg)
+	}
 	q.notify()
 	return msg, nil
 }
 
+func normalizeTargetSession(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.EqualFold(s, "any") || strings.EqualFold(s, "all") {
+		return ""
+	}
+	return s
+}
+
 // DeliverNext acknowledges previously delivered messages for sessionID (since the AI
-// has now continued to a subsequent tool call) and marks all pending messages as delivered.
+// has now continued to a subsequent tool call) and marks matching pending messages as delivered.
 func (q *Queue) DeliverNext(sessionID, toolName string) []Message {
 	if !q.HasActive() {
 		return nil
 	}
 	now := time.Now().Format("15:04:05")
-	changed := false
-	var delivered []Message
-
 	q.mu.Lock()
-	for i := range q.msgs {
-		m := &q.msgs[i]
-		if m.Status == StatusDelivered && (m.SessionID == "" || m.SessionID == sessionID) {
-			m.Status = StatusAcknowledged
-			m.AcknowledgedAt = now
-			if m.AckNote == "" {
-				m.AckNote = "acknowledged on subsequent tool call"
-			}
-			changed = true
-		}
-	}
-	delivered = q.collectPendingLocked(sessionID, toolName, now)
-	if len(delivered) > 0 {
-		changed = true
-	}
-	if changed {
+	mutated := q.ackDeliveredLocked(sessionID, now)
+	delivered := q.collectPendingLocked(sessionID, toolName, now)
+	mutated = append(mutated, delivered...)
+	if len(mutated) > 0 {
 		q.recountActiveLocked()
 	}
+	ps := q.store
 	q.mu.Unlock()
 
-	if changed {
+	persistMessages(ps, mutated)
+	if len(mutated) > 0 {
 		q.notify()
 	}
 	return delivered
+}
+
+func (q *Queue) ackDeliveredLocked(sessionID, now string) []Message {
+	var acked []Message
+	for i := range q.msgs {
+		m := &q.msgs[i]
+		if m.Status != StatusDelivered || (m.SessionID != "" && m.SessionID != sessionID) {
+			continue
+		}
+		m.Status = StatusAcknowledged
+		m.AcknowledgedAt = now
+		if m.AckNote == "" {
+			m.AckNote = "acknowledged on subsequent tool call"
+		}
+		acked = append(acked, *m)
+	}
+	return acked
+}
+
+func persistMessages(ps PersistenceStore, msgs []Message) {
+	if ps == nil {
+		return
+	}
+	for _, m := range msgs {
+		ps.SaveMessage(m)
+	}
 }
 
 func (q *Queue) collectPendingLocked(sessionID, toolName, now string) []Message {
@@ -169,6 +244,9 @@ func (q *Queue) collectPendingLocked(sessionID, toolName, now string) []Message 
 	for i := range q.msgs {
 		m := &q.msgs[i]
 		if m.Status != StatusPending {
+			continue
+		}
+		if m.TargetSession != "" && m.TargetSession != sessionID {
 			continue
 		}
 		m.Status = StatusDelivered
@@ -201,20 +279,26 @@ func (q *Queue) Acknowledge(idOrAll, note string) int {
 	if q.scrubFn != nil && cleanNote != "" {
 		cleanNote = q.scrubFn(cleanNote)
 	}
-	count := q.ackMatchingLocked(target, ackAll, cleanNote, now)
-	if count > 0 {
+	acked := q.ackMatchingLocked(target, ackAll, cleanNote, now)
+	if len(acked) > 0 {
 		q.recountActiveLocked()
 	}
+	ps := q.store
 	q.mu.Unlock()
 
-	if count > 0 {
+	if ps != nil {
+		for _, m := range acked {
+			ps.SaveMessage(m)
+		}
+	}
+	if len(acked) > 0 {
 		q.notify()
 	}
-	return count
+	return len(acked)
 }
 
-func (q *Queue) ackMatchingLocked(target string, ackAll bool, cleanNote, now string) int {
-	count := 0
+func (q *Queue) ackMatchingLocked(target string, ackAll bool, cleanNote, now string) []Message {
+	var acked []Message
 	for i := range q.msgs {
 		m := &q.msgs[i]
 		if m.Status == StatusAcknowledged {
@@ -231,9 +315,9 @@ func (q *Queue) ackMatchingLocked(target string, ackAll bool, cleanNote, now str
 		if cleanNote != "" {
 			m.AckNote = cleanNote
 		}
-		count++
+		acked = append(acked, *m)
 	}
-	return count
+	return acked
 }
 
 // Delete removes a message by ID.
@@ -253,7 +337,11 @@ func (q *Queue) Delete(id string) bool {
 	if found {
 		q.recountActiveLocked()
 	}
+	ps := q.store
 	q.mu.Unlock()
+	if found && ps != nil {
+		ps.DeleteMessage(id)
+	}
 	if found {
 		q.notify()
 	}
@@ -284,7 +372,11 @@ func (q *Queue) Clear(onlyAcknowledged bool) int {
 	if removed > 0 {
 		q.recountActiveLocked()
 	}
+	ps := q.store
 	q.mu.Unlock()
+	if removed > 0 && ps != nil {
+		ps.ClearMessages(onlyAcknowledged)
+	}
 	if removed > 0 {
 		q.notify()
 	}
