@@ -293,20 +293,24 @@ func (s *Server) telemetryMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 			meta = remoteMeta{remote: "stdio", transport: "stdio"}
 		}
 		sid := s.recordSessionMeta(req, meta)
-		s.hub.LogCtx(telemetry.LevelDebug, "MCP", telemetry.LogContext{
-			SessionID:  sid,
-			ClientName: s.hub.ClientNameForSession(sid),
-			Fields:     map[string]string{"method": method, "transport": meta.transport, "remote": meta.remote},
-		}, "--> %s transport=%s remote=%s", method, meta.transport, meta.remote)
-		res, err := next(ctx, method, req)
-		if err != nil {
-			s.hub.LogCtx(telemetry.LevelWarn, "MCP", telemetry.LogContext{
+		if s.hub.Enabled(telemetry.LevelDebug) {
+			s.hub.LogCtx(telemetry.LevelDebug, "MCP", telemetry.LogContext{
 				SessionID:  sid,
 				ClientName: s.hub.ClientNameForSession(sid),
-				DurationMs: time.Since(t0).Milliseconds(),
-				Error:      err.Error(),
 				Fields:     map[string]string{"method": method, "transport": meta.transport, "remote": meta.remote},
-			}, "<-- %s error (%dms): %v", method, time.Since(t0).Milliseconds(), err)
+			}, "--> %s transport=%s remote=%s", method, meta.transport, meta.remote)
+		}
+		res, err := next(ctx, method, req)
+		if err != nil {
+			if s.hub.Enabled(telemetry.LevelWarn) {
+				s.hub.LogCtx(telemetry.LevelWarn, "MCP", telemetry.LogContext{
+					SessionID:  sid,
+					ClientName: s.hub.ClientNameForSession(sid),
+					DurationMs: time.Since(t0).Milliseconds(),
+					Error:      err.Error(),
+					Fields:     map[string]string{"method": method, "transport": meta.transport, "remote": meta.remote},
+				}, "<-- %s error (%dms): %v", method, time.Since(t0).Milliseconds(), err)
+			}
 		} else if ir, ok := res.(*mcp.InitializeResult); ok {
 			ir.Instructions = s.buildInstructions()
 		}
@@ -505,7 +509,7 @@ func (s *Server) runTool(
 	device, workDir, paths := s.extractAuditContext(args)
 	auditID := s.hub.StartAudit(telemetry.AuditEntry{
 		Tool: name, Mode: string(mode), Target: target,
-		SessionID: sessID, ClientName: s.hub.ClientNameForSession(sessID),
+		SessionID: sessID,
 		Device: device, WorkingDir: workDir, Paths: paths,
 		SSHProfile: sshProf, SSHTarget: sshTgt, Args: string(argsJSON), Usage: usage,
 	})

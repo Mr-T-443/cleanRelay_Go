@@ -530,6 +530,18 @@ func (s *Store) Mode() PermissionMode {
 	return m
 }
 
+// StatusSummary returns lightweight status fields under a single RLock with zero slice clones.
+func (s *Store) StatusSummary() (mode PermissionMode, projectRoot string, folderJail, allowSudo bool, sshProfiles int) {
+	s.mu.RLock()
+	mode = s.settings.Mode
+	projectRoot = s.settings.ProjectRoot
+	folderJail = s.settings.FolderJail
+	allowSudo = s.settings.AllowSudo
+	sshProfiles = len(s.settings.SSHProfiles)
+	s.mu.RUnlock()
+	return mode, projectRoot, folderJail, allowSudo, sshProfiles
+}
+
 // FastLimits returns hot-path execution limits without cloning Settings slices.
 func (s *Store) FastLimits() (PermissionMode, int, int, int) {
 	s.mu.RLock()

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cleanrelay/internal/config"
@@ -20,8 +21,9 @@ const (
 	maxQueryLimit      = 200
 	defaultMaxOutBytes = 256 * 1024
 	pruneEveryNInserts = 100
-	asyncQueueCap      = 512
-	asyncMaxBatch      = 64
+	asyncQueueCap      = 1024
+	asyncMaxBatch      = 128
+	asyncCoalesceWait  = 1500 * time.Microsecond
 )
 
 // SessionRecord captures metadata for an AI client session.
@@ -101,6 +103,7 @@ type Store struct {
 	stmtReadEntry   *sql.Stmt
 	writeCh         chan asyncWriteItem
 	writerDone      chan struct{}
+	pendingWrites   atomic.Int64
 	closed          bool
 }
 
@@ -170,10 +173,10 @@ func (s *Store) prepareStatements() error {
 	}
 	if s.stmtBumpSession, err = s.db.Prepare(`
 		INSERT INTO sessions (session_id, created_at, last_seen_at, call_count)
-		VALUES (?, ?, ?, 1)
+		VALUES (?, ?, ?, ?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			last_seen_at = excluded.last_seen_at,
-			call_count = sessions.call_count + 1
+			call_count = sessions.call_count + excluded.call_count
 	`); err != nil {
 		return fmt.Errorf("prepare bump session: %w", err)
 	}
@@ -251,6 +254,7 @@ func (s *Store) RecordCallAsync(rec EntryRecord) {
 	queued := false
 	select {
 	case s.writeCh <- asyncWriteItem{rec: prepared}:
+		s.pendingWrites.Add(1)
 		queued = true
 	default:
 	}
@@ -261,8 +265,9 @@ func (s *Store) RecordCallAsync(rec EntryRecord) {
 }
 
 // Flush blocks until all previously queued async history records are committed.
+// Fast-paths to zero allocations when no async writes are pending.
 func (s *Store) Flush() {
-	if s == nil {
+	if s == nil || s.pendingWrites.Load() == 0 {
 		return
 	}
 	s.closeMu.RLock()
@@ -280,11 +285,20 @@ func (s *Store) writerLoop() {
 	defer close(s.writerDone)
 	batch := make([]EntryRecord, 0, asyncMaxBatch)
 	var flushes []chan struct{}
+	timer := time.NewTimer(asyncCoalesceWait)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
 	for item := range s.writeCh {
 		batch, flushes = appendAsyncItem(batch, flushes, item)
-		batch, flushes = drainQueuedAsync(s.writeCh, batch, flushes)
+		batch, flushes = drainQueuedAsync(s.writeCh, batch, flushes, timer)
 		if len(batch) > 0 {
 			s.commitBatch(batch)
+			s.pendingWrites.Add(-int64(len(batch)))
 			batch = batch[:0]
 		}
 		for _, f := range flushes {
@@ -301,7 +315,7 @@ func appendAsyncItem(batch []EntryRecord, flushes []chan struct{}, item asyncWri
 	return append(batch, item.rec), flushes
 }
 
-func drainQueuedAsync(ch chan asyncWriteItem, batch []EntryRecord, flushes []chan struct{}) ([]EntryRecord, []chan struct{}) {
+func drainQueuedAsync(ch chan asyncWriteItem, batch []EntryRecord, flushes []chan struct{}, timer *time.Timer) ([]EntryRecord, []chan struct{}) {
 	for len(batch) < asyncMaxBatch {
 		select {
 		case next, ok := <-ch:
@@ -310,10 +324,40 @@ func drainQueuedAsync(ch chan asyncWriteItem, batch []EntryRecord, flushes []cha
 			}
 			batch, flushes = appendAsyncItem(batch, flushes, next)
 		default:
-			return batch, flushes
+			if len(flushes) > 0 || len(batch) >= asyncMaxBatch {
+				return batch, flushes
+			}
+			return coalesceAsync(ch, batch, flushes, timer)
 		}
 	}
 	return batch, flushes
+}
+
+func coalesceAsync(ch chan asyncWriteItem, batch []EntryRecord, flushes []chan struct{}, timer *time.Timer) ([]EntryRecord, []chan struct{}) {
+	timer.Reset(asyncCoalesceWait)
+	for len(batch) < asyncMaxBatch && len(flushes) == 0 {
+		select {
+		case next, ok := <-ch:
+			if !ok {
+				stopTimerDrain(timer)
+				return batch, flushes
+			}
+			batch, flushes = appendAsyncItem(batch, flushes, next)
+		case <-timer.C:
+			return batch, flushes
+		}
+	}
+	stopTimerDrain(timer)
+	return batch, flushes
+}
+
+func stopTimerDrain(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
 }
 
 func (s *Store) commitBatch(batch []EntryRecord) {
@@ -335,6 +379,11 @@ func (s *Store) commitBatch(batch []EntryRecord) {
 	}
 }
 
+type sessionBumpAgg struct {
+	ts    string
+	count int64
+}
+
 func (s *Store) execBatchTxLocked(batch []EntryRecord) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -342,16 +391,23 @@ func (s *Store) execBatchTxLocked(batch []EntryRecord) error {
 	}
 	ins := tx.Stmt(s.stmtInsertEntry)
 	bump := tx.Stmt(s.stmtBumpSession)
+	sessAgg := make(map[string]sessionBumpAgg, 4)
 	for _, r := range batch {
 		if _, err := ins.Exec(r.SessionID, r.TimestampUTC, r.ToolName, r.Target, r.ArgumentsJSON, r.OutputText, boolToInt(r.IsError), r.DurationMs, boolToInt(r.Elevated)); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
 		if r.SessionID != "" {
-			if _, err := bump.Exec(r.SessionID, r.TimestampUTC, r.TimestampUTC); err != nil {
-				_ = tx.Rollback()
-				return err
-			}
+			cur := sessAgg[r.SessionID]
+			cur.ts = r.TimestampUTC
+			cur.count++
+			sessAgg[r.SessionID] = cur
+		}
+	}
+	for sid, agg := range sessAgg {
+		if _, err := bump.Exec(sid, agg.ts, agg.ts, agg.count); err != nil {
+			_ = tx.Rollback()
+			return err
 		}
 	}
 	return tx.Commit()
@@ -547,7 +603,7 @@ func (s *Store) insertCallTxLocked(rec EntryRecord, ts, target, args, out string
 	}
 	id, _ := res.LastInsertId()
 	if rec.SessionID != "" {
-		if _, sErr := tx.Stmt(s.stmtBumpSession).Exec(rec.SessionID, ts, ts); sErr != nil {
+		if _, sErr := tx.Stmt(s.stmtBumpSession).Exec(rec.SessionID, ts, ts, 1); sErr != nil {
 			_ = tx.Rollback()
 			return 0, sErr
 		}

@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"strings"
 
+	"cleanrelay/internal/cache"
+	"cleanrelay/internal/config"
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
+	"cleanrelay/internal/history"
+	"cleanrelay/internal/telemetry"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -100,23 +104,39 @@ func (s *Server) handleManageDevices() (string, error) {
 	return string(b), err
 }
 
+type manageStatusResponse struct {
+	Service        string                  `json:"service"`
+	Version        string                  `json:"version"`
+	Mode           config.PermissionMode   `json:"mode"`
+	ProjectRoot    string                  `json:"project_root"`
+	FolderJail     bool                    `json:"folder_jail"`
+	AllowSudo      bool                    `json:"allow_sudo"`
+	ActiveSessions int                     `json:"active_sessions"`
+	Terminals      int                     `json:"terminals"`
+	SSHProfiles    int                     `json:"ssh_profiles"`
+	Cache          cache.Metrics           `json:"cache"`
+	Stats          telemetry.StatsSnapshot `json:"stats"`
+	History        *history.Stats          `json:"history,omitempty"`
+}
+
 func (s *Server) handleManageStatus() (string, error) {
-	st := s.store.Redacted()
-	payload := map[string]any{
-		"service":         ServerName,
-		"version":         ServerVersion,
-		"mode":            st.Mode,
-		"project_root":    st.ProjectRoot,
-		"folder_jail":     st.FolderJail,
-		"allow_sudo":      st.AllowSudo,
-		"active_sessions": s.ActiveSessions(),
-		"terminals":       len(s.exec.List()),
-		"ssh_profiles":    len(st.SSHProfiles),
-		"cache":           s.cache.Stats(),
-		"stats":           s.hub.Stats(),
+	mode, root, jail, allowSudo, sshCount := s.store.StatusSummary()
+	payload := manageStatusResponse{
+		Service:        ServerName,
+		Version:        ServerVersion,
+		Mode:           mode,
+		ProjectRoot:    root,
+		FolderJail:     jail,
+		AllowSudo:      allowSudo,
+		ActiveSessions: s.ActiveSessions(),
+		Terminals:      s.exec.Count(),
+		SSHProfiles:    sshCount,
+		Cache:          s.cache.Stats(),
+		Stats:          s.hub.Stats(),
 	}
 	if s.history != nil {
-		payload["history"] = s.history.Stats()
+		hs := s.history.Stats()
+		payload.History = &hs
 	}
 	b, err := json.Marshal(payload)
 	return string(b), err

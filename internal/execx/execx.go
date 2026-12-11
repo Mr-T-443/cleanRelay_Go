@@ -866,6 +866,14 @@ func (m *Manager) StopAll() {
 	}
 }
 
+// Count returns the number of tracked interactive sessions without cloning or sorting.
+func (m *Manager) Count() int {
+	m.mu.RLock()
+	n := len(m.sessions)
+	m.mu.RUnlock()
+	return n
+}
+
 func (m *Manager) List() []SessionSnapshot {
 	m.mu.RLock()
 	out := make([]SessionSnapshot, 0, len(m.sessions))

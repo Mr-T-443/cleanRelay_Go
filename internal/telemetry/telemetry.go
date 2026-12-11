@@ -285,6 +285,11 @@ func (h *Hub) Level() string {
 	return levelName(Level(h.level.Load()))
 }
 
+// Enabled reports whether log level lvl passes the current hub threshold (lock-free).
+func (h *Hub) Enabled(lvl Level) bool {
+	return int32(lvl) >= h.level.Load()
+}
+
 // MaxLogs returns the current in-memory diagnostic log ring buffer capacity.
 func (h *Hub) MaxLogs() int {
 	h.mu.RLock()
@@ -368,10 +373,16 @@ func (h *Hub) LogCtx(lvl Level, component string, lctx LogContext, format string
 	if int32(lvl) < h.level.Load() {
 		return
 	}
-	msg := h.scrub(fmt.Sprintf(format, args...))
+	msg := format
+	if len(args) > 0 {
+		msg = fmt.Sprintf(format, args...)
+	}
+	msg = h.scrub(msg)
+	var tsBuf [32]byte
+	ts := string(time.Now().AppendFormat(tsBuf[:0], "2006-01-02 15:04:05.000"))
 	entry := LogEntry{
 		Seq:        h.logSeq.Add(1),
-		Timestamp:  time.Now().Format("2006-01-02 15:04:05.000"),
+		Timestamp:  ts,
 		Level:      levelName(lvl),
 		Component:  component,
 		Message:    msg,
@@ -387,7 +398,9 @@ func (h *Hub) LogCtx(lvl Level, component string, lctx LogContext, format string
 
 	h.mu.Lock()
 	h.pushLogLocked(entry)
-	h.writeSinkLocked(entry)
+	if !h.stdioQuiet || h.logFile != nil {
+		h.writeSinkLocked(entry)
+	}
 	h.mu.Unlock()
 	h.version.Add(1)
 
@@ -400,11 +413,18 @@ func (h *Hub) scrubFields(in map[string]string) map[string]string {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = h.scrub(v)
+	h.mu.RLock()
+	fn := h.scrubFn
+	h.mu.RUnlock()
+	if fn == nil {
+		return in
 	}
-	return out
+	for k, v := range in {
+		if s := fn(v); s != v {
+			in[k] = s
+		}
+	}
+	return in
 }
 
 func (h *Hub) pushLogLocked(entry LogEntry) {
@@ -447,6 +467,7 @@ func (h *Hub) RecordClient(id, name, version, protocol, transport, remote string
 	now := time.Now()
 	h.mu.Lock()
 	rec, ok := h.clients[id]
+	metaChanged := !ok
 	if !ok {
 		rec = &ClientRecord{
 			ID:        id,
@@ -458,29 +479,35 @@ func (h *Hub) RecordClient(id, name, version, protocol, transport, remote string
 			FirstSeen: now,
 		}
 		h.clients[id] = rec
-	}
-	if name != "" {
-		rec.Name = name
-	}
-	if version != "" {
-		rec.Version = version
-	}
-	if protocol != "" {
-		rec.Protocol = protocol
-	}
-	if transport != "" {
-		rec.Transport = transport
-	}
-	if remote != "" {
-		rec.Remote = remote
+	} else {
+		metaChanged = updateClientMeta(rec, name, version, protocol, transport, remote)
 	}
 	rec.LastSeen = now
 	rec.Requests++
 	h.mu.Unlock()
-	h.version.Add(1)
-	if h.subCount.Load() > 0 {
-		h.Broadcast(Event{Type: "clients_changed", Data: h.ListClients()})
+	if metaChanged {
+		h.version.Add(1)
+		if h.subCount.Load() > 0 {
+			h.Broadcast(Event{Type: "clients_changed", Data: h.ListClients()})
+		}
 	}
+}
+
+func updateClientMeta(rec *ClientRecord, name, version, protocol, transport, remote string) bool {
+	c1 := setIfChanged(&rec.Name, name)
+	c2 := setIfChanged(&rec.Version, version)
+	c3 := setIfChanged(&rec.Protocol, protocol)
+	c4 := setIfChanged(&rec.Transport, transport)
+	c5 := setIfChanged(&rec.Remote, remote)
+	return c1 || c2 || c3 || c4 || c5
+}
+
+func setIfChanged(dst *string, val string) bool {
+	if val == "" || *dst == val {
+		return false
+	}
+	*dst = val
+	return true
 }
 
 func (h *Hub) ListClients() []ClientRecord {
