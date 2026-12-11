@@ -9,23 +9,27 @@
 ## Core Capabilities
 
 - **7 Orthogonal MCP Tools (Deterministic Alphabetical Order for Prompt-Cache Stability):**
-  - `batch` — Dependency-aware DAG executor (`steps[]` with `depends_on`, Kahn cycle detection, `fail_fast`, bounded concurrency) across mixed `local` + SSH targets.
-  - `exec` — One-shot `cmd`, concurrent `cmds[]`, persistent interactive PTYs (`start`, `send`, `read`, `resize`, `signal`, `list`, `kill`, `kill_elevated`), ANSI stripping for LLM reads, and explicit opt-in `elevated` (`sudo -n`).
+  - `batch` — Dependency-aware DAG executor (`steps[]` with `depends_on`, Kahn cycle detection, `fail_fast`, bounded concurrency) with 1-line structured JSON `BatchSummary` headers across mixed `local` + SSH targets.
+  - `exec` — One-shot `cmd`, concurrent `cmds[]`, headless VT100/xterm collaborative PTY/SSH sessions (`start`, `send`, `read`, `wait`, `resize`, `signal`, `list`, `kill`, `kill_elevated`) with 5 token-efficient views (`screen`, `delta`, `tail`, `range`, `search`), monotonic `since` cursors, named `keys` (`Ctrl+C`, `Enter`, arrows), `wait_for` regex / `idle_ms` settle, WebUI **Human Lock** (`ERR_USER_CONTROL`), SQLite FTS5 transcript persistence, sideband exit notices, and explicit opt-in `elevated` (`sudo -n`).
   - `history` — Persistent SQLite WAL + FTS5 query tool (`sessions`, `recent`, `search`, `read`, `stats`) with automatic secret redaction.
-  - `manage` — `mkdir`, `mv`, `cp`, `rm`, argv-safe `git`, workspace `pwd`/`cd`, `devices` (lists `local` + all SSH profiles), `status`, and `ack` (explicitly acknowledges live user guidance messages) across `local` or any SSH target.
-  - `read` — File/line-slice reads, concurrent `paths[]`, directory listings/trees, metadata + SHA-256, unified `diff_with`, or SSRF-safe `https://` fetch across `local` or SSH targets (SFTP + SSH fallback).
-  - `search` — Parallel grep/regex content search and filename search on `local` or SSH targets.
-  - `write` — Atomic full writes, `append`, line patches, snippet `old`/`new` or `edits[]`, `dry_run` diffs, and concurrent `files[]` with deadlock-free per-path locks locally and atomic SFTP temp+rename (with base64-over-SSH fallback) remotely.
+  - `manage` — `mkdir`, `mv`, `cp`, `rm`, argv-safe read-only `git`, workspace `pwd`/`cd`, SFTP `push`/`pull`, `devices` (lists `local` + all SSH profiles), `status`, and `ack` (explicitly acknowledges live user guidance messages) across `local` or any SSH target.
+  - `read` — File/line-slice reads, concurrent `paths[]`, directory listings/trees, metadata + SHA-256, unified `diff_with`, or SSRF-safe `https://` fetch across `local` or SSH targets (SFTP + SSH fallback, opt-in per-profile TTL caching).
+  - `search` — Parallel zero-regex literal fast path or regex content search and filename search on `local` or SSH targets.
+  - `write` — Atomic full writes, `append`, line patches, snippet `old`/`new` or `edits[]` (with nearest-line fuzzy `ERR_EDIT_MISMATCH` hints), compact JSON `WriteAck` by default (`dry_run`/`diff` for full unified diffs), and concurrent `files[]` with deadlock-free per-path locks locally and atomic SFTP temp+rename remotely.
+- **Structured AI Ergonomics & Multi-Target Cache:**
+  - Unified JSON `ToolError` envelope across 12 stable error codes (`ERR_INVALID_ARGS`, `ERR_NOT_FOUND`, `ERR_JAIL_VIOLATION`, `ERR_SAFETY_BLOCKED`, `ERR_READONLY_MODE`, `ERR_PERMISSION_DENIED`, `ERR_APPROVAL_TIMEOUT`, `ERR_EDIT_MISMATCH`, `ERR_CMD_TIMEOUT`, `ERR_SSH_CONNECTION`, `ERR_USER_CONTROL`, `ERR_INTERNAL`) with `retryable`, `hint`, and `details`.
+  - Target-namespaced `WorkspaceCache` with shared global memory cap: stat-validated LRU + multi-root `fsnotify` watcher with custom exclude globs/depth locally, plus opt-in per-SSH-profile TTL caching with instant auto-invalidation on remote mutations.
 - **Security & Split-Horizon Networking:**
   - Constant-time token verification (`Authorization: Bearer`, `x-cleanrelay-token`, `x-web2pc-token`, `/mcp/<tok>`), atomic `0600` persistence, and live rotation (`POST /api/token/rotate`).
-  - Automatic longest-first secret redaction across logs, audit trails, SSE streams, SQLite history, and tool outputs.
+  - Automatic longest-first secret redaction across logs, audit trails, SSE streams, SQLite history, terminal transcripts, and tool outputs.
   - Symlink-safe path guard with optional `folder_jail` and `protect_data_dir` (blocks reads and writes inside `~/.cleanrelay`).
-  - Strict split-horizon boundary: tunnel traffic (`CF-Connecting-IP`, `CF-Ray`, `Tailscale-Funnel-Request`, etc.) is limited to `/mcp*`, `/.well-known/*`, and `/oauth/*`; WebUI, `/api/*`, and `/ws/*` return `404` over tunnels.
+  - Strict split-horizon boundary: tunnel traffic (`CF-Connecting-IP`, `CF-Ray`, `Tailscale-Funnel-Request`, etc.) is limited to `/mcp*`, `/.well-known/*`, and `/oauth/*`; WebUI, `/api/*`, `/ws/*`, and `/debug/pprof/*` return `404` over tunnels.
   - Dual-stack IPv4/IPv6 listener, Cloudflare Quick/Named Tunnel supervisor, native Tailscale Funnel (`-public-url`, `-no-tunnel`), and OAuth 2.1 (DCR + PKCE).
 - **Embedded TypeScript WebUI (`web/` → `internal/webui/dist`):**
-  - React 19 + Tailwind CSS v4 + `xterm.js` + `uPlot` compiled into static assets and embedded via `//go:embed`.
-  - **9 Views:** Overview, **Live Guidance** (non-interrupting user-to-AI steering queue with `pending` → `delivered` → `acknowledged` status), Approvals & Safety, MCP Activity, **History (FTS5)**, System & Cache, Clients & Terminal (with `^C`/`^D` signals, `Kill Elevated`, and live AI terminal attach), Diagnostic Logs, and Settings & SSH (with `allow_sudo`, `protect_data_dir`, live **Rotate Token**, **View INI**, and SSH profile CRUD/Test/Trust).
-- **Complete Single-File INI Config:**
+  - React 19 + Tailwind CSS v4 + `xterm.js` + `uPlot` compiled into static assets and embedded via `//go:embed`, synced via payload-carrying delta SSE events, 80ms burst micro-batching, and conditional `/api/state?since_ver=` (`304 Not Modified`).
+  - **9 Views:** Overview, **Live Guidance**, Approvals & Safety (with session auto-approval rules), **MCP Activity** (collapsible KPI strip, smart 1-line summaries, zero-dependency JSON/diff/shell syntax highlighting, tabbed inspection), **History (FTS5)** (live new-entries sync + JSONL export), **System & Cache** (tabbed Local + SSH Multi-Target Cache & Index Manager), **MCP Terminal** (persistent mounted tabs, WS auto-reconnect, Human Lock "Take Over / Hand Back", FTS5 transcript search & 1-click Respawn), Diagnostic Logs, and Settings & SSH.
+- **Modern CLI & Single-File INI Config:**
+  - TTY, terminal-width, and `NO_COLOR`-aware side-by-side startup banner + half-block QR, single-line colorized runtime activity logs, masked tokens in logs, shutdown summary, `cleanrelay doctor`, and grouped `--help`.
   - Every knob configurable via `config.ini` (`[server]`, `[limits]`, `[security]`, `[mcp]`, `[instructions]`, `[history]`, `[terminal]`, `[tunnel]`, `[logging]`, `[safety]`, `[ssh.<name>]`).
   - Precedence: `CLI flags > CLEANRELAY_* env > config.ini > ~/.cleanrelay/config.json > defaults`.
 
@@ -64,8 +68,9 @@ make release
 ```text
 cleanrelay [flags] [project_dir]
 cleanrelay conf                 Open config.ini in $VISUAL / $EDITOR
+cleanrelay doctor               Verify config, history DB, binaries, port & SSH profiles
 cleanrelay version              Print version
-cleanrelay help                 Show usage and flags
+cleanrelay help                 Show grouped usage and flags
 
   -config string                Path to config.ini (or CLEANRELAY_CONFIG)
   -data-dir string              Data directory (default ~/.cleanrelay, or CLEANRELAY_DATA_DIR)
@@ -101,6 +106,8 @@ make release      # Build static CGO_ENABLED=0 binary (./cleanrelay)
 make native       # CPU-tuned static build (GOAMD64=v3 / GOARM64)
 make pgo          # Collect merged CPU profile into cmd/cleanrelay/default.pgo
 make pgo-release  # Build static binary with Go Profile-Guided Optimization (-pgo)
+make pgo-native   # Build CPU-tuned (GOAMD64=v3 / GOARM64) static binary with PGO
+make perf-check   # Run audit + bench + stress regression gate
 make cross-build  # Parallel build of 12 OS/arch targets into dist/
 make test         # Run go test -race -v ./...
 make fuzz         # Run native Go fuzz tests (INI, path jail, FTS5, shell quoting)

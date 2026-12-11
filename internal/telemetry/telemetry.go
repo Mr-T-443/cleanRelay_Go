@@ -448,20 +448,59 @@ func (h *Hub) pushLogLocked(entry LogEntry) {
 }
 
 func (h *Hub) writeSinkLocked(e LogEntry) {
-	var line string
-	if h.jsonLogs {
-		b, _ := json.Marshal(e)
-		line = string(b) + "\n"
-	} else if h.useColor {
-		line = fmt.Sprintf("%s \x1b[%sm[%-5s]\x1b[0m [%-5s] %s\n", e.Timestamp, levelColor(e.Level), strings.ToUpper(e.Level), e.Component, e.Message)
-	} else {
-		line = fmt.Sprintf("%s [%-5s] [%-5s] %s\n", e.Timestamp, strings.ToUpper(e.Level), e.Component, e.Message)
-	}
+	fileLine := formatPlainOrJSONLog(e, h.jsonLogs)
 	if !h.stdioQuiet {
-		_, _ = os.Stderr.WriteString(line)
+		if h.jsonLogs || !h.useColor {
+			_, _ = os.Stderr.WriteString(fileLine)
+		} else {
+			_, _ = os.Stderr.WriteString(formatColorTTYLog(e))
+		}
 	}
 	if h.logFile != nil {
-		_, _ = h.logFile.WriteString(line)
+		_, _ = h.logFile.WriteString(fileLine)
+	}
+}
+
+func formatPlainOrJSONLog(e LogEntry, asJSON bool) string {
+	if asJSON {
+		b, _ := json.Marshal(e)
+		return string(b) + "\n"
+	}
+	return fmt.Sprintf("%s [%-5s] [%-4s] %s\n", e.Timestamp, strings.ToUpper(e.Level), e.Component, e.Message)
+}
+
+func formatColorTTYLog(e LogEntry) string {
+	shortTS := e.Timestamp
+	if len(shortTS) >= 19 {
+		shortTS = shortTS[11:19]
+	}
+	tag := e.Component
+	if len(tag) > 4 {
+		tag = tag[:4]
+	}
+	return fmt.Sprintf("\x1b[90m%s\x1b[0m \x1b[%sm%-4s\x1b[0m %s\n", shortTS, componentColor(e.Component, e.Level), tag, e.Message)
+}
+
+func componentColor(comp, lvl string) string {
+	switch lvl {
+	case "error":
+		return "1;31"
+	case "warn":
+		return "33"
+	case "debug", "trace":
+		return "90"
+	}
+	switch comp {
+	case "OK":
+		return "32"
+	case "SSH", "TUN":
+		return "36"
+	case "GATE", "SEC", "SAFE":
+		return "33"
+	case "CACH", "HIST":
+		return "35"
+	default:
+		return "34"
 	}
 }
 
@@ -543,8 +582,8 @@ func (h *Hub) StartAudit(entry AuditEntry) string {
 	h.mu.Unlock()
 	h.version.Add(1)
 
-	if int32(LevelInfo) >= h.level.Load() {
-		h.LogCtx(LevelInfo, "TOOL", LogContext{
+	if int32(LevelDebug) >= h.level.Load() {
+		h.LogCtx(LevelDebug, "TOOL", LogContext{
 			SessionID: entry.SessionID, ClientName: entry.ClientName,
 			Device: entry.Device, Tool: entry.Tool, RequestID: entry.ID,
 			Fields: buildAuditStartFields(entry),
@@ -885,18 +924,25 @@ func (h *Hub) logAuditCompletion(u AuditEntry) {
 		Error:      u.Error,
 		Fields:     buildAuditDoneFields(u),
 	}
+	tgt := Truncate(strings.TrimSpace(u.Target), 72)
 	switch u.Status {
 	case "allowed", "approved":
-		h.LogCtx(LevelInfo, "OK", lctx, "<-- %-7s %s (%dms, exec=%dms, wait=%dms, cache=%v, dev=%s)",
-			u.Tool, u.Status, u.DurationMs, u.ExecMs, u.GateWaitMs, u.CacheHit, u.Device)
+		suffix := fmt.Sprintf("%dms", u.DurationMs)
+		if u.CacheHit {
+			suffix += " · cache"
+		}
+		if u.GateWaitMs > 0 {
+			suffix += fmt.Sprintf(" · wait=%dms", u.GateWaitMs)
+		}
+		h.LogCtx(LevelInfo, "OK", lctx, "✓ %-6s %-8s %s (%s)", u.Tool, u.Device, tgt, suffix)
 	case "denied", "timeout":
-		h.LogCtx(LevelWarn, "DENY", lctx, "<-- %-7s [%s] (%dms, wait=%dms, dev=%s) %s",
-			u.Tool, u.Status, u.DurationMs, u.GateWaitMs, u.Device, u.Error)
+		h.LogCtx(LevelWarn, "DENY", lctx, "✗ %-6s %-8s [%s] %s (%dms) %s",
+			u.Tool, u.Device, u.Status, tgt, u.DurationMs, u.Error)
 	case "waiting_approval":
-		h.LogCtx(LevelInfo, "GATE", lctx, "||| %-7s waiting approval: %s (dev=%s)", u.Tool, u.Target, u.Device)
+		h.LogCtx(LevelInfo, "GATE", lctx, "… %-6s %-8s waiting approval: %s", u.Tool, u.Device, tgt)
 	default:
-		h.LogCtx(LevelError, "ERR", lctx, "<-- %-7s [%s] (%dms, dev=%s) %s | %s",
-			u.Tool, u.Status, u.DurationMs, u.Device, u.Error, u.Hint)
+		h.LogCtx(LevelError, "ERR", lctx, "✗ %-6s %-8s [%s] %s (%dms) %s",
+			u.Tool, u.Device, u.Status, tgt, u.DurationMs, u.Error)
 	}
 }
 
@@ -987,6 +1033,12 @@ func levelColor(l string) string {
 }
 
 func isTTY(f *os.File) bool {
+	if _, noColor := os.LookupEnv("NO_COLOR"); noColor {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
+		return false
+	}
 	st, err := f.Stat()
 	return err == nil && (st.Mode()&os.ModeCharDevice) != 0
 }

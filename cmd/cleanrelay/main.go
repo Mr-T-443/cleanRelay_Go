@@ -116,6 +116,7 @@ func parseFlags() (cliFlags, string) {
 	flag.BoolVar(&f.quiet, "quiet", false, "suppress stderr logs and startup banner")
 	flag.StringVar(&f.systemInstructionsFile, "system-instructions-file", "", "optional system instructions file path")
 	flag.StringVar(&f.systemInstructionsText, "system-instructions", "", "optional custom system instructions text")
+	flag.Usage = printHelp
 	flag.Parse()
 
 	f.set = make(map[string]bool)
@@ -269,7 +270,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 			if !f.quiet && !f.stdio {
 				fmt.Fprintf(os.Stderr, "MCP URL: %s/mcp/%s\n", ts.PublicURL, store.Token())
 			}
-			hub.Log(telemetry.LevelInfo, "TUN", "Cloudflare tunnel ready: %s", ts.PublicURL)
+			hub.Log(telemetry.LevelInfo, "TUN", "Cloudflare tunnel ready: %s/mcp/%s", ts.PublicURL, termui.MaskToken(store.Token()))
 		} else if ts.Error != "" {
 			hub.Log(telemetry.LevelWarn, "TUN", "Cloudflare tunnel %s: %s", ts.Status, ts.Error)
 		}
@@ -333,42 +334,50 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 		<-ctx.Done()
 	}
 
-	hub.Log(telemetry.LevelInfo, "SYS", "Shutting down...")
+	activeTerms := execMgr.Count()
 	tunMgr.Stop()
 	execMgr.StopAll()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
+	stSnap := hub.Stats()
+	hub.Log(telemetry.LevelInfo, "SYS", "Shutdown complete (calls=%d, errors=%d, terminals_stopped=%d, uptime=%ds)",
+		stSnap.TotalCalls, stSnap.TotalErrors, activeTerms, stSnap.UptimeSec)
 }
 
 func logStartup(f cliFlags, st config.Settings, store *config.Store, fsSvc *fsops.Service, hub *telemetry.Hub, access netinfo.AccessInfo) {
-	if !f.quiet && !f.stdio && !f.logJSON {
+	pub := strings.TrimRight(strings.TrimSpace(f.publicURL), "/")
+	bannerPrinted := !f.quiet && !f.stdio && !f.logJSON
+	if bannerPrinted {
 		termui.PrintBanner(os.Stderr, termui.BannerData{
 			Version:    mcpserver.ServerVersion,
 			Platform:   runtime.GOOS + "/" + runtime.GOARCH,
 			Mode:       string(st.Mode),
 			Project:    st.ProjectRoot,
 			ConfigPath: store.ConfigINIPath(),
+			CacheMB:    st.CacheMB,
+			HistoryOn:  st.History.Enabled,
+			SSHCount:   len(st.SSHProfiles),
+			PublicURL:  pub,
 			NoTunnel:   f.noTunnel,
 			ShowQR:     !f.noQR,
 			Access:     access,
 		})
 	}
-	hub.Log(telemetry.LevelInfo, "SYS", "cleanRelay_Go v%s (%s/%s) mode=%s port=%d lan=%v dual_stack=%v cache=%dMB",
+	lvl := telemetry.LevelInfo
+	if bannerPrinted {
+		lvl = telemetry.LevelDebug
+	}
+	hub.Log(lvl, "SYS", "cleanRelay_Go v%s (%s/%s) mode=%s port=%d lan=%v dual_stack=%v cache=%dMB",
 		mcpserver.ServerVersion, runtime.GOOS, runtime.GOARCH, st.Mode, access.Port, f.lan, access.DualStack, st.CacheMB)
-	hub.Log(telemetry.LevelInfo, "SYS", "Project:   %s (rules=%v)", st.ProjectRoot, fsSvc.DetectInstructionFiles())
-	hub.Log(telemetry.LevelInfo, "SYS", "Dashboard: %s", access.PrimaryURL)
-	if pub := strings.TrimRight(strings.TrimSpace(f.publicURL), "/"); pub != "" {
+	hub.Log(lvl, "SYS", "Project:   %s (rules=%v)", st.ProjectRoot, fsSvc.DetectInstructionFiles())
+	hub.Log(lvl, "SYS", "Dashboard: %s", access.PrimaryURL)
+	if pub != "" {
 		if !f.quiet && !f.stdio {
 			fmt.Fprintf(os.Stderr, "Public MCP URL: %s/mcp/%s\n", pub, store.Token())
 		}
-		hub.Log(telemetry.LevelInfo, "TUN", "Public MCP base: %s", pub)
+		hub.Log(telemetry.LevelInfo, "TUN", "Public MCP ready: %s/mcp/%s", pub, termui.MaskToken(store.Token()))
 	}
-}
-
-func printHelp() {
-	fmt.Fprintf(os.Stderr, "Usage:\n  cleanrelay [flags] [project_dir]\n  cleanrelay conf                 Open config.ini in $VISUAL / $EDITOR\n  cleanrelay doctor               Verify config, history DB, binaries, port & SSH profiles\n  cleanrelay version              Print version\n  cleanrelay help                 Show this help message\n\nExamples:\n  cleanrelay .                    Random free port, dual-stack IPv4+IPv6 loopback\n  cleanrelay -lan .               Expose WebUI on whole LAN (IPv4+IPv6+hostname+QR)\n  cleanrelay -lan -port 9494 .    Pin port 9494 on whole LAN\n  cleanrelay -dump-config         Print active INI configuration\n\nFlags:\n")
-	flag.PrintDefaults()
 }
 
 func applyINIRuntimeFlags(f *cliFlags, rt config.RuntimeFlags) {
