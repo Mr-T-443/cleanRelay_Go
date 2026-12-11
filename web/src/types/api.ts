@@ -20,6 +20,10 @@ export interface SSHProfile {
   password?: string;
   has_passphrase?: boolean;
   has_password?: boolean;
+  default_cwd?: string;
+  tags?: string;
+  allow_sudo?: boolean;
+  connect_timeout_sec?: number;
   insecure_host_key?: boolean;
   description?: string;
 }
@@ -42,6 +46,9 @@ export interface Settings {
   project_root: string;
   recent_projects: string[];
   folder_jail: boolean;
+  protect_data_dir?: boolean;
+  allow_sudo?: boolean;
+  sudo_command?: string;
   cache_mb: number;
   max_concurrency: number;
   max_file_size_bytes: number;
@@ -239,8 +246,56 @@ export interface ExecSession {
   command: string;
   host?: string;
   status: string;
+  elevated?: boolean;
   exit_code?: number;
   started_at: string;
+}
+
+export interface HistoryStats {
+  enabled: boolean;
+  db_path: string;
+  total_sessions: number;
+  total_entries: number;
+  error_entries: number;
+  elevated_count: number;
+  db_bytes: number;
+}
+
+export interface HistorySession {
+  session_id: string;
+  client_name: string;
+  client_version: string;
+  hostname: string;
+  initial_cwd: string;
+  created_at: string;
+  last_seen_at: string;
+  call_count: number;
+}
+
+export interface HistoryEntrySummary {
+  id: number;
+  session_id: string;
+  timestamp_utc: string;
+  tool_name: string;
+  target: string;
+  arguments_json: string;
+  snippet: string;
+  is_error: boolean;
+  duration_ms: number;
+  elevated: boolean;
+}
+
+export interface HistoryEntryRecord {
+  id: number;
+  session_id: string;
+  timestamp_utc: string;
+  tool_name: string;
+  target: string;
+  arguments_json: string;
+  output_text: string;
+  is_error: boolean;
+  duration_ms: number;
+  elevated: boolean;
 }
 
 export interface PendingRequest {
@@ -315,6 +370,7 @@ export interface DashboardState {
   tunnel: TunnelState;
   mcp_url: string;
   stats: StatsSnapshot;
+  history_stats?: HistoryStats;
   cache: CacheMetrics;
   clients: ClientRecord[];
   tools: ToolDescriptor[];
@@ -341,6 +397,7 @@ export type NavTab =
   | 'overview'
   | 'approvals'
   | 'activity'
+  | 'history'
   | 'system'
   | 'terminal'
   | 'logs'

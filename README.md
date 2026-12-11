@@ -1,194 +1,108 @@
-# web2pc
+# cleanRelay_Go
 
-**Turn Gemini, ChatGPT, or Claude Web into your local & SSH coding agent — no CLI agent harness required.**
+**Single-binary Go MCP server, multi-device SSH relay, SQLite FTS5 history store, and real-time embedded WebUI.**
 
-`web2pc` runs a lightweight, single-binary MCP server on your machine and exposes it securely over **Cloudflare Tunnel**. You paste one URL into your existing web AI subscription (Gemini, Claude, or ChatGPT) so the AI can read, edit, search, and run commands on your PC — **and on any SSH-accessible machine** (like an OpenWrt router or Raspberry Pi) — while you monitor and control everything live from a local dashboard (`http://127.0.0.1:9494/`).
-
----
-
-## Table of Contents
-
-1. [5-Minute Beginner Quick Start](#5-minute-beginner-quick-start)
-2. [Connecting Your AI (Gemini, Claude, ChatGPT, Desktop)](#connecting-your-ai)
-3. [WebUI Control Plane Guide](#webui-control-plane-guide)
-4. [Configuration (`web2pc conf` & `config.ini`)](#configuration-web2pc-conf--configini)
-5. [SSH Profiles & Remote Devices (e.g. OpenWrt / Raspberry Pi)](#ssh-profiles--remote-devices)
-6. [Custom System Instructions](#custom-system-instructions)
-7. [MCP Tools Available to the AI](#mcp-tools-available-to-the-ai)
-8. [CLI Flags Reference](#cli-flags-reference)
-9. [Build, Cache & Cross-Compile (`CGO_ENABLED=0`)](#build-cache--cross-compile)
+`cleanRelay_Go` builds upon `web2pc` v3.0.1 and brings full architectural parity with `cleanRelay` — combining a minimalist, security-first Go engine (`CGO_ENABLED=0` static binary), **7 orthogonal MCP tools** with unified `target` routing (`local` or any SSH profile), persistent SQLite WAL + FTS5 execution history, split-horizon Cloudflare Tunnel / Tailscale Funnel / LAN networking, live `xterm.js` + `uPlot` embedded TypeScript WebUI, and a reusable transport-agnostic core (`internal/engine`) embeddable in future CLI or GUI AI harnesses.
 
 ---
 
-## 5-Minute Beginner Quick Start
+## Core Capabilities
 
-### Step 1: Install `web2pc`
-- **Option A — Download binary:** Grab your OS/arch binary from [GitHub Releases](https://github.com/Mr-T-443/web2pc/releases), mark executable (`chmod +x web2pc-*`), and move it to your `PATH` (e.g. `~/.local/bin/web2pc`).
-- **Option B — Build from source (requires Go 1.24+ and Node.js 20+ at build time only; end users need zero runtime dependencies):**
-  ```bash
-  git clone https://github.com/Mr-T-443/web2pc.git
-  cd web2pc
-  make install
-  ```
-
-### Step 2: Start `web2pc` in any project folder
-```bash
-cd /path/to/your/project
-web2pc .
-```
-- Your browser automatically opens **`http://127.0.0.1:9494/`** (the local-only Control Plane).
-- `web2pc` automatically downloads/starts `cloudflared` (if not already installed) and prints a unique HTTPS URL:
-  ```text
-  MCP URL: https://random-words.trycloudflare.com/mcp/<your-secret-token>
-  ```
-- **Tip:** Add shell aliases if you like:
-  ```bash
-  alias w2p='web2pc'
-  alias w2p-perm='web2pc . -mode permission'
-  ```
-
-### Step 3: Paste the MCP URL into your Web AI
-Click **Copy MCP Link** in the WebUI (or click one of the **Gemini Apps / Claude Connectors / ChatGPT Connectors** quick buttons to copy the link and open that AI's MCP page directly), paste the URL, and start chatting!
+- **7 Orthogonal MCP Tools (Deterministic Alphabetical Order for Prompt-Cache Stability):**
+  - `batch` — Dependency-aware DAG executor (`steps[]` with `depends_on`, Kahn cycle detection, `fail_fast`, bounded concurrency) across mixed `local` + SSH targets.
+  - `exec` — One-shot `cmd`, concurrent `cmds[]`, persistent interactive PTYs (`start`, `send`, `read`, `resize`, `signal`, `list`, `kill`, `kill_elevated`), ANSI stripping for LLM reads, and explicit opt-in `elevated` (`sudo -n`).
+  - `history` — Persistent SQLite WAL + FTS5 query tool (`sessions`, `recent`, `search`, `read`, `stats`) with automatic secret redaction.
+  - `manage` — `mkdir`, `mv`, `cp`, `rm`, argv-safe `git`, workspace `pwd`/`cd`, `devices` (lists `local` + all SSH profiles), and `status` across `local` or any SSH target.
+  - `read` — File/line-slice reads, concurrent `paths[]`, directory listings/trees, metadata + SHA-256, unified `diff_with`, or SSRF-safe `https://` fetch across `local` or SSH targets (SFTP + SSH fallback).
+  - `search` — Parallel grep/regex content search and filename search on `local` or SSH targets.
+  - `write` — Atomic full writes, `append`, line patches, snippet `old`/`new` or `edits[]`, `dry_run` diffs, and concurrent `files[]` with deadlock-free per-path locks locally and atomic SFTP temp+rename (with base64-over-SSH fallback) remotely.
+- **Security & Split-Horizon Networking:**
+  - Constant-time token verification (`Authorization: Bearer`, `x-cleanrelay-token`, `x-web2pc-token`, `/mcp/<tok>`), atomic `0600` persistence, and live rotation (`POST /api/token/rotate`).
+  - Automatic longest-first secret redaction across logs, audit trails, SSE streams, SQLite history, and tool outputs.
+  - Symlink-safe path guard with optional `folder_jail` and `protect_data_dir` (blocks reads and writes inside `~/.cleanrelay`).
+  - Strict split-horizon boundary: tunnel traffic (`CF-Connecting-IP`, `CF-Ray`, `Tailscale-Funnel-Request`, etc.) is limited to `/mcp*`, `/.well-known/*`, and `/oauth/*`; WebUI, `/api/*`, and `/ws/*` return `404` over tunnels.
+  - Dual-stack IPv4/IPv6 listener, Cloudflare Quick/Named Tunnel supervisor, native Tailscale Funnel (`-public-url`, `-no-tunnel`), and OAuth 2.1 (DCR + PKCE).
+- **Embedded TypeScript WebUI (`web/` → `internal/webui/dist`):**
+  - React 19 + Tailwind CSS v4 + `xterm.js` + `uPlot` compiled into static assets and embedded via `//go:embed`.
+  - **8 Views:** Overview, Approvals & Safety, MCP Activity, **History (FTS5)**, System & Cache, Clients & Terminal (with `^C`/`^D` signals, `Kill Elevated`, and live AI terminal attach), Diagnostic Logs, and Settings & SSH (with `allow_sudo`, `protect_data_dir`, live **Rotate Token**, **View INI**, and SSH profile CRUD/Test/Trust).
+- **Complete Single-File INI Config:**
+  - Every knob configurable via `config.ini` (`[server]`, `[limits]`, `[security]`, `[mcp]`, `[instructions]`, `[history]`, `[terminal]`, `[tunnel]`, `[logging]`, `[safety]`, `[ssh.<name>]`).
+  - Precedence: `CLI flags > CLEANRELAY_* env > config.ini > ~/.cleanrelay/config.json > defaults`.
 
 ---
 
-## Connecting Your AI
-
-| AI Client | Where to Paste the MCP Link | Notes |
-| --- | --- | --- |
-| **Google Gemini** | [gemini.google.com/apps](https://gemini.google.com/apps) → **Add custom MCP server** | Paste the full `https://.../mcp/<token>` URL. |
-| **Claude Web** | [claude.ai/settings/connectors](https://claude.ai/settings/connectors) → **Add custom connector** | Paste the full `https://.../mcp/<token>` URL. |
-| **ChatGPT Web** | [chatgpt.com/#settings/Connectors](https://chatgpt.com/#settings/Connectors) → **Create** (Developer Mode) | Paste the full `https://.../mcp/<token>` URL. |
-| **Desktop / CLI MCP** | Run `web2pc --stdio /path/to/project` | Standard stdio MCP transport (also runs the local WebUI). |
-
-> **Static Tunnel URL (optional):** Quick Tunnels generate a new `*.trycloudflare.com` URL on every restart. To keep a permanent URL, create a Cloudflare Named Tunnel token and pass `-cf-token <token>` or set `cf_token_env = WEB2PC_CF_TOKEN` in `config.ini`.
-
----
-
-## WebUI Control Plane Guide
-
-Open **`http://127.0.0.1:9494/`** (never exposed over the tunnel; strictly loopback-only):
-
-- **Execution & Permission Modes:**
-  1. **YOLO (Direct):** Full unrestricted execution for files, PTY shells, and SSH without prompts (pre-execution safety hooks remain active).
-  2. **Permission Mode:** Reads & searches run immediately; writes, deletes, git mutations, and shell/SSH commands pause in the **Approval Queue** with diffs until you click **Approve** or **Deny**.
-  3. **Read-Only:** Inspection only; all writes and mutating commands are blocked.
-- **Workspace & Folder Jail:** Switch project folders live (or pick via native dialog) and optionally lock file tools inside the project root (`Folder Jail`).
-- **Native Interactive Terminal (`xterm.js`):** Launch a local shell or any configured SSH profile directly in the browser, or **Attach** to any running PTY/SSH session started by the AI (supports `vi`, `top`, `htop`, and window resizing).
-- **Execution History & Verbose Logs:**
-  - Filter tool calls with **`[All]`**, **`OK`**, **`Errors`**, **`Approval / Safety`**, and **`SSH`**, or search text.
-  - Displays provider-reported tokens & USD cost whenever exposed by the client (`—` + exact request/response bytes otherwise), gate wait vs. execution timing, permission decision, arguments, and results.
-  - Real-time SSE updates without page refresh.
-
----
-
-## Configuration (`web2pc conf` & `config.ini`)
-
-Run **`web2pc conf`** from anywhere to create `~/.web2pc/config.ini` (from [config.ini.example](config.ini.example) if missing) and open it in your default `$VISUAL` / `$EDITOR` (`nano`/`vim`/`vi` on Linux/macOS, `notepad.exe` on Windows):
+## Quick Start
 
 ```bash
-web2pc conf
+# Build static release binary (Go 1.24+ & Node.js 20+ required at build time only)
+make release
+
+# Validate or inspect effective configuration
+./cleanrelay -check-config
+./cleanrelay -dump-config
+
+# Edit ~/.cleanrelay/config.ini in $VISUAL / $EDITOR
+./cleanrelay conf
+
+# Start in current workspace (Cloudflare Quick Tunnel + local WebUI)
+./cleanrelay .
+
+# Expose WebUI on LAN with IPv4+IPv6 + terminal QR banner (tunnel still blocks WebUI)
+./cleanrelay -lan -port 9494 .
+
+# Tailscale Funnel / reverse proxy mode (no cloudflared)
+./cleanrelay -no-tunnel -public-url https://mybox.tailnet.ts.net -port 9494 .
+
+# Stdio MCP transport (for local CLI/desktop clients)
+./cleanrelay -stdio .
 ```
 
-### Config File Locations & Precedence
-1. **CLI flags** (highest priority, e.g. `web2pc -mode permission -port 9500 .`)
-2. **`config.ini`** (`-config /path/to/config.ini`, or `./config.ini`, or `~/.web2pc/config.ini`)
-3. **`~/.web2pc/config.json`** (automatically saved when you change settings in the WebUI)
-4. **Built-in defaults**
-
 ---
 
-## SSH Profiles & Remote Devices
-
-Perfect for managing low-resource devices (like an **OpenWrt router with 16 MB flash / 128 MB RAM** or a **Raspberry Pi**) from a host running `web2pc`:
-
-1. Add a profile in the WebUI **SSH Profiles** card **or** in `~/.web2pc/config.ini`:
-   ```ini
-   [ssh.openwrt]
-   host = 192.168.1.1
-   port = 22
-   user = root
-   key_path = ~/.ssh/id_ed25519
-   # passphrase_env = OPENWRT_KEY_PASS
-   # password_env = OPENWRT_SSH_PASS
-   description = OpenWrt router
-   ```
-2. Click **Trust Host** (pins the host key into `~/.web2pc/known_hosts`) and **Test** to verify connectivity.
-3. Ask the AI to manage the device (e.g. *"Check firewall rules on `openwrt`"*). The AI sees only the profile name, `user@host:port`, and description — **never** passwords or passphrases — and executes remotely via `exec(profile="openwrt", cmd="...")` over a pooled SSH connection.
-
----
-
-## Custom System Instructions
-
-Provide persistent instructions in the WebUI **System Instructions** card, CLI flags, or `config.ini`:
-
-```ini
-[instructions]
-file = GEMINI.md
-text = "Always run make test before reporting completion."
-```
-
-- **File Path** and **Custom Text** work independently and combine automatically when both are configured.
-- File contents reload dynamically from disk and are injected into the AI's context once per session (and automatically re-injected on the next tool call if edited mid-session, with zero repeated token overhead when unchanged).
-
----
-
-## MCP Tools Available to the AI
-
-`web2pc` intentionally exposes **6 tools** to avoid tool fatigue:
-
-| Tool | Purpose |
-| --- | --- |
-| `read` | Read file(s) (`path` or concurrent `paths[]`), list dirs, ASCII trees, metadata/SHA-256, diffs, or `https://` fetch. |
-| `write` | Atomic file writes/edits (`path` or concurrent `files[]`), search/replace, line patches, append, and `dry_run` diffs. |
-| `search` | Parallel grep/regex content search and filename search. |
-| `manage` | `mkdir`, `mv`, `cp`, `rm`, `git`, and workspace `pwd`/`cd`. |
-| `exec` | Run shell command(s) (`cmd` or concurrent `cmds[]`), interactive local PTYs, or pooled SSH `profile` targets. |
-| `batch` | Run multi-tool DAG steps concurrently with `depends_on` ordering. |
-
----
-
-## CLI Flags Reference
+## CLI Flags
 
 ```text
-web2pc [flags] [project_dir]
-web2pc conf                    # Open active config.ini in $VISUAL / $EDITOR
-web2pc help                    # Show usage and flags
+cleanrelay [flags] [project_dir]
+cleanrelay conf                 Open config.ini in $VISUAL / $EDITOR
+cleanrelay version              Print version
+cleanrelay help                 Show usage and flags
 
-  -config string                 Optional path to config.ini (or WEB2PC_CONFIG)
-  -port int                      WebUI/origin port (default 9494)
-  -lan                           Expose WebUI on LAN (IPv4+IPv6 + hostname; tunnel still blocks WebUI)
-  -mode string                   yolo (default) | permission | readonly
-  -jail                          Restrict file tools inside project_dir
-  -cf-token string               Cloudflare Named Tunnel token (or WEB2PC_CF_TOKEN)
-  -cf-bin string                 Custom cloudflared binary path (or WEB2PC_CF_BIN)
-  -cache-mb int                  Workspace LRU cache cap in MB (default 64)
-  -max-concurrency int           Parallel worker cap 1-32 (default 8)
-  -system-instructions-file      Optional instructions file path
-  -system-instructions           Optional custom instructions text
-  -log-level string              trace | debug | info | warn | error
-  -log-json                      Emit JSON logs
-  -log-file string               Optional log file path
-  -token string                  Override MCP bearer token (or WEB2PC_TOKEN)
-  -rotate-token                  Generate and save a new MCP bearer token
-  -stdio                         Also serve MCP over stdin/stdout
-  -no-open                       Do not auto-open browser dashboard on startup
-  -quiet                         Suppress stderr logs
+  -config string                Path to config.ini (or CLEANRELAY_CONFIG)
+  -data-dir string              Data directory (default ~/.cleanrelay, or CLEANRELAY_DATA_DIR)
+  -port int                     Listen port (0 = random unused port)
+  -random-port                  Always pick a random unused port
+  -bind string                  Explicit bind IP/host (default: dual-stack IPv4+IPv6)
+  -lan                          Expose WebUI on LAN over IPv4+IPv6 (tunnel still blocks WebUI)
+  -public-url string            Explicit public HTTPS base URL (Tailscale Funnel / reverse proxy)
+  -no-tunnel                    Disable Cloudflare Tunnel
+  -cf-token string              Cloudflare Named Tunnel token (or CLEANRELAY_CF_TOKEN)
+  -cf-bin string                Custom cloudflared binary path
+  -mode string                  yolo (default) | permission | readonly
+  -jail                         Restrict file tools inside project_dir
+  -allow-sudo                   Explicit opt-in: allow non-interactive sudo execution
+  -token string                 Override MCP bearer token (or CLEANRELAY_TOKEN)
+  -rotate-token                 Generate and persist a new MCP bearer token
+  -stdio                        Also serve MCP over stdin/stdout
+  -dump-config                  Print effective active configuration as INI and exit
+  -check-config                 Validate config.ini and exit
+  -no-open                      Do not auto-open browser on startup
+  -no-qr                        Suppress terminal QR box
+  -quiet                        Suppress stderr logs and banner
+  -version                      Print version and exit
 ```
 
 ---
 
-## Build, Cache & Cross-Compile
-
-The `Makefile` uses Go's incremental `GOCACHE` (plus optional `sccache`/`ccache` for CGO debug builds when installed, skipped cleanly if absent) and builds all 12 cross-platform targets in parallel:
+## Build, Test & Audit
 
 ```bash
-make release      # Build optimized CGO_ENABLED=0 binary
-make debug        # Build race-enabled debug binary (uses sccache/ccache if available)
-make install      # Install to ~/.local/bin/web2pc
-make cross-build  # Parallel build of all 12 targets into dist/
+make web          # Typecheck & bundle React/TS WebUI into internal/webui/dist
+make release      # Build static CGO_ENABLED=0 binary (./cleanrelay)
+make native       # CPU-tuned static build (GOAMD64=v3 / GOARM64)
+make cross-build  # Parallel build of 12 OS/arch targets into dist/
 make test         # Run go test -race -v ./...
-make audit        # Run lizard (CC <= 10) and go vet ./...
+make audit        # Run lizard (CC <= 10), go vet ./..., and tsc --noEmit
+make install      # Install ./cleanrelay into ~/.local/bin
 ```
 
 ## License

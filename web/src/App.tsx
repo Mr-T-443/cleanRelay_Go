@@ -5,6 +5,7 @@ import { useDashboard } from './hooks/useDashboard';
 import type { NavTab } from './types/api';
 import { ActivityView } from './views/ActivityView';
 import { ApprovalsView } from './views/ApprovalsView';
+import { HistoryView } from './views/HistoryView';
 import { LogsView } from './views/LogsView';
 import { OverviewView } from './views/OverviewView';
 import { SettingsView } from './views/SettingsView';
@@ -28,7 +29,7 @@ export function App() {
   if (!state) {
     return (
       <div className="flex h-full items-center justify-center text-sm" style={{ color: 'var(--text-secondary)' }}>
-        Connecting to web2pc control plane...
+        Connecting to cleanRelay_Go control plane...
       </div>
     );
   }
@@ -62,6 +63,7 @@ export function App() {
           <ApprovalsView state={state} onNotify={notify} onRefresh={() => void refresh()} />
         )}
         {activeTab === 'activity' && <ActivityView state={state} onNotify={notify} />}
+        {activeTab === 'history' && <HistoryView state={state} onNotify={notify} />}
         {activeTab === 'system' && (
           <SystemView state={state} onNotify={notify} onRefresh={() => void refresh()} />
         )}

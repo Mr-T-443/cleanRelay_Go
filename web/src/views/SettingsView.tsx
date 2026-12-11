@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { FolderOpen, KeyRound, Plus, Save, ShieldCheck, Trash2, Zap } from 'lucide-react';
+import { FileCode, FolderOpen, KeyRound, Plus, RefreshCw, Save, ShieldCheck, Trash2, Zap } from 'lucide-react';
 import { apiRequest, formatBytes } from '../lib/api';
 import type { DashboardState, SSHProfile, SSHTestResult } from '../types/api';
 
@@ -17,6 +17,9 @@ interface SSHFormState {
   key_path: string;
   passphrase: string;
   password: string;
+  default_cwd: string;
+  tags: string;
+  allow_sudo: boolean;
   clear_passphrase: boolean;
   clear_password: boolean;
   insecure_host_key: boolean;
@@ -34,6 +37,9 @@ const EMPTY_SSH_FORM: SSHFormState = {
   key_path: '',
   passphrase: '',
   password: '',
+  default_cwd: '',
+  tags: '',
+  allow_sudo: false,
   clear_passphrase: false,
   clear_password: false,
   insecure_host_key: false,
@@ -57,6 +63,8 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
   const [sshForm, setSSHForm] = useState<SSHFormState>(EMPTY_SSH_FORM);
   const [sshDiag, setSSHDiag] = useState<SSHTestResult | null>(null);
   const [sshBusy, setSSHBusy] = useState<string>('');
+  const [iniPreview, setIniPreview] = useState<string>('');
+  const [rotatingTok, setRotatingTok] = useState(false);
 
   useEffect(() => {
     setProjectPath(state.settings.project_root);
@@ -112,6 +120,52 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
     }
   }
 
+  async function toggleAllowSudo(enabled: boolean) {
+    try {
+      await apiRequest('/api/settings', { allow_sudo: enabled });
+      onNotify(`Allow sudo ${enabled ? 'ENABLED (privileged exec allowed)' : 'disabled'}`, enabled ? 'info' : 'ok');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Update failed', 'error');
+    }
+  }
+
+  async function toggleProtectDataDir(enabled: boolean) {
+    try {
+      await apiRequest('/api/settings', { protect_data_dir: enabled });
+      onNotify(`Data directory protection ${enabled ? 'enabled' : 'disabled'}`, 'ok');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Update failed', 'error');
+    }
+  }
+
+  async function rotateMasterToken() {
+    setRotatingTok(true);
+    try {
+      await apiRequest('/api/token/rotate', {});
+      onNotify('Master MCP token rotated — copy the new MCP URL', 'ok');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Token rotation failed', 'error');
+    } finally {
+      setRotatingTok(false);
+    }
+  }
+
+  async function loadConfigINI() {
+    if (iniPreview) {
+      setIniPreview('');
+      return;
+    }
+    try {
+      const res = await apiRequest<{ ini: string }>('/api/config/ini');
+      setIniPreview(res.ini);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to fetch INI config', 'error');
+    }
+  }
+
   async function saveRuntimeLimits() {
     try {
       await apiRequest('/api/settings', {
@@ -145,6 +199,9 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
       key_path: p.key_path ?? '',
       passphrase: '',
       password: '',
+      default_cwd: p.default_cwd ?? '',
+      tags: p.tags ?? '',
+      allow_sudo: Boolean(p.allow_sudo),
       clear_passphrase: false,
       clear_password: false,
       insecure_host_key: Boolean(p.insecure_host_key),
@@ -163,6 +220,9 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
         port: Number(sshForm.port) || 22,
         user: sshForm.user.trim() || 'root',
         key_path: sshForm.key_path.trim(),
+        default_cwd: sshForm.default_cwd.trim(),
+        tags: sshForm.tags.trim(),
+        allow_sudo: sshForm.allow_sudo,
         insecure_host_key: sshForm.insecure_host_key,
         description: sshForm.description.trim(),
         clear_passphrase: sshForm.clear_passphrase,
@@ -294,6 +354,42 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
               className="h-4 w-4 accent-sky-500"
             />
           </label>
+
+          <label
+            className="mt-3 flex items-center justify-between gap-3 border-t pt-3 cursor-pointer"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <div>
+              <div className="text-sm font-medium">Protect Data Directory (~/.cleanrelay)</div>
+              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                Prevent AI tools from reading or modifying tokens, history DB, or known_hosts.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={state.settings.protect_data_dir ?? true}
+              onChange={(e) => void toggleProtectDataDir(e.target.checked)}
+              className="h-4 w-4 accent-sky-500"
+            />
+          </label>
+
+          <label
+            className="mt-3 flex items-center justify-between gap-3 border-t pt-3 cursor-pointer"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <div>
+              <div className="text-sm font-medium text-amber-300">Allow Elevated Execution (sudo -n)</div>
+              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                Explicit opt-in: lets AI run privileged commands when elevated=true without password prompts.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(state.settings.allow_sudo)}
+              onChange={(e) => void toggleAllowSudo(e.target.checked)}
+              className="h-4 w-4 accent-amber-500"
+            />
+          </label>
         </section>
 
         <section
@@ -317,11 +413,11 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
               />
             </label>
             <label className="text-xs">
-              <span style={{ color: 'var(--text-muted)' }}>Max Concurrency (1-32)</span>
+              <span style={{ color: 'var(--text-muted)' }}>Max Concurrency (1-64)</span>
               <input
                 type="number"
                 min={1}
-                max={32}
+                max={64}
                 value={maxConc}
                 onChange={(e) => setMaxConc(e.target.value)}
                 className="font-mono-code mt-1 w-full rounded-lg border px-2.5 py-1.5 text-xs"
@@ -348,14 +444,40 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
               Cache Cap: {state.settings.cache_mb} MB · Max File: {formatBytes(state.settings.max_file_size_bytes)}
               {state.connection_modes.config_ini_path ? ` · INI: ${state.connection_modes.config_ini_path}` : ''}
             </span>
-            <button
-              type="button"
-              onClick={() => void saveRuntimeLimits()}
-              className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 cursor-pointer"
-            >
-              <Save className="h-3.5 w-3.5" /> Save Limits
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={rotatingTok}
+                onClick={() => void rotateMasterToken()}
+                className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 disabled:opacity-40 cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${rotatingTok ? 'animate-spin' : ''}`} /> Rotate Token
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadConfigINI()}
+                className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+              >
+                <FileCode className="h-3.5 w-3.5" /> {iniPreview ? 'Hide INI' : 'View INI'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void saveRuntimeLimits()}
+                className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" /> Save Limits
+              </button>
+            </div>
           </div>
+          {iniPreview && (
+            <pre
+              className="font-mono-code mt-3 max-h-60 overflow-auto rounded-lg border p-3 text-[11px]"
+              style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+            >
+              {iniPreview}
+            </pre>
+          )}
         </section>
       </div>
 
@@ -610,6 +732,26 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
               style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
             />
           </label>
+          <label className="text-xs sm:col-span-2">
+            <span style={{ color: 'var(--text-muted)' }}>Default Remote CWD (optional)</span>
+            <input
+              value={sshForm.default_cwd}
+              onChange={(e) => setSSHForm((f) => ({ ...f, default_cwd: e.target.value }))}
+              placeholder="/root or /home/user/project"
+              className="font-mono-code mt-1 w-full rounded border px-2.5 py-1.5 text-xs"
+              style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+            />
+          </label>
+          <label className="text-xs sm:col-span-2">
+            <span style={{ color: 'var(--text-muted)' }}>Tags (comma-separated, optional)</span>
+            <input
+              value={sshForm.tags}
+              onChange={(e) => setSSHForm((f) => ({ ...f, tags: e.target.value }))}
+              placeholder="router,openwrt,arm64"
+              className="font-mono-code mt-1 w-full rounded border px-2.5 py-1.5 text-xs"
+              style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+            />
+          </label>
           <label className="text-xs sm:col-span-2 lg:col-span-4">
             <span style={{ color: 'var(--text-muted)' }}>Description (visible to AI)</span>
             <input
@@ -623,6 +765,15 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
 
           <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2 lg:col-span-4">
             <div className="flex flex-wrap items-center gap-4 text-xs">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sshForm.allow_sudo}
+                  onChange={(e) => setSSHForm((f) => ({ ...f, allow_sudo: e.target.checked }))}
+                  className="accent-amber-500"
+                />
+                Allow sudo on target
+              </label>
               <label className="flex items-center gap-1.5 cursor-pointer">
                 <input
                   type="checkbox"

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Play, Plug, Square, Terminal as TermIcon } from 'lucide-react';
+import { Play, Plug, ShieldAlert, Square, Terminal as TermIcon } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -120,6 +120,25 @@ export function TerminalView({ state, onNotify, onRefresh }: TerminalViewProps) 
     }
   }
 
+  async function sendSignal(id: string, signal: string) {
+    try {
+      await apiRequest('/api/sessions/signal', { id, signal });
+      onNotify(`Sent ${signal} to ${id}`, 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Signal failed', 'error');
+    }
+  }
+
+  async function killAllElevated() {
+    try {
+      const res = await apiRequest<{ stopped: number }>('/api/sessions/kill-elevated', {});
+      onNotify(`Stopped ${res.stopped} elevated session(s)`, 'ok');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Kill elevated failed', 'error');
+    }
+  }
+
   return (
     <div className="space-y-5">
       <section
@@ -188,6 +207,15 @@ export function TerminalView({ state, onNotify, onRefresh }: TerminalViewProps) 
             >
               <Play className="h-3.5 w-3.5" /> Local Shell
             </button>
+            {state.execs.some((s) => s.elevated && s.status === 'running') && (
+              <button
+                type="button"
+                onClick={() => void killAllElevated()}
+                className="flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 cursor-pointer"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" /> Kill Elevated
+              </button>
+            )}
             {(state.settings.ssh_profiles?.length ?? 0) > 0 && (
               <>
                 <select
@@ -248,6 +276,11 @@ export function TerminalView({ state, onNotify, onRefresh }: TerminalViewProps) 
                       {s.status}
                       {s.exit_code !== undefined ? ` (${s.exit_code})` : ''}
                     </span>
+                    {s.elevated && (
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-300">
+                        SUDO
+                      </span>
+                    )}
                     <span className="truncate font-mono-code" style={{ color: 'var(--text-secondary)' }}>
                       {s.command}
                     </span>
@@ -263,13 +296,33 @@ export function TerminalView({ state, onNotify, onRefresh }: TerminalViewProps) 
                       <Plug className="h-3 w-3" /> {attachedId === s.id ? 'Detach' : 'Attach'}
                     </button>
                     {s.status === 'running' && (
-                      <button
-                        type="button"
-                        onClick={() => void killSession(s.id)}
-                        className="flex items-center gap-1 rounded bg-red-600/85 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-500 cursor-pointer"
-                      >
-                        <Square className="h-3 w-3" /> Kill
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void sendSignal(s.id, 'SIGINT')}
+                          className="rounded border px-2 py-1 font-mono-code text-[11px] hover:opacity-85 cursor-pointer"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                          title="Send Ctrl+C (SIGINT)"
+                        >
+                          ^C
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void sendSignal(s.id, 'EOF')}
+                          className="rounded border px-2 py-1 font-mono-code text-[11px] hover:opacity-85 cursor-pointer"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                          title="Send Ctrl+D (EOF)"
+                        >
+                          ^D
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void killSession(s.id)}
+                          className="flex items-center gap-1 rounded bg-red-600/85 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-500 cursor-pointer"
+                        >
+                          <Square className="h-3 w-3" /> Kill
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>

@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Cpu,
+  Database,
   FileText,
   LayoutDashboard,
   Moon,
@@ -32,6 +33,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'approvals', label: 'Approvals & Safety', icon: ShieldAlert },
   { id: 'activity', label: 'MCP Activity', icon: Activity },
+  { id: 'history', label: 'History (FTS5)', icon: Database },
   { id: 'system', label: 'System & Cache', icon: Cpu },
   { id: 'terminal', label: 'Clients & Terminal', icon: Terminal },
   { id: 'logs', label: 'Diagnostic Logs', icon: FileText },
@@ -67,10 +69,10 @@ export function Layout({
       >
         <div className="flex items-center gap-2.5 border-b px-5 py-4" style={{ borderColor: 'var(--border-subtle)' }}>
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/15 font-mono-code text-sm font-bold text-sky-400">
-            W2
+            CR
           </div>
           <div className="min-w-0">
-            <div className="text-sm font-semibold tracking-tight">web2pc</div>
+            <div className="text-sm font-semibold tracking-tight">cleanRelay_Go</div>
             <div className="font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
               v{state.version} · {state.platform}
             </div>
@@ -85,7 +87,9 @@ export function Layout({
                 ? state.pending.length
                 : id === 'terminal'
                   ? activeExecs
-                  : 0;
+                  : id === 'history'
+                    ? (state.history_stats?.total_entries ?? 0)
+                    : 0;
             return (
               <button
                 key={id}
@@ -154,6 +158,12 @@ export function Layout({
             >
               {mode}
             </span>
+
+            {state.settings.allow_sudo && (
+              <span className="rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-bold uppercase text-amber-300">
+                SUDO ON
+              </span>
+            )}
 
             <span
               className="flex items-center gap-1.5 text-xs font-medium"
