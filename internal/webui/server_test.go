@@ -326,4 +326,21 @@ func TestTailscaleFunnelBaseURLAndSecurity(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on / via Funnel, got %d", rec.Code)
 	}
+
+	// Direct private Tailscale tailnet peer (no proxy/Funnel headers) MUST reach WebUI in -lan mode
+	for _, tc := range []struct{ host, remote string }{
+		{"100.95.32.23:9494", "100.95.32.99:51234"},
+		{"miboxarm:9494", "100.95.32.99:51234"},
+		{tsHost + ":9494", "100.95.32.99:51234"},
+		{"[fd7a:115c:a1e0::6537:2018]:9494", "[fd7a:115c:a1e0::1234]:51234"},
+	} {
+		req = httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/", nil)
+		req.Host = tc.host
+		req.RemoteAddr = tc.remote
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on direct tailnet host=%s remote=%s, got %d", tc.host, tc.remote, rec.Code)
+		}
+	}
 }

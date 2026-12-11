@@ -57,6 +57,8 @@ var (
 		http.CanonicalHeaderKey("Forwarded"),
 		http.CanonicalHeaderKey("Tailscale-Funnel-Request"),
 	}
+	tailscaleV4Prefix = netip.MustParsePrefix("100.64.0.0/10")
+	tailscaleV6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 )
 
 type Server struct {
@@ -1092,9 +1094,25 @@ func (s *Server) isLocalAdmin(r *http.Request) bool {
 		}
 	}
 	if s.lan {
+		if isDirectTailnetRemote(r.RemoteAddr) && validNonEmptyHost(r.Host) {
+			return true
+		}
 		return s.isLANHost(r.Host) && s.isLANRemote(r.RemoteAddr)
 	}
 	return s.isLoopbackHost(r.Host) && isLoopbackRemote(r.RemoteAddr)
+}
+
+func validNonEmptyHost(host string) bool {
+	return host != "" && !strings.ContainsAny(host, " \t/\\")
+}
+
+func isTailnetAddr(addr netip.Addr) bool {
+	return tailscaleV4Prefix.Contains(addr) || tailscaleV6Prefix.Contains(addr)
+}
+
+func isDirectTailnetRemote(remoteAddr string) bool {
+	addr, ok := parseRemoteAddr(remoteAddr)
+	return ok && isTailnetAddr(addr)
 }
 
 func (s *Server) isLANHost(host string) bool {
@@ -1128,7 +1146,7 @@ func (s *Server) isLANRemote(remoteAddr string) bool {
 	if !ok {
 		return false
 	}
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || isTailnetAddr(addr) {
 		return true
 	}
 	return s.inLocalInterfaceSubnet(addr)
@@ -1178,7 +1196,7 @@ func (s *Server) cachedLocalNets() []*net.IPNet {
 }
 
 func (s *Server) hostAllowed(r *http.Request) bool {
-	if s.isLoopbackHost(r.Host) || (isTailscaleHost(r.Host) && isLoopbackRemote(r.RemoteAddr)) {
+	if s.isLoopbackHost(r.Host) || s.isAllowedTailscaleHost(r) {
 		return true
 	}
 	if (s.publicHost != "" && strings.EqualFold(r.Host, s.publicHost)) || matchesURLHost(s.tunnel.State().PublicURL, r.Host) {
@@ -1188,6 +1206,13 @@ func (s *Server) hostAllowed(r *http.Request) bool {
 		return true
 	}
 	return s.lan && s.isLANHost(r.Host)
+}
+
+func (s *Server) isAllowedTailscaleHost(r *http.Request) bool {
+	if !isTailscaleHost(r.Host) {
+		return false
+	}
+	return isLoopbackRemote(r.RemoteAddr) || (s.lan && isDirectTailnetRemote(r.RemoteAddr))
 }
 
 func stripHostPort(h string) string {
