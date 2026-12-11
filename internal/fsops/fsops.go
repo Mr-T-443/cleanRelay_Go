@@ -93,7 +93,7 @@ func (s *Service) Read(ctx context.Context, p ReadParams) (string, bool, error) 
 		txt, err := s.FetchURL(ctx, p.Path)
 		return txt, false, err
 	}
-	resolved, _, err := s.store.ResolvePath(p.Path)
+	resolved, st, _, err := s.store.ResolvePathWithStat(p.Path)
 	if err != nil {
 		return "", false, err
 	}
@@ -105,9 +105,11 @@ func (s *Service) Read(ctx context.Context, p ReadParams) (string, bool, error) 
 		txt, err := s.diffTarget(ctx, resolved, p.DiffWith)
 		return txt, false, err
 	}
-	st, err := os.Stat(resolved)
-	if err != nil {
-		return "", false, err
+	if st == nil {
+		st, err = os.Stat(resolved)
+		if err != nil {
+			return "", false, err
+		}
 	}
 	if st.IsDir() {
 		return s.readDirectory(resolved, p)
@@ -409,6 +411,7 @@ type grepFileResult struct {
 type searchMatcher struct {
 	literal     string
 	literalByte []byte
+	foldLower   []byte
 	caseSens    bool
 	re          *regexp.Regexp
 }
@@ -417,6 +420,9 @@ func newSearchMatcher(query string, isRegex, caseSensitive bool) (searchMatcher,
 	if !isRegex && caseSensitive {
 		return searchMatcher{literal: query, literalByte: []byte(query), caseSens: true}, nil
 	}
+	if !isRegex && !caseSensitive && isASCIIString(query) {
+		return searchMatcher{foldLower: []byte(strings.ToLower(query))}, nil
+	}
 	re, err := compileRegex(query, isRegex, caseSensitive)
 	if err != nil {
 		return searchMatcher{}, err
@@ -424,34 +430,133 @@ func newSearchMatcher(query string, isRegex, caseSensitive bool) (searchMatcher,
 	return searchMatcher{re: re}, nil
 }
 
+func isASCIIString(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
 func (m searchMatcher) mayContain(raw []byte) bool {
-	if m.re == nil {
+	if m.re != nil {
+		return m.re.Match(raw)
+	}
+	if m.caseSens {
 		return bytes.Contains(raw, m.literalByte)
 	}
-	return m.re.Match(raw)
+	return containsASCIIFoldBytes(raw, m.foldLower)
 }
 
 func (m searchMatcher) matchLine(line string) bool {
-	if m.re == nil {
+	if m.re != nil {
+		return m.re.MatchString(line)
+	}
+	if m.caseSens {
 		return strings.Contains(line, m.literal)
 	}
-	return m.re.MatchString(line)
+	return containsASCIIFoldString(line, m.foldLower)
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func containsASCIIFoldBytes(hay, lowerNeedle []byte) bool {
+	nLen := len(lowerNeedle)
+	if nLen == 0 || len(hay) < nLen {
+		return false
+	}
+	firstLo := lowerNeedle[0]
+	firstHi := firstLo
+	if firstLo >= 'a' && firstLo <= 'z' {
+		firstHi = firstLo - ('a' - 'A')
+	}
+	limit := len(hay) - nLen
+	for i := 0; i <= limit; i++ {
+		c := hay[i]
+		if c != firstLo && c != firstHi {
+			continue
+		}
+		if matchASCIIFoldBytesAt(hay[i+1:], lowerNeedle[1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchASCIIFoldBytesAt(hay, lowerNeedle []byte) bool {
+	for j, want := range lowerNeedle {
+		if asciiLower(hay[j]) != want {
+			return false
+		}
+	}
+	return true
+}
+
+func containsASCIIFoldString(hay string, lowerNeedle []byte) bool {
+	nLen := len(lowerNeedle)
+	if nLen == 0 || len(hay) < nLen {
+		return false
+	}
+	firstLo := lowerNeedle[0]
+	firstHi := firstLo
+	if firstLo >= 'a' && firstLo <= 'z' {
+		firstHi = firstLo - ('a' - 'A')
+	}
+	limit := len(hay) - nLen
+	for i := 0; i <= limit; i++ {
+		c := hay[i]
+		if c != firstLo && c != firstHi {
+			continue
+		}
+		if matchASCIIFoldStringAt(hay[i+1:], lowerNeedle[1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchASCIIFoldStringAt(hay string, lowerNeedle []byte) bool {
+	for j, want := range lowerNeedle {
+		if asciiLower(hay[j]) != want {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) parallelGrep(ctx context.Context, files []string, m searchMatcher, ctxLines, maxRes int, refresh bool) ([]string, int) {
 	results := make([]grepFileResult, len(files))
+	maxFile := min(s.store.MaxFileSizeBytes(), int64(2*1024*1024))
+	if len(files) <= 4 {
+		for i, f := range files {
+			if ctx.Err() != nil {
+				break
+			}
+			results[i] = s.grepOne(f, m, ctxLines, refresh, maxFile)
+		}
+	} else {
+		s.runGrepWorkers(ctx, files, results, m, ctxLines, refresh, maxFile)
+	}
+	return collectGrepResults(results, maxRes)
+}
+
+func (s *Service) runGrepWorkers(ctx context.Context, files []string, results []grepFileResult, m searchMatcher, ctxLines int, refresh bool, maxFile int64) {
 	_, _, _, conc := s.store.FastLimits()
 	if conc <= 0 {
 		conc = 8
 	}
-	workers := min(conc, max(1, len(files)))
+	workers := min(conc, len(files))
 	jobs := make(chan int, len(files))
 	for i := range files {
 		jobs <- i
 	}
 	close(jobs)
-
-	maxFile := min(s.store.MaxFileSizeBytes(), int64(2*1024*1024))
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
@@ -466,7 +571,9 @@ func (s *Service) parallelGrep(ctx context.Context, files []string, m searchMatc
 		}()
 	}
 	wg.Wait()
+}
 
+func collectGrepResults(results []grepFileResult, maxRes int) ([]string, int) {
 	sort.SliceStable(results, func(i, j int) bool { return results[i].file < results[j].file })
 	var out []string
 	cacheHits := 0
@@ -504,13 +611,23 @@ func (s *Service) grepOne(path string, m searchMatcher, ctxLines int, refresh bo
 		if ctxLines > 0 {
 			matches = appendContextLines(matches, rel, lines, i, ctxLines)
 		} else {
-			matches = append(matches, fmt.Sprintf("%s:%d: %s", rel, i+1, trimLine(line, 200)))
+			matches = append(matches, formatMatchLine(rel, i+1, trimLine(line, 200)))
 		}
 		if len(matches) >= 25 {
 			break
 		}
 	}
 	return grepFileResult{file: rel, lines: matches, hit: hit}
+}
+
+func formatMatchLine(rel string, lineNo int, text string) string {
+	var buf [320]byte
+	b := append(buf[:0], rel...)
+	b = append(b, ':')
+	b = strconv.AppendInt(b, int64(lineNo), 10)
+	b = append(b, ':', ' ')
+	b = append(b, text...)
+	return string(b)
 }
 
 func appendContextLines(matches []string, rel string, lines []string, idx, ctxLines int) []string {

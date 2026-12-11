@@ -56,3 +56,27 @@ func BenchmarkFSSearchLiteral(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkFSSearchCaseInsensitive(b *testing.B) {
+	st, err := config.Load(config.LoadOptions{
+		DataDir:       b.TempDir(),
+		ProjectDir:    "../..",
+		TokenOverride: "tok",
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	c := cache.New(16, nil)
+	_ = c.StartWatcher(st.ProjectRoot())
+	defer c.StopWatcher()
+	svc := NewService(st, c)
+	_, _, _ = svc.Search(context.Background(), SearchParams{Query: "workspacecache", CaseSensitive: false})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, _, err := svc.Search(context.Background(), SearchParams{Query: "workspacecache", CaseSensitive: false}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

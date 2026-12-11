@@ -802,12 +802,24 @@ func (s *Store) SetProject(path string) error {
 
 // ResolvePath resolves raw against ProjectRoot, enforcing FolderJail and ProtectDataDir.
 func (s *Store) ResolvePath(raw string) (string, bool, error) {
-	return s.ResolvePathFrom("", raw)
+	p, _, outside, err := s.ResolvePathWithStat(raw)
+	return p, outside, err
+}
+
+// ResolvePathWithStat resolves raw against ProjectRoot and returns any non-symlink os.FileInfo
+// already obtained during canonicalization, avoiding a redundant stat syscall on hot reads.
+func (s *Store) ResolvePathWithStat(raw string) (string, os.FileInfo, bool, error) {
+	return s.resolvePathFromInternal("", raw)
 }
 
 // ResolvePathFrom resolves raw against baseDir (or ProjectRoot if blank),
 // canonicalizing symlinks and enforcing FolderJail and ProtectDataDir.
 func (s *Store) ResolvePathFrom(baseDir, raw string) (string, bool, error) {
+	p, _, outside, err := s.resolvePathFromInternal(baseDir, raw)
+	return p, outside, err
+}
+
+func (s *Store) resolvePathFromInternal(baseDir, raw string) (string, os.FileInfo, bool, error) {
 	root, jail, protect := s.pathSettings()
 	base := root
 	if strings.TrimSpace(baseDir) != "" {
@@ -818,25 +830,25 @@ func (s *Store) ResolvePathFrom(baseDir, raw string) (string, bool, error) {
 		p = "."
 	}
 	p = expandHome(p)
-	resolved, err := resolveCanonicalPath(root, base, p)
+	resolved, st, err := resolveCanonicalPath(root, base, p)
 	if err != nil {
-		return "", false, err
+		return "", nil, false, err
 	}
 	if protect && s.isProtectedDataPath(resolved) {
-		return "", true, fmt.Errorf("access denied: %s is inside protected data directory", raw)
+		return "", nil, true, fmt.Errorf("access denied: %s is inside protected data directory", raw)
 	}
 	outside := !isWithinRoot(root, resolved)
 	if jail && outside {
-		return "", true, fmt.Errorf("access denied: %s escapes project jail %s", raw, root)
+		return "", nil, true, fmt.Errorf("access denied: %s escapes project jail %s", raw, root)
 	}
-	return resolved, outside, nil
+	return resolved, st, outside, nil
 }
 
-func resolveCanonicalPath(root, base, p string) (string, error) {
+func resolveCanonicalPath(root, base, p string) (string, os.FileInfo, error) {
 	if !filepath.IsAbs(p) {
 		if base == root && root != "" {
-			if fast, ok := tryFastResolveUnderRoot(root, p); ok {
-				return fast, nil
+			if fast, st, ok := tryFastResolveUnderRoot(root, p); ok {
+				return fast, st, nil
 			}
 		}
 		p = filepath.Join(base, p)
@@ -848,44 +860,61 @@ func resolveCanonicalPath(root, base, p string) (string, error) {
 		var err error
 		abs, err = filepath.Abs(p)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
-	return resolveWithMissingTail(abs)
+	res, err := resolveWithMissingTail(abs)
+	return res, nil, err
 }
 
 // tryFastResolveUnderRoot resolves a clean relative path under an already-canonicalized
-// project root by lstat-ing only the components below root. Falls back to full EvalSymlinks
-// if any component is a symlink, missing, or traverses upward.
-func tryFastResolveUnderRoot(root, rel string) (string, bool) {
+// project root by lstat-ing only the components below root using zero-alloc subslices.
+// Falls back to full EvalSymlinks if any component is a symlink, missing, or traverses upward.
+func tryFastResolveUnderRoot(root, rel string) (string, os.FileInfo, bool) {
 	if rel == "." {
-		return root, true
+		return root, nil, true
 	}
-	clean := filepath.Clean(rel)
+	clean := cleanRelativeFast(rel)
 	if clean == "." {
-		return root, true
+		return root, nil, true
 	}
-	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
-		return "", false
+	if isUpwardOrAbs(clean) {
+		return "", nil, false
 	}
-	cur := root
-	rest := clean
-	for rest != "" {
-		var seg string
-		if idx := strings.IndexByte(rest, filepath.Separator); idx >= 0 {
-			seg = rest[:idx]
-			rest = rest[idx+1:]
-		} else {
-			seg = rest
-			rest = ""
+	full := root + string(filepath.Separator) + clean
+	st, ok := lstatNoSymlinkChain(full, len(root)+1, clean)
+	if !ok {
+		return "", nil, false
+	}
+	return full, st, true
+}
+
+func isUpwardOrAbs(clean string) bool {
+	return clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean)
+}
+
+func lstatNoSymlinkChain(full string, baseLen int, clean string) (os.FileInfo, bool) {
+	for i := 0; i < len(clean); i++ {
+		if clean[i] != filepath.Separator {
+			continue
 		}
-		cur = cur + string(filepath.Separator) + seg
-		st, err := os.Lstat(cur)
+		st, err := os.Lstat(full[:baseLen+i])
 		if err != nil || st.Mode()&os.ModeSymlink != 0 {
-			return "", false
+			return nil, false
 		}
 	}
-	return cur, true
+	st, err := os.Lstat(full)
+	if err != nil || st.Mode()&os.ModeSymlink != 0 {
+		return nil, false
+	}
+	return st, true
+}
+
+func cleanRelativeFast(rel string) string {
+	if strings.IndexByte(rel, filepath.Separator) < 0 && rel != ".." && rel != "." {
+		return rel
+	}
+	return filepath.Clean(rel)
 }
 
 func (s *Store) isProtectedDataPath(resolved string) bool {
