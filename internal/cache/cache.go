@@ -154,10 +154,23 @@ func (c *WorkspaceCache) StopWatcher() {
 }
 
 func (c *WorkspaceCache) GetFile(path string, forceRefresh bool, maxBytes int64) (FileSnapshot, bool, error) {
-	t0 := time.Now()
 	st, err := os.Stat(path)
 	if err != nil {
 		return FileSnapshot{}, false, err
+	}
+	return c.GetFileWithStat(path, st, forceRefresh, maxBytes)
+}
+
+// GetFileWithStat retrieves a cached or fresh FileSnapshot reusing an existing os.FileInfo
+// to avoid redundant stat syscalls on hot read paths.
+func (c *WorkspaceCache) GetFileWithStat(path string, st os.FileInfo, forceRefresh bool, maxBytes int64) (FileSnapshot, bool, error) {
+	t0 := time.Now()
+	if st == nil {
+		var err error
+		st, err = os.Stat(path)
+		if err != nil {
+			return FileSnapshot{}, false, err
+		}
 	}
 	if st.IsDir() {
 		return FileSnapshot{}, false, fmt.Errorf("%s is a directory", path)

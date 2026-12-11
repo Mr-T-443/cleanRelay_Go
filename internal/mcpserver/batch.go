@@ -63,7 +63,7 @@ func (s *Server) handleRead(ctx context.Context, in readInput) (*mcp.CallToolRes
 func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolResult, any, error) {
 	target := fmt.Sprintf("batch(%d paths)", len(in.Paths))
 	return s.runTool(ctx, "read", target, in, false, nil, func() (string, bool, error) {
-		limit := s.store.Get().MaxConcurrency
+		_, _, _, limit := s.store.FastLimits()
 		t0 := time.Now()
 		s.hub.Log(telemetry.LevelDebug, "CONC", "read batch start count=%d workers=%d", len(in.Paths), limit)
 		type itemRes struct {
@@ -172,7 +172,7 @@ func previewWriteBatch(files []WriteBatchItem) string {
 }
 
 func (s *Server) execWriteBatch(ctx context.Context, target string, files []WriteBatchItem) (string, bool, error) {
-	limit := s.store.Get().MaxConcurrency
+	_, _, _, limit := s.store.FastLimits()
 	t0 := time.Now()
 	s.hub.Log(telemetry.LevelInfo, "CONC", "write batch start files=%d workers=%d", len(files), limit)
 	type writeRes struct {
@@ -237,7 +237,7 @@ func (s *Server) runSingleExec(ctx context.Context, in execInput) (*mcp.CallTool
 	return s.runTool(ctx, "exec", target, in, mut,
 		func() (string, string, string, error) { return target, "Execute " + target, "$ " + target, nil },
 		func() (string, bool, error) {
-			out, err := s.exec.Execute(ctx, p, s.store.Get().ProjectRoot)
+			out, err := s.exec.Execute(ctx, p, s.store.ProjectRoot())
 			if err == nil && mut {
 				s.cache.RefreshAll("", false)
 			}
@@ -262,7 +262,8 @@ func (s *Server) runBatchExec(ctx context.Context, in execInput) (*mcp.CallToolR
 }
 
 func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, bool, error) {
-	limit := s.store.Get().MaxConcurrency
+	_, _, _, limit := s.store.FastLimits()
+	projRoot := s.store.ProjectRoot()
 	t0 := time.Now()
 	s.hub.Log(telemetry.LevelInfo, "CONC", "exec batch start cmds=%d workers=%d", len(in.Cmds), limit)
 	type cmdRes struct {
@@ -277,7 +278,7 @@ func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, b
 			Target: in.Target, Cmd: cmd, Elevated: in.Elevated, TimeoutSec: in.TimeoutSec, Dir: in.Dir,
 			Profile: in.Profile, Host: in.Host, User: in.User, Port: in.Port,
 			Password: in.Password, KeyPath: in.KeyPath, InsecureHostKey: in.InsecureHostKey,
-		}, s.store.Get().ProjectRoot)
+		}, projRoot)
 		return cmdRes{cmd: cmd, out: out, err: err, ms: time.Since(st).Milliseconds()}
 	})
 	s.cache.RefreshAll("", false)
@@ -300,7 +301,7 @@ func (s *Server) handleBatch(ctx context.Context, in batchInput) (*mcp.CallToolR
 	if err != nil {
 		return errResult(err.Error()), nil, nil
 	}
-	limit := s.store.Get().MaxConcurrency
+	_, _, _, limit := s.store.FastLimits()
 	t0 := time.Now()
 	s.hub.Log(telemetry.LevelInfo, "CONC", "DAG batch start steps=%d workers=%d fail_fast=%v", len(steps), limit, in.FailFast)
 	results, err := scheduler.RunDAG(ctx, limit, in.FailFast, steps)

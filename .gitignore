@@ -17,3 +17,5 @@
 !web/**
 web/node_modules/
 internal/webui/dist/
+cmd/cleanrelay/default.pgo
+profiles/

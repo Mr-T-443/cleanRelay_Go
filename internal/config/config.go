@@ -529,6 +529,26 @@ func (s *Store) FastLimits() (PermissionMode, int, int, int) {
 	return m, maxOut, aprSec, conc
 }
 
+// BlockAdminOnTunnels returns the setting without cloning Settings slices.
+func (s *Store) BlockAdminOnTunnels() bool {
+	s.mu.RLock()
+	v := s.settings.BlockAdminOnTunnels
+	s.mu.RUnlock()
+	return v
+}
+
+// IsExtraAllowedHost checks extra_allowed_hosts without cloning Settings slices.
+func (s *Store) IsExtraAllowedHost(host, bare string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, extra := range s.settings.ExtraAllowedHosts {
+		if strings.EqualFold(host, extra) || strings.EqualFold(bare, extra) {
+			return true
+		}
+	}
+	return false
+}
+
 // ProjectRoot returns the current project root without cloning Settings slices.
 func (s *Store) ProjectRoot() string {
 	s.mu.RLock()
@@ -753,6 +773,18 @@ func (s *Store) AssertWritable(resolved string) error {
 
 func (s *Store) RelOf(resolved string) string {
 	root := s.ProjectRoot()
+	if root != "" && strings.HasPrefix(resolved, root) {
+		if len(resolved) == len(root) {
+			return "."
+		}
+		if resolved[len(root)] == filepath.Separator {
+			rel := resolved[len(root)+1:]
+			if filepath.Separator == '/' {
+				return rel
+			}
+			return filepath.ToSlash(rel)
+		}
+	}
 	rel, err := filepath.Rel(root, resolved)
 	if err == nil && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return filepath.ToSlash(rel)

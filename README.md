@@ -93,14 +93,19 @@ cleanrelay help                 Show usage and flags
 
 ---
 
-## Build, Test & Audit
+## Build, Test, Audit & Profiling
 
 ```bash
 make web          # Typecheck & bundle React/TS WebUI into internal/webui/dist
 make release      # Build static CGO_ENABLED=0 binary (./cleanrelay)
 make native       # CPU-tuned static build (GOAMD64=v3 / GOARM64)
+make pgo          # Collect merged CPU profile into cmd/cleanrelay/default.pgo
+make pgo-release  # Build static binary with Go Profile-Guided Optimization (-pgo)
 make cross-build  # Parallel build of 12 OS/arch targets into dist/
 make test         # Run go test -race -v ./...
+make fuzz         # Run native Go fuzz tests (INI, path jail, FTS5, shell quoting)
+make bench        # Run all package benchmarks with -benchmem
+make profile      # Capture pprof CPU/memory profiles in profiles/ and print top hotspots
 make audit        # Run lizard (CC <= 10), go vet ./..., and tsc --noEmit
 make install      # Install ./cleanrelay into ~/.local/bin
 ```

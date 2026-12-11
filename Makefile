@@ -23,7 +23,7 @@ ifeq ($(GO),)
 $(error "go toolchain not found in PATH — install Go 1.24+ before building")
 endif
 
-.PHONY: run debug release native cross-build kill download install uninstall test clean clean-all audit pgo web web-install web-check web-dev
+.PHONY: run debug release native cross-build kill download install uninstall test fuzz bench profile pgo pgo-release clean clean-all audit web web-install web-check web-dev
 
 web-install:
 ifeq ($(NPM),)
@@ -101,7 +101,7 @@ test: $(WEB_DIST)/index.html
 	$(GO) test -race -v ./...
 
 clean:
-	rm -rf $(BIN) $(BIN).exe dist *.test *.out coverage.txt
+	rm -rf $(BIN) $(BIN).exe dist profiles $(PKG)/default.pgo *.test *.out coverage.txt
 
 clean-all: clean
 	rm -rf $(WEB_DIST) $(WEB_DIR)/node_modules
@@ -114,5 +114,30 @@ endif
 	$(GO) vet ./...
 	@if [ -d "$(WEB_DIR)/node_modules" ]; then cd $(WEB_DIR) && $(NPM) run typecheck; fi
 
-pgo: $(WEB_DIST)/index.html
-	$(GO) test -run=^$$ -bench=BenchmarkMCP -benchtime=2s -cpuprofile=$(PKG)/default.pgo ./internal/mcpserver
+fuzz:
+	$(GO) test -fuzz=FuzzParseINI -fuzztime=3s ./internal/config
+	$(GO) test -fuzz=FuzzResolvePathJail -fuzztime=3s ./internal/config
+	$(GO) test -fuzz=FuzzSanitizeFTS -fuzztime=3s ./internal/history
+	$(GO) test -fuzz=FuzzShellQuote -fuzztime=3s ./internal/execx
+
+bench:
+	$(GO) test -run=^$$ -bench=. -benchmem -benchtime=500ms ./internal/...
+
+profile:
+	@mkdir -p profiles
+	$(GO) test -run=^$$ -bench=BenchmarkMCP -benchtime=1s -cpuprofile=profiles/mcp.cpu -memprofile=profiles/mcp.mem ./internal/mcpserver
+	$(GO) test -run=^$$ -bench=BenchmarkFSReadCached -benchtime=1s -cpuprofile=profiles/fs.cpu -memprofile=profiles/fs.mem ./internal/fsops
+	$(GO) test -run=^$$ -bench=BenchmarkHistoryRecordAndSearch -benchtime=1s -cpuprofile=profiles/history.cpu -memprofile=profiles/history.mem ./internal/history
+	$(GO) tool pprof -top -nodecount=15 profiles/mcp.cpu
+	$(GO) tool pprof -top -alloc_space -nodecount=15 profiles/fs.mem
+
+pgo:
+	@mkdir -p profiles
+	$(GO) test -run=^$$ -bench=BenchmarkMCP -benchtime=1s -cpuprofile=profiles/mcp.pgo ./internal/mcpserver
+	$(GO) test -run=^$$ -bench=BenchmarkFSReadCached -benchtime=1s -cpuprofile=profiles/fs.pgo ./internal/fsops
+	$(GO) test -run=^$$ -bench=BenchmarkHistoryRecordAndSearch -benchtime=1s -cpuprofile=profiles/hist.pgo ./internal/history
+	$(GO) tool pprof -proto profiles/mcp.pgo profiles/fs.pgo profiles/hist.pgo > $(PKG)/default.pgo
+	@ls -lh $(PKG)/default.pgo
+
+pgo-release: $(WEB_DIST)/index.html pgo
+	CGO_ENABLED=0 $(GO) build -pgo=$(PKG)/default.pgo -trimpath -ldflags="-s -w" -o $(BIN) $(PKG)

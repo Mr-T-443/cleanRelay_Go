@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -24,11 +23,66 @@ import (
 	"github.com/aymanbagabas/go-pty"
 )
 
-var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]`)
-
-// StripANSI removes ANSI/VT100 escape sequences for clean LLM text consumption.
+// StripANSI removes ANSI/VT100 escape sequences in a single linear pass.
+// Zero allocations when input contains no ESC (0x1b) byte.
 func StripANSI(s string) string {
-	return ansiEscapeRe.ReplaceAllString(s, "")
+	esc := strings.IndexByte(s, 0x1b)
+	if esc < 0 {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	i := 0
+	for esc >= 0 {
+		sb.WriteString(s[i : i+esc])
+		i += esc
+		i = skipANSISequence(s, i)
+		esc = strings.IndexByte(s[i:], 0x1b)
+	}
+	sb.WriteString(s[i:])
+	return sb.String()
+}
+
+func skipANSISequence(s string, i int) int {
+	n := len(s)
+	if i+1 >= n {
+		return n
+	}
+	switch s[i+1] {
+	case '[':
+		return skipCSISequence(s, i+2)
+	case ']':
+		return skipOSCSequence(s, i+2)
+	default:
+		if s[i+1] >= '@' && s[i+1] <= '_' {
+			return i + 2
+		}
+		return i + 1
+	}
+}
+
+func skipCSISequence(s string, j int) int {
+	for j < len(s) {
+		c := s[j]
+		j++
+		if c >= '@' && c <= '~' {
+			break
+		}
+	}
+	return j
+}
+
+func skipOSCSequence(s string, j int) int {
+	for j < len(s) {
+		if s[j] == 0x07 {
+			return j + 1
+		}
+		if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+			return j + 2
+		}
+		j++
+	}
+	return j
 }
 
 const (

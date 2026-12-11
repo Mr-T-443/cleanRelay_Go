@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -375,11 +376,17 @@ func (h *Hub) ListClients() []ClientRecord {
 }
 
 func (h *Hub) StartAudit(entry AuditEntry) string {
+	now := time.Now()
 	if entry.ID == "" {
-		entry.ID = fmt.Sprintf("aud-%d-%d", time.Now().Unix(), h.seq.Add(1))
+		var buf [40]byte
+		b := append(buf[:0], "aud-"...)
+		b = strconv.AppendInt(b, now.Unix(), 10)
+		b = append(b, '-')
+		b = strconv.AppendUint(b, h.seq.Add(1), 10)
+		entry.ID = string(b)
 	}
 	if entry.Timestamp == "" {
-		entry.Timestamp = time.Now().Format("15:04:05")
+		entry.Timestamp = now.Format("15:04:05")
 	}
 	if entry.Status == "" {
 		entry.Status = "running"
@@ -403,8 +410,10 @@ func (h *Hub) StartAudit(entry AuditEntry) string {
 	}
 	h.mu.Unlock()
 
-	h.Log(LevelInfo, "TOOL", "--> %-7s mode=%s target=%s ssh=%s args=%s",
-		entry.Tool, entry.Mode, Truncate(entry.Target, 80), entry.SSHProfile, entry.Args)
+	if int32(LevelInfo) >= h.level.Load() {
+		h.Log(LevelInfo, "TOOL", "--> %-7s mode=%s target=%s ssh=%s args=%s",
+			entry.Tool, entry.Mode, Truncate(entry.Target, 80), entry.SSHProfile, entry.Args)
+	}
 	if h.subCount.Load() > 0 {
 		h.Broadcast(Event{Type: "audit_added", Data: entry})
 		h.Broadcast(Event{Type: "stats", Data: h.Stats()})

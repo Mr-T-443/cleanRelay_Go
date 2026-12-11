@@ -77,12 +77,16 @@ type Stats struct {
 
 // Store manages the SQLite WAL + FTS5 history database.
 type Store struct {
-	mu      sync.Mutex
-	db      *sql.DB
-	dbPath  string
-	cfg     config.HistoryConfig
-	scrubFn func(string) string
-	inserts int64
+	mu              sync.Mutex
+	db              *sql.DB
+	dbPath          string
+	cfg             config.HistoryConfig
+	scrubFn         func(string) string
+	inserts         int64
+	stmtInsertEntry *sql.Stmt
+	stmtBumpSession *sql.Stmt
+	stmtSearchFTS   *sql.Stmt
+	stmtReadEntry   *sql.Stmt
 }
 
 // Open initializes the SQLite database at cfg.DBPath (or <homeDir>/history.db).
@@ -97,7 +101,8 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create history dir: %w", err)
 	}
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)")
+	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)&_pragma=mmap_size(67108864)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open history db: %w", err)
 	}
@@ -110,16 +115,65 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 	if cfg.MaxOutputStoreBytes <= 0 {
 		cfg.MaxOutputStoreBytes = defaultMaxOutBytes
 	}
-	return &Store{db: db, dbPath: dbPath, cfg: cfg, scrubFn: scrubFn}, nil
+	s := &Store{db: db, dbPath: dbPath, cfg: cfg, scrubFn: scrubFn}
+	if err := s.prepareStatements(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
-// Close releases the underlying SQLite connection.
+func (s *Store) prepareStatements() error {
+	var err error
+	if s.stmtInsertEntry, err = s.db.Prepare(`
+		INSERT INTO entries (session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`); err != nil {
+		return fmt.Errorf("prepare insert entry: %w", err)
+	}
+	if s.stmtBumpSession, err = s.db.Prepare(`
+		INSERT INTO sessions (session_id, created_at, last_seen_at, call_count)
+		VALUES (?, ?, ?, 1)
+		ON CONFLICT(session_id) DO UPDATE SET
+			last_seen_at = excluded.last_seen_at,
+			call_count = sessions.call_count + 1
+	`); err != nil {
+		return fmt.Errorf("prepare bump session: %w", err)
+	}
+	if s.stmtSearchFTS, err = s.db.Prepare(`
+		SELECT e.id, e.session_id, e.timestamp_utc, e.tool_name, e.target, e.arguments_json,
+		       snippet(entries_fts, 3, '[', ']', '...', 24),
+		       e.is_error, e.duration_ms, e.elevated
+		FROM entries_fts
+		JOIN entries e ON e.id = entries_fts.rowid
+		WHERE entries_fts MATCH ?
+		ORDER BY e.id DESC
+		LIMIT ?
+	`); err != nil {
+		return fmt.Errorf("prepare search fts: %w", err)
+	}
+	if s.stmtReadEntry, err = s.db.Prepare(`
+		SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated
+		FROM entries WHERE id = ?
+	`); err != nil {
+		return fmt.Errorf("prepare read entry: %w", err)
+	}
+	return nil
+}
+
+// Close releases prepared statements and the underlying SQLite connection.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, st := range []*sql.Stmt{s.stmtInsertEntry, s.stmtBumpSession, s.stmtSearchFTS, s.stmtReadEntry} {
+		if st != nil {
+			_ = st.Close()
+		}
+	}
+	s.stmtInsertEntry, s.stmtBumpSession, s.stmtSearchFTS, s.stmtReadEntry = nil, nil, nil, nil
 	if s.db == nil {
 		return nil
 	}
@@ -219,26 +273,38 @@ func (s *Store) RecordCall(rec EntryRecord) (int64, error) {
 	if s.db == nil {
 		return 0, nil
 	}
-	res, err := s.db.Exec(`
-		INSERT INTO entries (session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, rec.SessionID, ts, rec.ToolName, target, args, out, boolToInt(rec.IsError), rec.DurationMs, boolToInt(rec.Elevated))
+	id, err := s.insertCallTxLocked(rec, ts, target, args, out)
 	if err != nil {
 		return 0, err
-	}
-	id, _ := res.LastInsertId()
-	if rec.SessionID != "" {
-		_, _ = s.db.Exec(`
-			INSERT INTO sessions (session_id, created_at, last_seen_at, call_count)
-			VALUES (?, ?, ?, 1)
-			ON CONFLICT(session_id) DO UPDATE SET
-				last_seen_at = excluded.last_seen_at,
-				call_count = sessions.call_count + 1
-		`, rec.SessionID, ts, ts)
 	}
 	s.inserts++
 	if s.inserts%pruneEveryNInserts == 0 {
 		s.pruneLocked()
+	}
+	return id, nil
+}
+
+func (s *Store) insertCallTxLocked(rec EntryRecord, ts, target, args, out string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	res, err := tx.Stmt(s.stmtInsertEntry).Exec(
+		rec.SessionID, ts, rec.ToolName, target, args, out, boolToInt(rec.IsError), rec.DurationMs, boolToInt(rec.Elevated),
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
+	id, _ := res.LastInsertId()
+	if rec.SessionID != "" {
+		if _, sErr := tx.Stmt(s.stmtBumpSession).Exec(rec.SessionID, ts, ts); sErr != nil {
+			_ = tx.Rollback()
+			return 0, sErr
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return id, nil
 }
@@ -356,16 +422,7 @@ func (s *Store) Search(rawQuery string, limit int) ([]EntrySummary, error) {
 	if s.db == nil {
 		return []EntrySummary{}, nil
 	}
-	rows, err := s.db.Query(`
-		SELECT e.id, e.session_id, e.timestamp_utc, e.tool_name, e.target, e.arguments_json,
-		       snippet(entries_fts, 3, '[', ']', '...', 24),
-		       e.is_error, e.duration_ms, e.elevated
-		FROM entries_fts
-		JOIN entries e ON e.id = entries_fts.rowid
-		WHERE entries_fts MATCH ?
-		ORDER BY e.id DESC
-		LIMIT ?
-	`, ftsExpr, limit)
+	rows, err := s.stmtSearchFTS.Query(ftsExpr, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -385,10 +442,7 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 	}
 	var r EntryRecord
 	var isErr, elev int
-	err := s.db.QueryRow(`
-		SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated
-		FROM entries WHERE id = ?
-	`, id).Scan(&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.OutputText, &isErr, &r.DurationMs, &elev)
+	err := s.stmtReadEntry.QueryRow(id).Scan(&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.OutputText, &isErr, &r.DurationMs, &elev)
 	if err != nil {
 		return EntryRecord{}, err
 	}

@@ -24,7 +24,24 @@ const remoteMaxReadBytes = 10 * 1024 * 1024
 
 // ShellQuote safely single-quotes a string for POSIX sh execution.
 func ShellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	if strings.IndexByte(s, '\'') < 0 {
+		return "'" + s + "'"
+	}
+	var sb strings.Builder
+	sb.Grow(len(s) + 8)
+	sb.WriteByte('\'')
+	for {
+		idx := strings.IndexByte(s, '\'')
+		if idx < 0 {
+			sb.WriteString(s)
+			break
+		}
+		sb.WriteString(s[:idx])
+		sb.WriteString(`'\''`)
+		s = s[idx+1:]
+	}
+	sb.WriteByte('\'')
+	return sb.String()
 }
 
 // IsRemoteTarget reports whether target refers to a non-local SSH profile.

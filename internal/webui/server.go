@@ -37,6 +37,13 @@ import (
 //go:embed all:dist
 var distFS embed.FS
 
+var (
+	hdrXFrameDeny    = []string{"DENY"}
+	hdrNoSniff       = []string{"nosniff"}
+	hdrNoReferrer    = []string{"no-referrer"}
+	hdrAdminCSP      = []string{"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:"}
+)
+
 type Server struct {
 	port    int
 	store   *config.Store
@@ -51,10 +58,11 @@ type Server struct {
 	sys       *sysinfo.Collector
 	redactor  *security.Redactor
 	history   *history.Store
-	lan       bool
-	stdio     bool
-	publicURL string
-	access  netinfo.AccessInfo
+	lan        bool
+	stdio      bool
+	publicURL  string
+	publicHost string
+	access     netinfo.AccessInfo
 	picking atomic.Bool
 	series  seriesRing
 
@@ -81,6 +89,7 @@ func (s *Server) SetAccess(info netinfo.AccessInfo) { s.access = info }
 // SetPublicURL pins an external HTTPS base URL (such as a Tailscale Funnel URL).
 func (s *Server) SetPublicURL(raw string) {
 	s.publicURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+	s.publicHost = extractURLHost(s.publicURL)
 }
 
 func NewServer(
@@ -172,8 +181,18 @@ func matchesURLHost(rawURL, host string) bool {
 	if rawURL == "" {
 		return false
 	}
-	u, err := url.Parse(rawURL)
-	return err == nil && strings.EqualFold(host, u.Host)
+	return strings.EqualFold(host, extractURLHost(rawURL))
+}
+
+func extractURLHost(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	if slash := strings.IndexByte(s, '/'); slash >= 0 {
+		s = s[:slash]
+	}
+	return s
 }
 
 func isTailscaleHost(host string) bool {
@@ -323,10 +342,11 @@ func (s *Server) authorizeAdminAPI(w http.ResponseWriter, r *http.Request, p str
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return false
 	}
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:")
+	h := w.Header()
+	h["X-Frame-Options"] = hdrXFrameDeny
+	h["X-Content-Type-Options"] = hdrNoSniff
+	h["Referrer-Policy"] = hdrNoReferrer
+	h["Content-Security-Policy"] = hdrAdminCSP
 	if !strings.HasPrefix(p, "/api/") && !strings.HasPrefix(p, "/ws/") {
 		return true
 	}
@@ -718,7 +738,7 @@ func (s *Server) isLoopbackHost(host string) bool {
 }
 
 func (s *Server) isLocalAdmin(r *http.Request) bool {
-	if s.store.Get().BlockAdminOnTunnels {
+	if s.store.BlockAdminOnTunnels() {
 		for _, hdr := range []string{"Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "Tailscale-Funnel-Request"} {
 			if r.Header.Get(hdr) != "" {
 				return false
@@ -738,15 +758,11 @@ func (s *Server) isLANHost(host string) bool {
 	if isTailscaleHost(host) {
 		return false
 	}
-	if s.publicURL != "" {
-		if u, err := url.Parse(s.publicURL); err == nil && strings.EqualFold(host, u.Host) {
-			return false
-		}
+	if s.publicHost != "" && strings.EqualFold(host, s.publicHost) {
+		return false
 	}
-	if pub := s.tunnel.State().PublicURL; pub != "" {
-		if u, err := url.Parse(pub); err == nil && strings.EqualFold(host, u.Host) {
-			return false
-		}
+	if matchesURLHost(s.tunnel.State().PublicURL, host) {
+		return false
 	}
 	return host != "" && !strings.ContainsAny(host, " \t/\\")
 }
@@ -819,23 +835,13 @@ func (s *Server) hostAllowed(r *http.Request) bool {
 	if s.isLoopbackHost(r.Host) || (isTailscaleHost(r.Host) && isLoopbackRemote(r.RemoteAddr)) {
 		return true
 	}
-	if matchesURLHost(s.publicURL, r.Host) || matchesURLHost(s.tunnel.State().PublicURL, r.Host) {
+	if (s.publicHost != "" && strings.EqualFold(r.Host, s.publicHost)) || matchesURLHost(s.tunnel.State().PublicURL, r.Host) {
 		return true
 	}
-	if s.isExtraAllowedHost(r.Host) {
+	if s.store.IsExtraAllowedHost(r.Host, stripHostPort(r.Host)) {
 		return true
 	}
 	return s.lan && s.isLANHost(r.Host)
-}
-
-func (s *Server) isExtraAllowedHost(host string) bool {
-	bare := stripHostPort(host)
-	for _, extra := range s.store.Get().ExtraAllowedHosts {
-		if strings.EqualFold(host, extra) || strings.EqualFold(bare, extra) {
-			return true
-		}
-	}
-	return false
 }
 
 func stripHostPort(h string) string {

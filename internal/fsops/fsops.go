@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -110,7 +111,7 @@ func (s *Service) Read(ctx context.Context, p ReadParams) (string, bool, error) 
 	if st.IsDir() {
 		return s.readDirectory(resolved, p)
 	}
-	return s.readTextFile(resolved, p)
+	return s.readTextFileWithStat(resolved, st, p)
 }
 
 func (s *Service) readDirectory(resolved string, p ReadParams) (string, bool, error) {
@@ -157,8 +158,8 @@ func (s *Service) formatDirListing(resolved string) (string, error) {
 	return sb.String(), nil
 }
 
-func (s *Service) readTextFile(resolved string, p ReadParams) (string, bool, error) {
-	snap, hit, err := s.cache.GetFile(resolved, p.Refresh, s.store.MaxFileSizeBytes())
+func (s *Service) readTextFileWithStat(resolved string, st os.FileInfo, p ReadParams) (string, bool, error) {
+	snap, hit, err := s.cache.GetFileWithStat(resolved, st, p.Refresh, s.store.MaxFileSizeBytes())
 	if err != nil {
 		return "", false, err
 	}
@@ -173,20 +174,34 @@ func (s *Service) readTextFile(resolved string, p ReadParams) (string, bool, err
 	lo, hi := clampWindow(total, p.Start, p.End)
 	numbered := p.Numbered == nil || *p.Numbered
 	var sb strings.Builder
-	sb.Grow(int(snap.Size) + (hi-lo)*8 + 64)
-	fmt.Fprintf(&sb, "FILE %s (lines %d-%d of %d)\n", rel, lo+1, hi, total)
+	sb.Grow(int(snap.Size) + (hi-lo)*9 + len(rel) + 40)
+	sb.WriteString("FILE ")
+	sb.WriteString(rel)
+	sb.WriteString(" (lines ")
+	var numBuf [20]byte
+	sb.Write(strconv.AppendInt(numBuf[:0], int64(lo+1), 10))
+	sb.WriteByte('-')
+	sb.Write(strconv.AppendInt(numBuf[:0], int64(hi), 10))
+	sb.WriteString(" of ")
+	sb.Write(strconv.AppendInt(numBuf[:0], int64(total), 10))
+	sb.WriteString(")\n")
 	writeFormattedLines(&sb, snap.Lines[lo:hi], lo+1, numbered)
 	return sb.String(), hit, nil
 }
 
 func writeFormattedLines(sb *strings.Builder, lines []string, startLine int, numbered bool) {
+	var numBuf [20]byte
 	for i, line := range lines {
 		if numbered {
-			fmt.Fprintf(sb, "%5d | %s\n", startLine+i, line)
-		} else {
-			sb.WriteString(line)
-			sb.WriteByte('\n')
+			digits := strconv.AppendInt(numBuf[:0], int64(startLine+i), 10)
+			for pad := 5 - len(digits); pad > 0; pad-- {
+				sb.WriteByte(' ')
+			}
+			sb.Write(digits)
+			sb.WriteString(" | ")
 		}
+		sb.WriteString(line)
+		sb.WriteByte('\n')
 	}
 }
 

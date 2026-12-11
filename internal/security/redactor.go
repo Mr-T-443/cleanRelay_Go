@@ -11,8 +11,8 @@ const RedactedPlaceholder = "[REDACTED]"
 // Redactor scrubs exact secret literals and configured patterns from text.
 type Redactor struct {
 	mu       sync.RWMutex
+	secrets  []string
 	replacer *strings.Replacer
-	count    int
 }
 
 // NewRedactor creates a Redactor initialized with the provided secret literals.
@@ -34,23 +34,34 @@ func (r *Redactor) Update(secrets []string) {
 		rep = strings.NewReplacer(pairs...)
 	}
 	r.mu.Lock()
+	r.secrets = cleaned
 	r.replacer = rep
-	r.count = len(cleaned)
 	r.mu.Unlock()
 }
 
 // Scrub replaces all registered secrets in input with [REDACTED].
+// Fast-paths clean strings via SIMD-backed strings.Contains with zero allocations.
 func (r *Redactor) Scrub(input string) string {
 	if r == nil || input == "" {
 		return input
 	}
 	r.mu.RLock()
+	secrets := r.secrets
 	rep := r.replacer
 	r.mu.RUnlock()
-	if rep == nil {
+	if rep == nil || !containsAny(input, secrets) {
 		return input
 	}
 	return rep.Replace(input)
+}
+
+func containsAny(input string, needles []string) bool {
+	for _, s := range needles {
+		if strings.Contains(input, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // Count returns the number of active distinct redaction literals.
@@ -59,7 +70,7 @@ func (r *Redactor) Count() int {
 		return 0
 	}
 	r.mu.RLock()
-	n := r.count
+	n := len(r.secrets)
 	r.mu.RUnlock()
 	return n
 }
