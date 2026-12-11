@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
@@ -105,9 +106,16 @@ type diskIOSample struct {
 	at         time.Time
 }
 
+type nowHeaderCache struct {
+	sec     int64
+	full    string
+	compact string
+}
+
 type Collector struct {
 	staticOnce sync.Once
 	staticInfo StaticInfo
+	nowCache   atomic.Pointer[nowHeaderCache]
 
 	mu          sync.Mutex
 	lastLive    time.Time
@@ -123,22 +131,33 @@ func NewCollector() *Collector {
 	return &Collector{prevNet: make(map[string]netSample)}
 }
 
-// NowHeader returns the uncached host date, time, timezone, and UTC offset.
+func (c *Collector) cachedNowHeaders() *nowHeaderCache {
+	now := time.Now()
+	sec := now.Unix()
+	if cur := c.nowCache.Load(); cur != nil && cur.sec == sec {
+		return cur
+	}
+	var fullBuf [64]byte
+	fb := append(fullBuf[:0], "[HostTime: "...)
+	fb = now.AppendFormat(fb, "2006-01-02 15:04:05 MST (-07:00)")
+	fb = append(fb, ']')
+	var compBuf [32]byte
+	cb := append(compBuf[:0], "[HostTime: "...)
+	cb = now.AppendFormat(cb, "15:04:05 MST")
+	cb = append(cb, ']')
+	next := &nowHeaderCache{sec: sec, full: string(fb), compact: string(cb)}
+	c.nowCache.Store(next)
+	return next
+}
+
+// NowHeader returns the host date, time, timezone, and UTC offset (1s atomic cache).
 func (c *Collector) NowHeader() string {
-	var buf [64]byte
-	b := append(buf[:0], "[HostTime: "...)
-	b = time.Now().AppendFormat(b, "2006-01-02 15:04:05 MST (-07:00)")
-	b = append(b, ']')
-	return string(b)
+	return c.cachedNowHeaders().full
 }
 
 // CompactNowHeader returns a shorter time-only header for repeat calls within a session.
 func (c *Collector) CompactNowHeader() string {
-	var buf [32]byte
-	b := append(buf[:0], "[HostTime: "...)
-	b = time.Now().AppendFormat(b, "15:04:05 MST")
-	b = append(b, ']')
-	return string(b)
+	return c.cachedNowHeaders().compact
 }
 
 func (c *Collector) Snapshot() Snapshot {

@@ -171,6 +171,12 @@ type SafetyEvent struct {
 	Reason    string `json:"reason"`
 }
 
+type clientState struct {
+	rec        ClientRecord
+	lastSeenNs atomic.Int64
+	requests   atomic.Int64
+}
+
 type Hub struct {
 	mu          sync.RWMutex
 	level       atomic.Int32
@@ -194,7 +200,7 @@ type Hub struct {
 	auditCount  int
 	safety      []SafetyEvent
 	auditIdx    map[string]int
-	clients     map[string]*ClientRecord
+	clients     map[string]*clientState
 	toolMetrics map[string]*ToolMetric
 	scrubFn     func(string) string
 
@@ -225,7 +231,7 @@ func NewHub(levelStr string, jsonLogs, stdioQuiet bool, logPath string) (*Hub, e
 		logCap:      maxLogEntries,
 		audit:       make([]AuditEntry, maxAuditEntries),
 		auditIdx:    make(map[string]int, maxAuditEntries),
-		clients:     make(map[string]*ClientRecord),
+		clients:     make(map[string]*clientState),
 		toolMetrics: make(map[string]*ToolMetric),
 	}
 	h.SetLevel(levelStr)
@@ -509,25 +515,26 @@ func (h *Hub) RecordClient(id, name, version, protocol, transport, remote string
 		id = name + "@" + remote
 	}
 	now := time.Now()
+	nowNs := now.UnixNano()
+	if h.tryBumpClientFast(id, name, version, protocol, transport, remote, nowNs) {
+		return
+	}
 	h.mu.Lock()
-	rec, ok := h.clients[id]
+	st, ok := h.clients[id]
 	metaChanged := !ok
 	if !ok {
-		rec = &ClientRecord{
-			ID:        id,
-			Name:      name,
-			Version:   version,
-			Protocol:  protocol,
-			Transport: transport,
-			Remote:    remote,
-			FirstSeen: now,
+		st = &clientState{
+			rec: ClientRecord{
+				ID: id, Name: name, Version: version, Protocol: protocol,
+				Transport: transport, Remote: remote, FirstSeen: now,
+			},
 		}
-		h.clients[id] = rec
+		h.clients[id] = st
 	} else {
-		metaChanged = updateClientMeta(rec, name, version, protocol, transport, remote)
+		metaChanged = updateClientMeta(&st.rec, name, version, protocol, transport, remote)
 	}
-	rec.LastSeen = now
-	rec.Requests++
+	st.lastSeenNs.Store(nowNs)
+	st.requests.Add(1)
 	h.mu.Unlock()
 	if metaChanged {
 		h.version.Add(1)
@@ -535,6 +542,27 @@ func (h *Hub) RecordClient(id, name, version, protocol, transport, remote string
 			h.Broadcast(Event{Type: "clients_changed", Data: h.ListClients()})
 		}
 	}
+}
+
+func (h *Hub) tryBumpClientFast(id, name, version, protocol, transport, remote string, nowNs int64) bool {
+	h.mu.RLock()
+	st, ok := h.clients[id]
+	if !ok || clientMetaNeedsUpdate(st.rec, name, version, protocol, transport, remote) {
+		h.mu.RUnlock()
+		return false
+	}
+	st.lastSeenNs.Store(nowNs)
+	st.requests.Add(1)
+	h.mu.RUnlock()
+	return true
+}
+
+func clientMetaNeedsUpdate(rec ClientRecord, name, version, protocol, transport, remote string) bool {
+	return (name != "" && rec.Name != name) ||
+		(version != "" && rec.Version != version) ||
+		(protocol != "" && rec.Protocol != protocol) ||
+		(transport != "" && rec.Transport != transport) ||
+		(remote != "" && rec.Remote != remote)
 }
 
 func updateClientMeta(rec *ClientRecord, name, version, protocol, transport, remote string) bool {
@@ -557,8 +585,13 @@ func setIfChanged(dst *string, val string) bool {
 func (h *Hub) ListClients() []ClientRecord {
 	h.mu.RLock()
 	out := make([]ClientRecord, 0, len(h.clients))
-	for _, c := range h.clients {
-		out = append(out, *c)
+	for _, st := range h.clients {
+		cp := st.rec
+		if ns := st.lastSeenNs.Load(); ns > 0 {
+			cp.LastSeen = time.Unix(0, ns)
+		}
+		cp.Requests = st.requests.Load()
+		out = append(out, cp)
 	}
 	h.mu.RUnlock()
 	slices.SortFunc(out, func(a, b ClientRecord) int {
@@ -575,7 +608,7 @@ func (h *Hub) StartAudit(entry AuditEntry) string {
 	h.mu.Lock()
 	if entry.ClientName == "" && entry.SessionID != "" {
 		if c := h.clients[entry.SessionID]; c != nil {
-			entry.ClientName = c.Name
+			entry.ClientName = c.rec.Name
 		}
 	}
 	h.storeAuditLocked(entry)

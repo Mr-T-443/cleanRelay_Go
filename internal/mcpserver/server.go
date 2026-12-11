@@ -161,9 +161,15 @@ const (
 )
 
 type remoteMeta struct {
-	remote    string
-	transport string
+	remote     string
+	transport  string
+	sessionKey string
 }
+
+var (
+	hdrKeyCFIP      = http.CanonicalHeaderKey("Cf-Connecting-Ip")
+	hdrKeyMCPSessID = http.CanonicalHeaderKey("Mcp-Session-Id")
+)
 
 func New(
 	store *config.Store,
@@ -279,7 +285,10 @@ func (s *Server) HandleLegacySSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveWithMeta(w http.ResponseWriter, r *http.Request, transport string, h http.Handler) {
-	remote := r.Header.Get("Cf-Connecting-Ip")
+	var remote string
+	if v := r.Header[hdrKeyCFIP]; len(v) > 0 {
+		remote = v[0]
+	}
 	if remote == "" {
 		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
 			remote = host
@@ -287,12 +296,14 @@ func (s *Server) serveWithMeta(w http.ResponseWriter, r *http.Request, transport
 			remote = r.RemoteAddr
 		}
 	}
-	skey := r.Header.Get("Mcp-Session-Id")
+	var skey string
+	if v := r.Header[hdrKeyMCPSessID]; len(v) > 0 {
+		skey = v[0]
+	}
 	if skey == "" {
 		skey = transport + ":" + remote
 	}
-	ctx := context.WithValue(r.Context(), remoteCtxKey, remoteMeta{remote: remote, transport: transport})
-	ctx = context.WithValue(ctx, sessCtxKey, skey)
+	ctx := context.WithValue(r.Context(), remoteCtxKey, remoteMeta{remote: remote, transport: transport, sessionKey: skey})
 	h.ServeHTTP(w, r.WithContext(ctx))
 }
 
@@ -339,10 +350,7 @@ func (s *Server) recordSessionMeta(req mcp.Request, meta remoteMeta) string {
 		sid = meta.transport + "-" + meta.remote
 	}
 	now := time.Now()
-	s.sessMu.Lock()
-	s.sessions[sid] = now
-	s.pruneStaleSessionsLocked(now)
-	s.sessMu.Unlock()
+	s.touchSessionTimestamp(sid, now)
 
 	if ir, ok := req.(*mcp.InitializeRequest); ok && ir.Params != nil {
 		name, ver, proto := "mcp-client", "", ir.Params.ProtocolVersion
@@ -361,6 +369,20 @@ func (s *Server) recordSessionMeta(req mcp.Request, meta remoteMeta) string {
 	}
 	s.hub.RecordClient(sid, "", "", "", meta.transport, meta.remote)
 	return sid
+}
+
+func (s *Server) touchSessionTimestamp(sid string, now time.Time) {
+	s.sessMu.RLock()
+	prev, ok := s.sessions[sid]
+	needPrune := len(s.sessions) >= 32
+	s.sessMu.RUnlock()
+	if ok && !needPrune && now.Sub(prev) < 2*time.Second {
+		return
+	}
+	s.sessMu.Lock()
+	s.sessions[sid] = now
+	s.pruneStaleSessionsLocked(now)
+	s.sessMu.Unlock()
 }
 
 func (s *Server) pruneStaleSessionsLocked(now time.Time) {
@@ -720,15 +742,23 @@ func (s *Server) writeBootstrapBanners(out *strings.Builder, ctx context.Context
 }
 
 func (s *Server) sessionKey(ctx context.Context) string {
-	skey, _ := ctx.Value(sessCtxKey).(string)
-	if skey == "" {
-		return "stdio"
+	if meta, ok := ctx.Value(remoteCtxKey).(remoteMeta); ok && meta.sessionKey != "" {
+		return meta.sessionKey
 	}
-	return skey
+	if skey, _ := ctx.Value(sessCtxKey).(string); skey != "" {
+		return skey
+	}
+	return "stdio"
 }
 
 func (s *Server) markFirstSessionSys(ctx context.Context) bool {
 	skey := s.sessionKey(ctx)
+	s.sessMu.RLock()
+	_, seen := s.seenSys[skey]
+	s.sessMu.RUnlock()
+	if seen {
+		return false
+	}
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	if _, seen := s.seenSys[skey]; seen {
@@ -740,8 +770,14 @@ func (s *Server) markFirstSessionSys(ctx context.Context) bool {
 
 func (s *Server) modeBannerForSession(ctx context.Context, mode config.PermissionMode) string {
 	skey := s.sessionKey(ctx)
-	s.sessMu.Lock()
+	s.sessMu.RLock()
 	prev, seen := s.seenMode[skey]
+	s.sessMu.RUnlock()
+	if seen && prev == mode {
+		return ""
+	}
+	s.sessMu.Lock()
+	prev, seen = s.seenMode[skey]
 	if seen && prev == mode {
 		s.sessMu.Unlock()
 		return ""
@@ -897,8 +933,14 @@ func (s *Server) resolveForSafety(raw string) string {
 func (s *Server) instrBannerForSession(ctx context.Context) string {
 	combined, digest, _ := s.store.ResolveSystemInstructionsWithDigest()
 	skey := s.sessionKey(ctx)
-	s.sessMu.Lock()
+	s.sessMu.RLock()
 	prev, seen := s.seenInstrHash[skey]
+	s.sessMu.RUnlock()
+	if (!seen && digest == "") || (seen && prev == digest) {
+		return ""
+	}
+	s.sessMu.Lock()
+	prev, seen = s.seenInstrHash[skey]
 	if (!seen && digest == "") || (seen && prev == digest) {
 		s.sessMu.Unlock()
 		return ""

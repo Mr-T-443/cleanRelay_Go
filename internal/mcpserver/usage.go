@@ -55,16 +55,31 @@ func applyMetaFields(u *telemetry.UsageMetrics, m map[string]any) {
 	assignFirstFloat(m, &u.CostUSD, "cost_usd", "cost")
 }
 
+var (
+	hdrKeyModel     = http.CanonicalHeaderKey("X-Model")
+	hdrKeyInTok     = http.CanonicalHeaderKey("X-Usage-Input-Tokens")
+	hdrKeyOutTok    = http.CanonicalHeaderKey("X-Usage-Output-Tokens")
+	hdrKeyTotalTok  = http.CanonicalHeaderKey("X-Usage-Total-Tokens")
+	hdrKeyCostUSD   = http.CanonicalHeaderKey("X-Usage-Cost-Usd")
+)
+
+func firstHeader(h http.Header, key string) string {
+	if v := h[key]; len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
 func applyUsageHeaders(u *telemetry.UsageMetrics, h http.Header) {
 	if u.Model == "" {
-		if m := strings.TrimSpace(h.Get("X-Model")); m != "" {
+		if m := strings.TrimSpace(firstHeader(h, hdrKeyModel)); m != "" {
 			u.Model = m
 		}
 	}
-	assignHeaderInt(h, &u.InputTokens, "X-Usage-Input-Tokens")
-	assignHeaderInt(h, &u.OutputTokens, "X-Usage-Output-Tokens")
-	assignHeaderInt(h, &u.TotalTokens, "X-Usage-Total-Tokens")
-	assignHeaderFloat(h, &u.CostUSD, "X-Usage-Cost-Usd")
+	assignHeaderInt(h, &u.InputTokens, hdrKeyInTok)
+	assignHeaderInt(h, &u.OutputTokens, hdrKeyOutTok)
+	assignHeaderInt(h, &u.TotalTokens, hdrKeyTotalTok)
+	assignHeaderFloat(h, &u.CostUSD, hdrKeyCostUSD)
 }
 
 func assignFirstInt(m map[string]any, dst **int64, keys ...string) {
@@ -95,7 +110,7 @@ func assignHeaderInt(h http.Header, dst **int64, key string) {
 	if *dst != nil {
 		return
 	}
-	raw := strings.TrimSpace(h.Get(key))
+	raw := strings.TrimSpace(firstHeader(h, key))
 	if raw == "" {
 		return
 	}
@@ -108,7 +123,7 @@ func assignHeaderFloat(h http.Header, dst **float64, key string) {
 	if *dst != nil {
 		return
 	}
-	raw := strings.TrimSpace(h.Get(key))
+	raw := strings.TrimSpace(firstHeader(h, key))
 	if raw == "" {
 		return
 	}
@@ -192,6 +207,13 @@ func (s *Server) resolveDeviceAndCWD(target, profile, host, localRoot string) (s
 }
 
 func collectPaths(primary string, extra ...string) []string {
+	if len(extra) == 0 {
+		p := strings.TrimSpace(primary)
+		if p == "" {
+			return nil
+		}
+		return []string{p}
+	}
 	seen := make(map[string]struct{}, 1+len(extra))
 	var out []string
 	add := func(p string) {

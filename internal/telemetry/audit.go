@@ -114,7 +114,7 @@ func (h *Hub) ClientNameForSession(sessionID string) string {
 	rec := h.clients[sessionID]
 	var name string
 	if rec != nil {
-		name = rec.Name
+		name = rec.rec.Name
 	}
 	h.mu.RUnlock()
 	return name
