@@ -37,7 +37,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
   { id: 'activity', label: 'MCP Activity', icon: Activity },
   { id: 'history', label: 'History (FTS5)', icon: Database },
   { id: 'system', label: 'System & Cache', icon: Cpu },
-  { id: 'terminal', label: 'Clients & Terminal', icon: Terminal },
+  { id: 'terminal', label: 'MCP Terminal', icon: Terminal },
   { id: 'logs', label: 'Diagnostic Logs', icon: FileText },
   { id: 'settings', label: 'Settings & SSH', icon: SettingsIcon },
 ];

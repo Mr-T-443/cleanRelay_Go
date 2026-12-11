@@ -1,15 +1,18 @@
-import { useCallback, useEffect, useState } from 'react';
-import { apiRequest, getAdminSecret } from '../lib/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { getAdminSecret } from '../lib/api';
 import type {
+  ApprovalRule,
   AuditEntry,
   CacheMetrics,
   ClientRecord,
   DashboardState,
+  ExecSession,
   InboxSnapshot,
   LiveTickPayload,
   LogEntry,
   PendingRequest,
   SafetyEvent,
+  SettingsChangedPayload,
   StatsSnapshot,
   ToolMetric,
   TunnelState,
@@ -61,6 +64,11 @@ export function useDashboard() {
     return saved === 'light' ? 'light' : 'dark';
   });
 
+  const stateVerRef = useRef<string>('');
+  const pendingLogsRef = useRef<LogEntry[]>([]);
+  const pendingAuditRef = useRef<AuditEntry[]>([]);
+  const flushTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('web2pc-theme', theme);
@@ -74,34 +82,141 @@ export function useDashboard() {
     }, 3400);
   }, []);
 
-  const refresh = useCallback(async () => {
-    try {
-      const data = await apiRequest<DashboardState>('/api/state');
-      setState(normalizeState(data));
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to load state', 'error');
-    }
-  }, [notify]);
+  const refresh = useCallback(
+    async (conditional = false) => {
+      try {
+        const ver = conditional ? stateVerRef.current : '';
+        const url = ver ? `/api/state?since_ver=${encodeURIComponent(ver)}` : '/api/state';
+        const res = await fetch(url, {
+          headers: { 'X-Web2Pc-Admin': getAdminSecret() },
+        });
+        if (res.status === 304) return;
+        const data = (await res.json().catch(() => ({}))) as { error?: string } & DashboardState;
+        if (!res.ok) {
+          throw new Error(data.error || `${res.status} ${res.statusText}`);
+        }
+        const headerVer = res.headers.get('X-State-Ver') || data.state_ver || '';
+        if (headerVer) stateVerRef.current = headerVer;
+        setState(normalizeState(data));
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to load state', 'error');
+      }
+    },
+    [notify],
+  );
 
   useEffect(() => {
+    const scheduleFlush = () => {
+      if (flushTimerRef.current !== null) return;
+      flushTimerRef.current = window.setTimeout(() => {
+        flushTimerRef.current = null;
+        const logBatch = pendingLogsRef.current;
+        const auditBatch = pendingAuditRef.current;
+        if (logBatch.length === 0 && auditBatch.length === 0) return;
+        pendingLogsRef.current = [];
+        pendingAuditRef.current = [];
+
+        setState((prev) => {
+          if (!prev) return prev;
+          let nextLogs = prev.logs;
+          let nextAudit = prev.audit;
+
+          if (logBatch.length > 0) {
+            const cap = prev.settings.log_max_entries ?? 2000;
+            const reversed = [...logBatch].reverse();
+            nextLogs = [...reversed, ...prev.logs].slice(0, cap);
+          }
+
+          if (auditBatch.length > 0) {
+            const byId = new Map<string, AuditEntry>();
+            const order: string[] = [];
+            for (let i = auditBatch.length - 1; i >= 0; i--) {
+              const e = auditBatch[i];
+              if (!byId.has(e.id)) {
+                byId.set(e.id, e);
+                order.push(e.id);
+              }
+            }
+            const merged: AuditEntry[] = [];
+            for (const id of order) {
+              const entry = byId.get(id);
+              if (entry) merged.push(entry);
+            }
+            for (const existing of prev.audit) {
+              if (!byId.has(existing.id)) merged.push(existing);
+            }
+            nextAudit = merged.slice(0, 500);
+          }
+
+          return { ...prev, logs: nextLogs, audit: nextAudit };
+        });
+      }, 80);
+    };
+
     const es = new EventSource(`/api/events?admin=${encodeURIComponent(getAdminSecret())}`);
 
     es.addEventListener('connected', () => {
       setSseConnected(true);
-      void refresh();
+      void refresh(stateVerRef.current !== '');
     });
 
     es.onerror = () => {
       setSseConnected(false);
     };
 
-    es.addEventListener('state', () => void refresh());
-    es.addEventListener('execs_changed', () => void refresh());
+    es.addEventListener('state', () => void refresh(false));
+
+    es.addEventListener('execs_changed', (e) => {
+      try {
+        const parsed = JSON.parse((e as MessageEvent).data) as ExecSession[] | { ok?: boolean };
+        if (Array.isArray(parsed)) {
+          setState((prev) => (prev ? { ...prev, execs: parsed } : prev));
+          return;
+        }
+      } catch {
+        // Fallback below
+      }
+      void refresh(false);
+    });
+
+    es.addEventListener('settings_changed', (e) => {
+      try {
+        const payload = JSON.parse((e as MessageEvent).data) as SettingsChangedPayload;
+        if (payload?.settings) {
+          setState((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              settings: {
+                ...payload.settings,
+                recent_projects: payload.settings.recent_projects ?? [],
+                ssh_profiles: payload.settings.ssh_profiles ?? [],
+              },
+              connection_modes: payload.connection_modes ?? prev.connection_modes,
+              mcp_url: payload.mcp_url !== undefined ? payload.mcp_url : prev.mcp_url,
+              instructions_chars:
+                payload.instructions_chars !== undefined ? payload.instructions_chars : prev.instructions_chars,
+              instructions_err:
+                payload.instructions_err !== undefined ? payload.instructions_err : prev.instructions_err,
+            };
+          });
+          return;
+        }
+      } catch {
+        // Fallback below
+      }
+      void refresh(false);
+    });
+
+    es.addEventListener('approval_rules_changed', (e) => {
+      const rules = JSON.parse((e as MessageEvent).data) as ApprovalRule[];
+      setState((prev) => (prev ? { ...prev, approval_rules: rules ?? [] } : prev));
+    });
 
     es.addEventListener('tunnel_changed', (e) => {
       const tunnel = JSON.parse((e as MessageEvent).data) as TunnelState;
       setState((prev) => (prev ? { ...prev, tunnel } : prev));
-      void refresh();
+      if (tunnel.public_url) void refresh(false);
     });
 
     es.addEventListener('live_tick', (e) => {
@@ -119,6 +234,7 @@ export function useDashboard() {
           host_info: { ...tick.host_info, disks: tick.host_info?.disks ?? [], nets: tick.host_info?.nets ?? [] },
           runtime: tick.runtime,
           stats: tick.stats,
+          history_stats: tick.history_stats ?? prev.history_stats,
           cache: { ...tick.cache, hot_files: tick.cache?.hot_files ?? [] },
           sessions: tick.sessions,
           connection_modes: {
@@ -167,39 +283,29 @@ export function useDashboard() {
 
     es.addEventListener('audit_added', (e) => {
       const entry = JSON.parse((e as MessageEvent).data) as AuditEntry;
-      setState((prev) => {
-        if (!prev) return prev;
-        const rest = prev.audit.filter((a) => a.id !== entry.id);
-        return { ...prev, audit: [entry, ...rest].slice(0, 500) };
-      });
+      pendingAuditRef.current.push(entry);
+      scheduleFlush();
     });
 
     es.addEventListener('audit_updated', (e) => {
       const entry = JSON.parse((e as MessageEvent).data) as AuditEntry;
-      setState((prev) => {
-        if (!prev) return prev;
-        const idx = prev.audit.findIndex((a) => a.id === entry.id);
-        const next = [...prev.audit];
-        if (idx >= 0) next[idx] = entry;
-        else next.unshift(entry);
-        return { ...prev, audit: next.slice(0, 500) };
-      });
+      pendingAuditRef.current.push(entry);
+      scheduleFlush();
     });
 
     es.addEventListener('audit_cleared', () => {
+      pendingAuditRef.current = [];
       setState((prev) => (prev ? { ...prev, audit: [] } : prev));
     });
 
     es.addEventListener('log_added', (e) => {
       const entry = JSON.parse((e as MessageEvent).data) as LogEntry;
-      setState((prev) => {
-        if (!prev) return prev;
-        const cap = prev.settings.log_max_entries ?? 2000;
-        return { ...prev, logs: [entry, ...prev.logs].slice(0, cap) };
-      });
+      pendingLogsRef.current.push(entry);
+      scheduleFlush();
     });
 
     es.addEventListener('logs_cleared', () => {
+      pendingLogsRef.current = [];
       setState((prev) => (prev ? { ...prev, logs: [] } : prev));
     });
 
@@ -214,6 +320,7 @@ export function useDashboard() {
     });
 
     return () => {
+      if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current);
       es.close();
     };
   }, [notify, refresh]);
@@ -225,7 +332,6 @@ export function useDashboard() {
     theme,
     toggleTheme: () => setTheme((t) => (t === 'dark' ? 'light' : 'dark')),
     notify,
-    refresh,
+    refresh: () => refresh(false),
   };
 }
-

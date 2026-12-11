@@ -284,14 +284,59 @@ export interface ToolMetric {
 
 export interface ExecSession {
   id: string;
+  name?: string;
   kind: string;
   profile?: string;
   command: string;
   host?: string;
+  cwd?: string;
+  title?: string;
   status: string;
+  shell_state?: string;
+  owner?: string;
+  human_locked?: boolean;
+  alt_screen?: boolean;
+  cols?: number;
+  rows?: number;
+  seq?: number;
   elevated?: boolean;
   exit_code?: number;
   started_at: string;
+  last_ai_at?: string;
+}
+
+export interface TerminalSessionRecord {
+  id: string;
+  name?: string;
+  kind: string;
+  profile?: string;
+  host?: string;
+  command: string;
+  cwd?: string;
+  status: string;
+  exit_code?: number;
+  cols: number;
+  rows: number;
+  started_at: string;
+  updated_at: string;
+}
+
+export interface TerminalChunkHit {
+  session_id: string;
+  name?: string;
+  kind: string;
+  profile?: string;
+  command: string;
+  timestamp: string;
+  snippet: string;
+}
+
+export interface SettingsChangedPayload {
+  settings: Settings;
+  connection_modes?: ConnectionModes;
+  mcp_url?: string;
+  instructions_chars?: number;
+  instructions_err?: string;
 }
 
 export interface HistoryStats {
@@ -456,6 +501,7 @@ export interface InboxSnapshot {
 }
 
 export interface DashboardState {
+  state_ver?: string;
   version: string;
   settings: Settings;
   connection_modes: ConnectionModes;
@@ -488,6 +534,7 @@ export interface LiveTickPayload {
   runtime: RuntimeStats;
   sample: TelemetryPoint;
   stats: StatsSnapshot;
+  history_stats?: HistoryStats;
   cache: CacheMetrics;
   sessions: number;
   sse_subscribers: number;

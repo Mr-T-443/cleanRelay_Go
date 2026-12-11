@@ -60,3 +60,31 @@ func checkAPIStateOnce(h http.Handler, admin string, useGzip bool) error {
 	var decoded map[string]any
 	return json.Unmarshal(body, &decoded)
 }
+
+func TestAPIStateSinceVerNotModified(t *testing.T) {
+	h, admin := newTestWebUIOnPort(t, 9494)
+
+	req1 := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req1.Host = "127.0.0.1:9494"
+	req1.RemoteAddr = "127.0.0.1:50000"
+	req1.Header.Set("X-Web2Pc-Admin", admin)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first /api/state status = %d", rec1.Code)
+	}
+	ver := rec1.Header().Get("X-State-Ver")
+	if ver == "" {
+		t.Fatalf("expected non-empty X-State-Ver header")
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "/api/state?since_ver="+ver, nil)
+	req2.Host = "127.0.0.1:9494"
+	req2.RemoteAddr = "127.0.0.1:50000"
+	req2.Header.Set("X-Web2Pc-Admin", admin)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusNotModified {
+		t.Fatalf("conditional /api/state status = %d, want 304", rec2.Code)
+	}
+}

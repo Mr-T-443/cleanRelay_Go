@@ -71,9 +71,6 @@ export function App() {
         {activeTab === 'system' && (
           <SystemView state={state} onNotify={notify} onRefresh={() => void refresh()} />
         )}
-        {activeTab === 'terminal' && (
-          <TerminalView state={state} onNotify={notify} onRefresh={() => void refresh()} />
-        )}
         {activeTab === 'logs' && (
           <LogsView state={state} onNotify={notify} onRefresh={() => void refresh()} />
         )}
@@ -81,6 +78,16 @@ export function App() {
           <SettingsView state={state} onNotify={notify} onRefresh={() => void refresh()} />
         )}
         </ErrorBoundary>
+        <div className={activeTab === 'terminal' ? 'block' : 'hidden'}>
+          <ErrorBoundary resetKey="terminal">
+            <TerminalView
+              state={state}
+              isVisible={activeTab === 'terminal'}
+              onNotify={notify}
+              onRefresh={() => void refresh()}
+            />
+          </ErrorBoundary>
+        </div>
       </Layout>
 
       {toasts.length > 0 && (

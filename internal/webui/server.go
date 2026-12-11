@@ -459,6 +459,7 @@ type connectionModesResponse struct {
 }
 
 type stateResponse struct {
+	StateVer          string                    `json:"state_ver"`
 	Version           string                    `json:"version"`
 	Settings          config.Settings           `json:"settings"`
 	ConnectionModes   connectionModesResponse   `json:"connection_modes"`
@@ -529,6 +530,10 @@ func (s *Server) connectionModes() connectionModesResponse {
 	}
 }
 
+func (k stateCacheKey) tag() string {
+	return fmt.Sprintf("%d-%d-%d-%d-%d-%s", k.hubVer, k.storeVer, k.inboxVer, k.uiVer, k.histEntries, k.tunnelStat)
+}
+
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	tun := s.tunnel.State()
 	var histStats history.Stats
@@ -544,12 +549,18 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		tunnelStat:  tun.Status,
 		tunnelURL:   tun.PublicURL,
 	}
+	ver := key.tag()
+	w.Header().Set("X-State-Ver", ver)
+	if since := strings.TrimSpace(r.URL.Query().Get("since_ver")); since != "" && since == ver {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	wantsGzip := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
 	if raw, gz, ok := s.getCachedState(key); ok {
 		writeStateJSON(w, raw, gz, wantsGzip)
 		return
 	}
-	raw, gz, err := s.rebuildStateSingleflight(key, tun, histStats)
+	raw, gz, err := s.rebuildStateSingleflight(key, ver, tun, histStats)
 	if err != nil {
 		http.Error(w, `{"error":"encode failed"}`, http.StatusInternalServerError)
 		return
@@ -557,13 +568,13 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeStateJSON(w, raw, gz, wantsGzip)
 }
 
-func (s *Server) rebuildStateSingleflight(key stateCacheKey, tun tunnel.State, histStats history.Stats) ([]byte, []byte, error) {
+func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) ([]byte, []byte, error) {
 	s.stateBuildMu.Lock()
 	defer s.stateBuildMu.Unlock()
 	if raw, gz, ok := s.getCachedState(key); ok {
 		return raw, gz, nil
 	}
-	b, err := json.Marshal(s.buildStateResponse(tun, histStats))
+	b, err := json.Marshal(s.buildStateResponse(ver, tun, histStats))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -590,7 +601,7 @@ func (s *Server) putCachedState(key stateCacheKey, body, gz []byte) {
 	s.stateCacheMu.Unlock()
 }
 
-func (s *Server) buildStateResponse(tun tunnel.State, histStats history.Stats) stateResponse {
+func (s *Server) buildStateResponse(ver string, tun tunnel.State, histStats history.Stats) stateResponse {
 	mcpURL := ""
 	if s.publicURL != "" {
 		mcpURL = fmt.Sprintf("%s/mcp/%s", s.publicURL, s.store.Token())
@@ -611,6 +622,7 @@ func (s *Server) buildStateResponse(tun tunnel.State, histStats history.Stats) s
 		inboxSnap = s.inbox.Snapshot()
 	}
 	return stateResponse{
+		StateVer:          ver,
 		Version:           mcpserver.ServerVersion,
 		Settings:          s.store.Redacted(),
 		ConnectionModes:   s.connectionModes(),
@@ -683,7 +695,7 @@ func (s *Server) liveSnapshot() map[string]any {
 		rtSnap.Goroutines, hostSnap.DiskReadKBps, hostSnap.DiskWriteKBps, hostSnap.NetRxKBps, hostSnap.NetTxKBps,
 		statsSnap.TotalCalls, statsSnap.TotalErrors, statsSnap.AvgLatencyMs,
 	)
-	return map[string]any{
+	out := map[string]any{
 		"host_info":       hostSnap,
 		"runtime":         rtSnap,
 		"sample":          pt,
@@ -692,6 +704,28 @@ func (s *Server) liveSnapshot() map[string]any {
 		"sessions":        s.mcp.ActiveSessions(),
 		"sse_subscribers": s.hub.SubscriberCount(),
 	}
+	if s.history != nil {
+		out["history_stats"] = s.history.Stats()
+	}
+	return out
+}
+
+// BroadcastSettings pushes an incremental settings_changed SSE payload to connected dashboards.
+func (s *Server) BroadcastSettings() {
+	if !s.hub.HasSubscribers() {
+		return
+	}
+	combined, fileErr := s.store.ResolveSystemInstructions()
+	s.hub.Broadcast(telemetry.Event{
+		Type: "settings_changed",
+		Data: map[string]any{
+			"settings":           s.store.Redacted(),
+			"connection_modes":   s.connectionModes(),
+			"mcp_url":            s.currentMCPURL(),
+			"instructions_chars": len(combined),
+			"instructions_err":   fileErr,
+		},
+	})
 }
 
 func (s *Server) writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, evType string, data any) {
@@ -891,6 +925,9 @@ func (s *Server) handleApproval(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
+	if dec.Remember {
+		s.hub.Broadcast(telemetry.Event{Type: "approval_rules_changed", Data: s.gate.ListRules()})
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -900,12 +937,16 @@ func (s *Server) handleDeleteApprovalRule(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "rule not found"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "rules": s.gate.ListRules()})
+	rules := s.gate.ListRules()
+	s.hub.Broadcast(telemetry.Event{Type: "approval_rules_changed", Data: rules})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "rules": rules})
 }
 
 func (s *Server) handleClearApprovalRules(w http.ResponseWriter, _ *http.Request) {
 	removed := s.gate.ClearRules()
-	writeJSON(w, http.StatusOK, map[string]any{"removed": removed, "rules": []gate.SessionRule{}})
+	empty := []gate.SessionRule{}
+	s.hub.Broadcast(telemetry.Event{Type: "approval_rules_changed", Data: empty})
+	writeJSON(w, http.StatusOK, map[string]any{"removed": removed, "rules": empty})
 }
 
 func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {

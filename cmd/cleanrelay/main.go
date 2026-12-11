@@ -251,9 +251,14 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	defer wsCache.StopWatcher()
 	go wsCache.RefreshAll(st.ProjectRoot, true)
 
+	var uiSrv *webui.Server
 	store.SetOnChange(func(_ config.Settings) {
 		redactor.Update(store.Secrets())
-		hub.Broadcast(telemetry.Event{Type: "state", Data: map[string]bool{"ok": true}})
+		if uiSrv != nil {
+			uiSrv.BroadcastSettings()
+		} else {
+			hub.Broadcast(telemetry.Event{Type: "state", Data: map[string]bool{"ok": true}})
+		}
 	})
 
 	gateMgr := gate.NewManager(hub)
@@ -271,7 +276,6 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	})
 
 	access := netinfo.DiscoverAccess(port, f.lan, dual, f.ipv4Only, f.ipv6Only, f.hostname, f.qrURL)
-	var uiSrv *webui.Server
 	authMgr := auth.NewManager(store.HomeDir(), store.Token(), func(r *http.Request) string {
 		if uiSrv != nil {
 			return uiSrv.BaseURL(r)

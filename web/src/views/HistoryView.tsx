@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Copy, Database, Download, RefreshCw, Search, ShieldAlert, X } from 'lucide-react';
 import { apiRequest, formatBytes, getAdminSecret, prettyJSON } from '../lib/api';
 import type {
@@ -23,6 +23,8 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
   const [entries, setEntries] = useState<HistoryEntrySummary[]>([]);
   const [selected, setSelected] = useState<HistoryEntryRecord | null>(null);
   const [loading, setLoading] = useState(false);
+  const [newEntriesCount, setNewEntriesCount] = useState(0);
+  const lastLoadedTotalRef = useRef<number>(state.history_stats?.total_entries ?? 0);
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -44,16 +46,31 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
       ]);
       setSessions(sessRes.sessions ?? []);
       setEntries(entryRes.entries ?? []);
+      lastLoadedTotalRef.current = state.history_stats?.total_entries ?? lastLoadedTotalRef.current;
+      setNewEntriesCount(0);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to load history', 'error');
     } finally {
       setLoading(false);
     }
-  }, [errorsOnly, onNotify, query, sessionFilter, targetFilter, toolFilter]);
+  }, [errorsOnly, onNotify, query, sessionFilter, state.history_stats?.total_entries, targetFilter, toolFilter]);
 
   useEffect(() => {
     void loadHistory();
   }, [loadHistory]);
+
+  // Detect live SQLite history updates pushed via live_tick without disrupting active inspection
+  useEffect(() => {
+    const liveTotal = state.history_stats?.total_entries ?? 0;
+    if (liveTotal > lastLoadedTotalRef.current) {
+      const delta = liveTotal - lastLoadedTotalRef.current;
+      if (!query.trim() && !selected) {
+        void loadHistory();
+      } else {
+        setNewEntriesCount(delta);
+      }
+    }
+  }, [loadHistory, query, selected, state.history_stats?.total_entries]);
 
   async function inspectEntry(id: number) {
     try {
@@ -118,6 +135,15 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
         </div>
 
         <div className="flex items-center gap-2">
+          {newEntriesCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void loadHistory()}
+              className="rounded-lg bg-sky-500/20 px-2.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/30 cursor-pointer"
+            >
+              +{newEntriesCount} new
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void exportHistoryJSONL()}
