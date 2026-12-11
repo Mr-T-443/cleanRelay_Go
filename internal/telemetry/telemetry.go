@@ -350,6 +350,11 @@ func (h *Hub) SubscriberCount() int64 {
 	return h.subCount.Load()
 }
 
+// UptimeSec returns seconds elapsed since hub creation without locking.
+func (h *Hub) UptimeSec() int64 {
+	return int64(time.Since(h.startedAt).Seconds())
+}
+
 func (h *Hub) Broadcast(ev Event) {
 	if h.subCount.Load() == 0 {
 		return

@@ -104,10 +104,13 @@ func main() {
 	}{
 		{"mcp_read_cached", suite.callMCPRead},
 		{"mcp_batch_read_4x", suite.callMCPBatchRead},
+		{"mcp_search_literal", suite.callMCPSearch},
 		{"mcp_manage_status", suite.callMCPStatus},
 		{"mcp_live_guidance_loop", suite.callLiveGuidanceRoundtrip},
 		{"webui_api_health", suite.callWebUIHealth},
 		{"webui_api_state", suite.callWebUIState},
+		{"webui_api_logs_filter", suite.callWebUILogs},
+		{"webui_api_history_fts", suite.callWebUIHistorySearch},
 	}
 
 	var totalErrs int64
@@ -280,9 +283,10 @@ func percentile(sorted []int64, pct int) int64 {
 }
 
 var (
-	payloadRead  = []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.go"}}}`)
-	payloadBatch = []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"paths":["sample.go","notes.md","sample.go","notes.md"]}}}`)
-	payloadStat  = []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"manage","arguments":{"op":"status"}}}`)
+	payloadRead   = []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.go"}}}`)
+	payloadBatch  = []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"paths":["sample.go","notes.md","sample.go","notes.md"]}}}`)
+	payloadSearch = []byte(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search","arguments":{"query":"hello"}}}`)
+	payloadStat   = []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"manage","arguments":{"op":"status"}}}`)
 )
 
 func (b *benchSuite) postMCP(client *http.Client, payload []byte) error {
@@ -307,6 +311,7 @@ func (b *benchSuite) postMCP(client *http.Client, payload []byte) error {
 
 func (b *benchSuite) callMCPRead(c *http.Client) error      { return b.postMCP(c, payloadRead) }
 func (b *benchSuite) callMCPBatchRead(c *http.Client) error { return b.postMCP(c, payloadBatch) }
+func (b *benchSuite) callMCPSearch(c *http.Client) error    { return b.postMCP(c, payloadSearch) }
 func (b *benchSuite) callMCPStatus(c *http.Client) error    { return b.postMCP(c, payloadStat) }
 
 func (b *benchSuite) callLiveGuidanceRoundtrip(c *http.Client) error {
@@ -351,3 +356,9 @@ func (b *benchSuite) getAdminAPI(c *http.Client, path string) error {
 
 func (b *benchSuite) callWebUIHealth(c *http.Client) error { return b.getAdminAPI(c, "/api/health") }
 func (b *benchSuite) callWebUIState(c *http.Client) error  { return b.getAdminAPI(c, "/api/state") }
+func (b *benchSuite) callWebUILogs(c *http.Client) error {
+	return b.getAdminAPI(c, "/api/logs?level=all&limit=50")
+}
+func (b *benchSuite) callWebUIHistorySearch(c *http.Client) error {
+	return b.getAdminAPI(c, "/api/history/search?q=hello&tool=read&limit=25")
+}

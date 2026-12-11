@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"embed"
 	"encoding/json"
@@ -76,10 +77,12 @@ type Server struct {
 	lanNets    []*net.IPNet
 
 	uiVer        atomic.Uint64
-	stateCacheMu sync.Mutex
+	stateBuildMu sync.Mutex
+	stateCacheMu sync.RWMutex
 	stateKey     stateCacheKey
 	stateAt      time.Time
 	stateBody    []byte
+	stateGzip    []byte
 }
 
 const stateCacheTTL = 250 * time.Millisecond
@@ -482,12 +485,11 @@ type stateResponse struct {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	tun := s.tunnel.State()
-	stats := s.hub.Stats()
 	writeJSON(w, http.StatusOK, healthResponse{
 		Status:         "ok",
 		Version:        mcpserver.ServerVersion,
 		Mode:           s.store.Mode(),
-		UptimeSec:      stats.UptimeSec,
+		UptimeSec:      s.hub.UptimeSec(),
 		TunnelStatus:   tun.Status,
 		PublicURL:      s.publicURL,
 		MCPSessions:    s.mcp.ActiveSessions(),
@@ -524,7 +526,7 @@ func (s *Server) connectionModes() connectionModesResponse {
 	}
 }
 
-func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	tun := s.tunnel.State()
 	var histStats history.Stats
 	if s.history != nil {
@@ -539,33 +541,49 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 		tunnelStat:  tun.Status,
 		tunnelURL:   tun.PublicURL,
 	}
-	if cached := s.getCachedState(key); cached != nil {
-		writeRawJSON(w, http.StatusOK, cached)
+	wantsGzip := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+	if raw, gz, ok := s.getCachedState(key); ok {
+		writeStateJSON(w, raw, gz, wantsGzip)
 		return
 	}
-	b, err := json.Marshal(s.buildStateResponse(tun, histStats))
+	raw, gz, err := s.rebuildStateSingleflight(key, tun, histStats)
 	if err != nil {
 		http.Error(w, `{"error":"encode failed"}`, http.StatusInternalServerError)
 		return
 	}
-	s.putCachedState(key, b)
-	writeRawJSON(w, http.StatusOK, b)
+	writeStateJSON(w, raw, gz, wantsGzip)
 }
 
-func (s *Server) getCachedState(key stateCacheKey) []byte {
-	s.stateCacheMu.Lock()
-	defer s.stateCacheMu.Unlock()
-	if s.stateBody != nil && s.stateKey == key && time.Since(s.stateAt) < stateCacheTTL {
-		return s.stateBody
+func (s *Server) rebuildStateSingleflight(key stateCacheKey, tun tunnel.State, histStats history.Stats) ([]byte, []byte, error) {
+	s.stateBuildMu.Lock()
+	defer s.stateBuildMu.Unlock()
+	if raw, gz, ok := s.getCachedState(key); ok {
+		return raw, gz, nil
 	}
-	return nil
+	b, err := json.Marshal(s.buildStateResponse(tun, histStats))
+	if err != nil {
+		return nil, nil, err
+	}
+	gz := compressGzipFast(b)
+	s.putCachedState(key, b, gz)
+	return b, gz, nil
 }
 
-func (s *Server) putCachedState(key stateCacheKey, body []byte) {
+func (s *Server) getCachedState(key stateCacheKey) ([]byte, []byte, bool) {
+	s.stateCacheMu.RLock()
+	defer s.stateCacheMu.RUnlock()
+	if s.stateBody != nil && s.stateKey == key && time.Since(s.stateAt) < stateCacheTTL {
+		return s.stateBody, s.stateGzip, true
+	}
+	return nil, nil, false
+}
+
+func (s *Server) putCachedState(key stateCacheKey, body, gz []byte) {
 	s.stateCacheMu.Lock()
 	s.stateKey = key
 	s.stateAt = time.Now()
 	s.stateBody = body
+	s.stateGzip = gz
 	s.stateCacheMu.Unlock()
 }
 
@@ -616,14 +634,6 @@ func (s *Server) buildStateResponse(tun tunnel.State, histStats history.Stats) s
 		SafetyEvents:      s.hub.ListSafety(),
 		Logs:              s.hub.ListLogs(),
 	}
-}
-
-func writeRawJSON(w http.ResponseWriter, code int, b []byte) {
-	h := w.Header()
-	h["Content-Type"] = hdrJSONContent
-	h["Content-Length"] = []string{strconv.Itoa(len(b))}
-	w.WriteHeader(code)
-	_, _ = w.Write(b)
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -1087,11 +1097,52 @@ func pickNativeFolder(ctx context.Context) (string, error) {
 }
 
 var (
-	hdrJSONContent = []string{"application/json"}
-	jsonBufPool    = sync.Pool{
+	hdrJSONContent        = []string{"application/json"}
+	hdrGzipEncoding       = []string{"gzip"}
+	hdrVaryAcceptEncoding = []string{"Accept-Encoding"}
+	jsonBufPool           = sync.Pool{
 		New: func() any { return bytes.NewBuffer(make([]byte, 0, 8192)) },
 	}
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			zw, _ := gzip.NewWriterLevel(nil, gzip.BestSpeed)
+			return zw
+		},
+	}
 )
+
+func compressGzipFast(raw []byte) []byte {
+	if len(raw) < 1024 {
+		return nil
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(raw) / 3)
+	zw := gzipWriterPool.Get().(*gzip.Writer)
+	zw.Reset(&buf)
+	_, err := zw.Write(raw)
+	closeErr := zw.Close()
+	gzipWriterPool.Put(zw)
+	if err != nil || closeErr != nil || buf.Len() >= len(raw) {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func writeStateJSON(w http.ResponseWriter, raw, gz []byte, wantsGzip bool) {
+	h := w.Header()
+	h["Content-Type"] = hdrJSONContent
+	h["Vary"] = hdrVaryAcceptEncoding
+	if wantsGzip && len(gz) > 0 {
+		h["Content-Encoding"] = hdrGzipEncoding
+		h["Content-Length"] = []string{strconv.Itoa(len(gz))}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gz)
+		return
+	}
+	h["Content-Length"] = []string{strconv.Itoa(len(raw))}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	buf := jsonBufPool.Get().(*bytes.Buffer)

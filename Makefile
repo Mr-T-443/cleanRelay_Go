@@ -23,7 +23,7 @@ ifeq ($(GO),)
 $(error "go toolchain not found in PATH — install Go 1.24+ before building")
 endif
 
-.PHONY: run debug release native cross-build kill download install uninstall test fuzz bench stress profile pgo pgo-release clean clean-all audit web web-install web-check web-dev
+.PHONY: run debug release native cross-build kill download install uninstall test fuzz bench stress profile pgo pgo-release pgo-native perf-check clean clean-all audit web web-install web-check web-dev
 
 web-install:
 ifeq ($(NPM),)
@@ -144,3 +144,15 @@ pgo:
 
 pgo-release: $(WEB_DIST)/index.html pgo
 	CGO_ENABLED=0 $(GO) build -pgo=$(PKG)/default.pgo -trimpath -ldflags="-s -w" -o $(BIN) $(PKG)
+
+pgo-native: $(WEB_DIST)/index.html pgo
+	@arch=$$(uname -m); \
+	if [ "$$arch" = "aarch64" ] || [ "$$arch" = "arm64" ]; then \
+		GOARM64=v8.0,crypto CGO_ENABLED=0 $(GO) build -pgo=$(PKG)/default.pgo -trimpath -ldflags="-s -w" -o $(BIN) $(PKG); \
+	elif [ "$$arch" = "x86_64" ]; then \
+		GOAMD64=v3 CGO_ENABLED=0 $(GO) build -pgo=$(PKG)/default.pgo -trimpath -ldflags="-s -w" -o $(BIN) $(PKG); \
+	else \
+		CGO_ENABLED=0 $(GO) build -pgo=$(PKG)/default.pgo -trimpath -ldflags="-s -w" -o $(BIN) $(PKG); \
+	fi
+
+perf-check: audit bench stress
