@@ -359,7 +359,9 @@ func (h *Hub) RecordClient(id, name, version, protocol, transport, remote string
 	rec.LastSeen = now
 	rec.Requests++
 	h.mu.Unlock()
-	h.Broadcast(Event{Type: "clients_changed", Data: h.ListClients()})
+	if h.subCount.Load() > 0 {
+		h.Broadcast(Event{Type: "clients_changed", Data: h.ListClients()})
+	}
 }
 
 func (h *Hub) ListClients() []ClientRecord {
@@ -552,8 +554,10 @@ func (h *Hub) RecordSafety(ev SafetyEvent) {
 	h.mu.Unlock()
 	h.Log(LevelWarn, "SAFE", "[%s] tool=%s rule=%s target=%s reason=%s",
 		strings.ToUpper(ev.Action), ev.Tool, ev.RuleID, Truncate(ev.Target, 80), ev.Reason)
-	h.Broadcast(Event{Type: "safety_event", Data: ev})
-	h.Broadcast(Event{Type: "stats", Data: h.Stats()})
+	if h.subCount.Load() > 0 {
+		h.Broadcast(Event{Type: "safety_event", Data: ev})
+		h.Broadcast(Event{Type: "stats", Data: h.Stats()})
+	}
 }
 
 func (h *Hub) ListSafety() []SafetyEvent {
@@ -642,6 +646,9 @@ func (h *Hub) bumpStatusCounters(status string) {
 }
 
 func (h *Hub) logAuditCompletion(u AuditEntry) {
+	if !h.auditStatusLoggable(u.Status) {
+		return
+	}
 	extra := ""
 	if u.SSHProfile != "" || u.SSHTarget != "" {
 		extra = fmt.Sprintf(" ssh=%s(%s)", u.SSHProfile, u.SSHTarget)
@@ -660,6 +667,18 @@ func (h *Hub) logAuditCompletion(u AuditEntry) {
 		h.Log(LevelInfo, "GATE", "||| %-7s waiting approval: %s%s", u.Tool, u.Target, extra)
 	default:
 		h.Log(LevelError, "ERR", "<-- %-7s [%s] (%dms) %s | %s%s", u.Tool, u.Status, u.DurationMs, u.Error, u.Hint, extra)
+	}
+}
+
+func (h *Hub) auditStatusLoggable(status string) bool {
+	cur := Level(h.level.Load())
+	switch status {
+	case "allowed", "approved", "waiting_approval":
+		return LevelInfo >= cur
+	case "denied", "timeout":
+		return LevelWarn >= cur
+	default:
+		return LevelError >= cur
 	}
 }
 

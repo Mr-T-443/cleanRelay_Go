@@ -36,7 +36,7 @@ func (s *Server) handleEnqueueInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.Log(telemetry.LevelInfo, "USER", "Queued live guidance %s [%s/%s]", msg.ID, msg.Category, msg.Priority)
-	writeJSON(w, http.StatusCreated, map[string]any{"message": msg, "inbox": s.inbox.Snapshot()})
+	writeJSON(w, http.StatusCreated, map[string]any{"message": msg})
 }
 
 func (s *Server) handleDeleteInbox(w http.ResponseWriter, r *http.Request) {

@@ -62,7 +62,7 @@ func (s *Server) execHistoryOp(op string, in historyInput) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	b, err := json.MarshalIndent(payload, "", "  ")
+	b, err := json.Marshal(payload)
 	return string(b), err
 }
 
@@ -96,7 +96,7 @@ func (s *Server) handleManageDevices() (string, error) {
 			Description: p.Description,
 		})
 	}
-	b, err := json.MarshalIndent(out, "", "  ")
+	b, err := json.Marshal(out)
 	return string(b), err
 }
 
@@ -118,7 +118,7 @@ func (s *Server) handleManageStatus() (string, error) {
 	if s.history != nil {
 		payload["history"] = s.history.Stats()
 	}
-	b, err := json.MarshalIndent(payload, "", "  ")
+	b, err := json.Marshal(payload)
 	return string(b), err
 }
 

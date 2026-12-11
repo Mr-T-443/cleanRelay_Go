@@ -382,23 +382,79 @@ func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(html))
 }
 
+type healthResponse struct {
+	Status         string                `json:"status"`
+	Version        string                `json:"version"`
+	Mode           config.PermissionMode `json:"mode"`
+	UptimeSec      int64                 `json:"uptime_sec"`
+	TunnelStatus   string                `json:"tunnel_status"`
+	PublicURL      string                `json:"public_url"`
+	MCPSessions    int                   `json:"mcp_sessions"`
+	SSESubscribers int64                 `json:"sse_subscribers"`
+	Goroutines     int                   `json:"goroutines"`
+}
+
+type connectionModesResponse struct {
+	Port           int                `json:"port"`
+	LoopbackURL    string             `json:"loopback_url"`
+	LocalMCPURL    string             `json:"local_mcp_url"`
+	LANEnabled     bool               `json:"lan_enabled"`
+	LANURL         string             `json:"lan_url"`
+	DualStack      bool               `json:"dual_stack"`
+	Hostname       string             `json:"hostname"`
+	Access         netinfo.AccessInfo `json:"access"`
+	StdioEnabled   bool               `json:"stdio_enabled"`
+	TunnelProvider string             `json:"tunnel_provider"`
+	TunnelMode     string             `json:"tunnel_mode"`
+	TunnelStatus   string             `json:"tunnel_status"`
+	ConfigINIPath  string             `json:"config_ini_path"`
+	SSESubscribers int64              `json:"sse_subscribers"`
+}
+
+type stateResponse struct {
+	Version           string                    `json:"version"`
+	Settings          config.Settings           `json:"settings"`
+	ConnectionModes   connectionModesResponse   `json:"connection_modes"`
+	InstructionsChars int                       `json:"instructions_chars"`
+	InstructionsErr   string                    `json:"instructions_err"`
+	Platform          string                    `json:"platform"`
+	HostInfo          sysinfo.Snapshot          `json:"host_info"`
+	Runtime           sysinfo.RuntimeStats      `json:"runtime"`
+	Timeseries        []TelemetryPoint          `json:"timeseries"`
+	Tunnel            tunnel.State              `json:"tunnel"`
+	MCPURL            string                    `json:"mcp_url"`
+	Stats             telemetry.StatsSnapshot   `json:"stats"`
+	HistoryStats      history.Stats             `json:"history_stats"`
+	Inbox             inbox.Snapshot            `json:"inbox"`
+	Cache             cache.Metrics             `json:"cache"`
+	Clients           []telemetry.ClientRecord  `json:"clients"`
+	Tools             []mcpserver.ToolDescriptor `json:"tools"`
+	ToolMetrics       []telemetry.ToolMetric    `json:"tool_metrics"`
+	Sessions          int                       `json:"sessions"`
+	Execs             []execx.SessionSnapshot   `json:"execs"`
+	Pending           []gate.PendingRequest     `json:"pending"`
+	Audit             []telemetry.AuditEntry    `json:"audit"`
+	SafetyEvents      []telemetry.SafetyEvent   `json:"safety_events"`
+	Logs              []telemetry.LogEntry      `json:"logs"`
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	tun := s.tunnel.State()
 	stats := s.hub.Stats()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":          "ok",
-		"version":         mcpserver.ServerVersion,
-		"mode":            s.store.Mode(),
-		"uptime_sec":      stats.UptimeSec,
-		"tunnel_status":   tun.Status,
-		"public_url":      s.publicURL,
-		"mcp_sessions":    s.mcp.ActiveSessions(),
-		"sse_subscribers": s.hub.SubscriberCount(),
-		"goroutines":      runtime.NumGoroutine(),
+	writeJSON(w, http.StatusOK, healthResponse{
+		Status:         "ok",
+		Version:        mcpserver.ServerVersion,
+		Mode:           s.store.Mode(),
+		UptimeSec:      stats.UptimeSec,
+		TunnelStatus:   tun.Status,
+		PublicURL:      s.publicURL,
+		MCPSessions:    s.mcp.ActiveSessions(),
+		SSESubscribers: s.hub.SubscriberCount(),
+		Goroutines:     runtime.NumGoroutine(),
 	})
 }
 
-func (s *Server) connectionModes() map[string]any {
+func (s *Server) connectionModes() connectionModesResponse {
 	tun := s.tunnel.State()
 	lanDash := ""
 	if s.lan && s.access.PrimaryURL != "" {
@@ -408,21 +464,21 @@ func (s *Server) connectionModes() map[string]any {
 			lanDash = fmt.Sprintf("http://%s:%d/", host, s.port)
 		}
 	}
-	return map[string]any{
-		"port":            s.port,
-		"loopback_url":    fmt.Sprintf("http://127.0.0.1:%d/", s.port),
-		"local_mcp_url":   fmt.Sprintf("http://127.0.0.1:%d/mcp/%s", s.port, s.store.Token()),
-		"lan_enabled":     s.lan,
-		"lan_url":         lanDash,
-		"dual_stack":      s.access.DualStack,
-		"hostname":        s.access.Hostname,
-		"access":          s.access,
-		"stdio_enabled":   s.stdio,
-		"tunnel_provider": tun.Provider,
-		"tunnel_mode":     tun.Mode,
-		"tunnel_status":   tun.Status,
-		"config_ini_path": s.store.ConfigINIPath(),
-		"sse_subscribers": s.hub.SubscriberCount(),
+	return connectionModesResponse{
+		Port:           s.port,
+		LoopbackURL:    fmt.Sprintf("http://127.0.0.1:%d/", s.port),
+		LocalMCPURL:    fmt.Sprintf("http://127.0.0.1:%d/mcp/%s", s.port, s.store.Token()),
+		LANEnabled:     s.lan,
+		LANURL:         lanDash,
+		DualStack:      s.access.DualStack,
+		Hostname:       s.access.Hostname,
+		Access:         s.access,
+		StdioEnabled:   s.stdio,
+		TunnelProvider: tun.Provider,
+		TunnelMode:     tun.Mode,
+		TunnelStatus:   tun.Status,
+		ConfigINIPath:  s.store.ConfigINIPath(),
+		SSESubscribers: s.hub.SubscriberCount(),
 	}
 }
 
@@ -451,31 +507,31 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 	if s.inbox != nil {
 		inboxSnap = s.inbox.Snapshot()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version":            mcpserver.ServerVersion,
-		"settings":           s.store.Redacted(),
-		"connection_modes":   s.connectionModes(),
-		"instructions_chars": len(combinedInstr),
-		"instructions_err":   instrErr,
-		"platform":           runtime.GOOS + "/" + runtime.GOARCH,
-		"host_info":          hostSnap,
-		"runtime":            rtSnap,
-		"timeseries":         s.series.Snapshot(),
-		"tunnel":             tun,
-		"mcp_url":            mcpURL,
-		"stats":              statsSnap,
-		"history_stats":      histStats,
-		"inbox":              inboxSnap,
-		"cache":              s.cache.Stats(),
-		"clients":            s.hub.ListClients(),
-		"tools":              s.mcp.Tools(),
-		"tool_metrics":       s.hub.ListToolMetrics(),
-		"sessions":           s.mcp.ActiveSessions(),
-		"execs":              s.exec.List(),
-		"pending":            s.gate.ListPending(),
-		"audit":              s.hub.ListAudit(),
-		"safety_events":      s.hub.ListSafety(),
-		"logs":               s.hub.ListLogs(),
+	writeJSON(w, http.StatusOK, stateResponse{
+		Version:           mcpserver.ServerVersion,
+		Settings:          s.store.Redacted(),
+		ConnectionModes:   s.connectionModes(),
+		InstructionsChars: len(combinedInstr),
+		InstructionsErr:   instrErr,
+		Platform:          runtime.GOOS + "/" + runtime.GOARCH,
+		HostInfo:          hostSnap,
+		Runtime:           rtSnap,
+		Timeseries:        s.series.Snapshot(),
+		Tunnel:            tun,
+		MCPURL:            mcpURL,
+		Stats:             statsSnap,
+		HistoryStats:      histStats,
+		Inbox:             inboxSnap,
+		Cache:             s.cache.Stats(),
+		Clients:           s.hub.ListClients(),
+		Tools:             s.mcp.Tools(),
+		ToolMetrics:       s.hub.ListToolMetrics(),
+		Sessions:          s.mcp.ActiveSessions(),
+		Execs:             s.exec.List(),
+		Pending:           s.gate.ListPending(),
+		Audit:             s.hub.ListAudit(),
+		SafetyEvents:      s.hub.ListSafety(),
+		Logs:              s.hub.ListLogs(),
 	})
 }
 
@@ -891,9 +947,18 @@ func pickNativeFolder(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+var hdrJSONContent = []string{"application/json"}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	b, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, `{"error":"encode failed"}`, http.StatusInternalServerError)
+		return
+	}
+	h := w.Header()
+	h["Content-Type"] = hdrJSONContent
+	h.Set("Content-Length", strconv.Itoa(len(b)))
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(b)
 }
 

@@ -221,7 +221,9 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	hub.SetRedactor(redactor.Scrub)
 	var liveInbox *inbox.Queue
 	liveInbox = inbox.New(func() {
-		hub.Broadcast(telemetry.Event{Type: "inbox_changed", Data: liveInbox.Snapshot()})
+		if hub.HasSubscribers() {
+			hub.Broadcast(telemetry.Event{Type: "inbox_changed", Data: liveInbox.Snapshot()})
+		}
 	}, redactor.Scrub)
 	histStore, err := history.Open(store.HomeDir(), st.History, redactor.Scrub)
 	if err != nil {
@@ -234,7 +236,9 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	var wsCache *cache.WorkspaceCache
 	wsCache = cache.New(st.CacheMB, func(n int) {
 		hub.Log(telemetry.LevelDebug, "CACH", "fsnotify auto-invalidated %d item(s)", n)
-		hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: wsCache.Stats()})
+		if hub.HasSubscribers() {
+			hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: wsCache.Stats()})
+		}
 	})
 	_ = wsCache.StartWatcher(st.ProjectRoot)
 	defer wsCache.StopWatcher()

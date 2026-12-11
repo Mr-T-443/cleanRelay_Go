@@ -91,8 +91,12 @@ type Store struct {
 	cfg             config.HistoryConfig
 	scrubFn         func(string) string
 	inserts         int64
-	statsDirty      bool
-	cachedStats     Stats
+	totalSessions   int64
+	totalEntries    int64
+	errorEntries    int64
+	elevatedCount   int64
+	dbBytes         int64
+	dbStatAt        time.Time
 	stmtInsertEntry *sql.Stmt
 	stmtBumpSession *sql.Stmt
 	stmtSearchFTS   *sql.Stmt
@@ -133,7 +137,6 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 		dbPath:     dbPath,
 		cfg:        cfg,
 		scrubFn:    scrubFn,
-		statsDirty: true,
 		writeCh:    make(chan asyncWriteItem, asyncQueueCap),
 		writerDone: make(chan struct{}),
 	}
@@ -141,8 +144,22 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 		_ = s.Close()
 		return nil, err
 	}
+	s.refreshCountersLocked()
 	go s.writerLoop()
 	return s, nil
+}
+
+func (s *Store) refreshCountersLocked() {
+	if s.db == nil {
+		return
+	}
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&s.totalSessions)
+	_ = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(is_error), 0), COALESCE(SUM(elevated), 0) FROM entries`).
+		Scan(&s.totalEntries, &s.errorEntries, &s.elevatedCount)
+	if info, err := os.Stat(s.dbPath); err == nil {
+		s.dbBytes = info.Size()
+		s.dbStatAt = time.Now()
+	}
 }
 
 func (s *Store) prepareStatements() error {
@@ -307,32 +324,51 @@ func (s *Store) commitBatch(batch []EntryRecord) {
 	if s.db == nil || len(batch) == 0 {
 		return
 	}
+	if err := s.execBatchTxLocked(batch); err != nil {
+		return
+	}
+	for _, r := range batch {
+		s.bumpEntryCountersLocked(r.IsError, r.Elevated, r.SessionID != "")
+	}
+	prevBucket := s.inserts / pruneEveryNInserts
+	s.inserts += int64(len(batch))
+	if s.inserts/pruneEveryNInserts > prevBucket {
+		s.pruneLocked()
+	}
+}
+
+func (s *Store) execBatchTxLocked(batch []EntryRecord) error {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return
+		return err
 	}
 	ins := tx.Stmt(s.stmtInsertEntry)
 	bump := tx.Stmt(s.stmtBumpSession)
 	for _, r := range batch {
 		if _, err := ins.Exec(r.SessionID, r.TimestampUTC, r.ToolName, r.Target, r.ArgumentsJSON, r.OutputText, boolToInt(r.IsError), r.DurationMs, boolToInt(r.Elevated)); err != nil {
 			_ = tx.Rollback()
-			return
+			return err
 		}
 		if r.SessionID != "" {
 			if _, err := bump.Exec(r.SessionID, r.TimestampUTC, r.TimestampUTC); err != nil {
 				_ = tx.Rollback()
-				return
+				return err
 			}
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return
+	return tx.Commit()
+}
+
+func (s *Store) bumpEntryCountersLocked(isErr, elevated, hasSession bool) {
+	s.totalEntries++
+	if isErr {
+		s.errorEntries++
 	}
-	s.statsDirty = true
-	prevBucket := s.inserts / pruneEveryNInserts
-	s.inserts += int64(len(batch))
-	if s.inserts/pruneEveryNInserts > prevBucket {
-		s.pruneLocked()
+	if elevated {
+		s.elevatedCount++
+	}
+	if s.totalSessions == 0 && hasSession && s.db != nil {
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&s.totalSessions)
 	}
 }
 
@@ -417,6 +453,9 @@ func (s *Store) UpsertSession(rec SessionRecord) error {
 			client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE sessions.client_version END,
 			last_seen_at = excluded.last_seen_at
 	`, rec.SessionID, rec.ClientName, rec.ClientVersion, rec.Hostname, rec.InitialCWD, now, now)
+	if err == nil {
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&s.totalSessions)
+	}
 	return err
 }
 
@@ -445,7 +484,7 @@ func (s *Store) RecordCall(rec EntryRecord) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	s.statsDirty = true
+	s.bumpEntryCountersLocked(rec.IsError, rec.Elevated, rec.SessionID != "")
 	s.inserts++
 	if s.inserts%pruneEveryNInserts == 0 {
 		s.pruneLocked()
@@ -489,16 +528,28 @@ func (s *Store) cleanText(raw string, maxBytes int) string {
 }
 
 func (s *Store) pruneLocked() {
+	pruned := false
 	if s.cfg.RetentionDays > 0 {
 		cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.RetentionDays).Format(time.RFC3339)
-		_, _ = s.db.Exec(`DELETE FROM entries WHERE timestamp_utc < ?`, cutoff)
+		if res, err := s.db.Exec(`DELETE FROM entries WHERE timestamp_utc < ?`, cutoff); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				pruned = true
+			}
+		}
 	}
-	if s.cfg.MaxEntries > 0 {
-		_, _ = s.db.Exec(`
-			DELETE FROM entries WHERE id NOT IN (
-				SELECT id FROM entries ORDER BY id DESC LIMIT ?
+	if s.cfg.MaxEntries > 0 && s.totalEntries > int64(s.cfg.MaxEntries) {
+		if res, err := s.db.Exec(`
+			DELETE FROM entries WHERE id <= (
+				SELECT id FROM entries ORDER BY id DESC LIMIT 1 OFFSET ?
 			)
-		`, s.cfg.MaxEntries)
+		`, s.cfg.MaxEntries); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				pruned = true
+			}
+		}
+	}
+	if pruned {
+		s.refreshCountersLocked()
 	}
 }
 
@@ -624,30 +675,28 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 	return r, nil
 }
 
-// Stats returns aggregate history database metrics, caching results when no writes occurred.
+// Stats returns O(1) aggregate history metrics without blocking on WAL flushes or table scans.
 func (s *Store) Stats() Stats {
 	if s == nil {
 		return Stats{Enabled: false}
 	}
-	s.Flush()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.statsDirty {
-		return s.cachedStats
+	if time.Since(s.dbStatAt) > 2*time.Second {
+		if info, err := os.Stat(s.dbPath); err == nil {
+			s.dbBytes = info.Size()
+			s.dbStatAt = time.Now()
+		}
 	}
-	st := Stats{Enabled: true, DBPath: s.dbPath}
-	if s.db == nil {
-		return st
+	return Stats{
+		Enabled:       true,
+		DBPath:        s.dbPath,
+		TotalSessions: s.totalSessions,
+		TotalEntries:  s.totalEntries,
+		ErrorEntries:  s.errorEntries,
+		ElevatedCount: s.elevatedCount,
+		DBBytes:       s.dbBytes,
 	}
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&st.TotalSessions)
-	_ = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(is_error), 0), COALESCE(SUM(elevated), 0) FROM entries`).
-		Scan(&st.TotalEntries, &st.ErrorEntries, &st.ElevatedCount)
-	if info, err := os.Stat(s.dbPath); err == nil {
-		st.DBBytes = info.Size()
-	}
-	s.cachedStats = st
-	s.statsDirty = false
-	return st
 }
 
 // SanitizeFTS converts arbitrary user input into a safe quoted FTS5 token query

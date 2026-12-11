@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -63,7 +64,22 @@ func main() {
 	workers := flag.Int("workers", 8, "concurrent HTTP workers per scenario")
 	duration := flag.Duration("duration", 1500*time.Millisecond, "duration per stress scenario")
 	withHistory := flag.Bool("history", true, "enable SQLite WAL+FTS5 history recording during stress test")
+	cpuProf := flag.String("cpuprofile", "", "write CPU pprof profile to file")
+	memProf := flag.String("memprofile", "", "write heap pprof profile to file")
 	flag.Parse()
+
+	if *cpuProf != "" {
+		f, err := os.Create(*cpuProf)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cpuprofile: %v\n", err)
+			os.Exit(1)
+		}
+		_ = pprof.StartCPUProfile(f)
+		defer func() {
+			pprof.StopCPUProfile()
+			_ = f.Close()
+		}()
+	}
 
 	suite, err := bootIsolatedSuite(*withHistory)
 	if err != nil {
@@ -106,6 +122,12 @@ func main() {
 		hs := suite.histStore.Stats()
 		fmt.Printf("History DB: entries=%d sessions=%d size=%.1f KB\n",
 			hs.TotalEntries, hs.TotalSessions, float64(hs.DBBytes)/1024)
+	}
+	if *memProf != "" {
+		if f, err := os.Create(*memProf); err == nil {
+			_ = pprof.WriteHeapProfile(f)
+			_ = f.Close()
+		}
 	}
 	suite.cleanup()
 	runtime.GC()
