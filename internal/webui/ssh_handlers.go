@@ -16,6 +16,9 @@ func (s *Server) handleUpsertSSHProfile(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
+	if body.Name == "" {
+		body.Name = strings.TrimSpace(r.PathValue("name"))
+	}
 	if err := s.store.UpsertSSHProfile(body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return

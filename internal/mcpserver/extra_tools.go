@@ -1,0 +1,159 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"cleanrelay/internal/execx"
+	"cleanrelay/internal/fsops"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type historyInput struct {
+	Op        string `json:"op" jsonschema:"sessions | recent | search | read | stats"`
+	SessionID string `json:"session_id,omitempty" jsonschema:"Filter recent calls by session_id"`
+	Tool      string `json:"tool,omitempty" jsonschema:"Filter recent calls by tool name"`
+	Target    string `json:"target,omitempty" jsonschema:"Filter recent calls by target (local or SSH profile)"`
+	Query     string `json:"query,omitempty" jsonschema:"Full-text search query for op=search"`
+	ID        int64  `json:"id,omitempty" jsonschema:"Entry ID for op=read"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"Max entries to return (default 25, max 200)"`
+}
+
+func (s *Server) handleHistory(ctx context.Context, in historyInput) (*mcp.CallToolResult, any, error) {
+	op := strings.ToLower(strings.TrimSpace(in.Op))
+	if op == "" {
+		op = "recent"
+	}
+	return s.runTool(ctx, "history", op, in, false, nil, func() (string, bool, error) {
+		out, err := s.execHistoryOp(op, in)
+		return out, false, err
+	})
+}
+
+func (s *Server) execHistoryOp(op string, in historyInput) (string, error) {
+	if s.history == nil {
+		return "", errors.New("history database is disabled")
+	}
+	var (
+		payload any
+		err     error
+	)
+	switch op {
+	case "sessions":
+		payload, err = s.history.Sessions(in.Limit)
+	case "recent":
+		payload, err = s.history.Recent(in.SessionID, in.Tool, in.Target, in.Limit)
+	case "search":
+		payload, err = s.history.Search(in.Query, in.Limit)
+	case "read":
+		if in.ID <= 0 {
+			return "", errors.New("id > 0 is required for history op=read")
+		}
+		payload, err = s.history.ReadEntry(in.ID)
+	case "stats":
+		payload = s.history.Stats()
+	default:
+		return "", fmt.Errorf("unknown history op %q (use sessions, recent, search, read, stats)", op)
+	}
+	if err != nil {
+		return "", err
+	}
+	b, err := json.MarshalIndent(payload, "", "  ")
+	return string(b), err
+}
+
+func (s *Server) handleManageDevices() (string, error) {
+	st := s.store.Redacted()
+	type deviceEntry struct {
+		Target      string `json:"target"`
+		Kind        string `json:"kind"`
+		Address     string `json:"address,omitempty"`
+		DefaultCWD  string `json:"default_cwd,omitempty"`
+		AllowSudo   bool   `json:"allow_sudo"`
+		Tags        string `json:"tags,omitempty"`
+		Description string `json:"description,omitempty"`
+	}
+	out := make([]deviceEntry, 0, 1+len(st.SSHProfiles))
+	out = append(out, deviceEntry{
+		Target:      "local",
+		Kind:        "local",
+		DefaultCWD:  st.ProjectRoot,
+		AllowSudo:   st.AllowSudo,
+		Description: "Host machine running cleanRelay_Go",
+	})
+	for _, p := range st.SSHProfiles {
+		out = append(out, deviceEntry{
+			Target:      p.Name,
+			Kind:        "ssh",
+			Address:     fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port),
+			DefaultCWD:  p.DefaultCWD,
+			AllowSudo:   p.AllowSudo || st.AllowSudo,
+			Tags:        p.Tags,
+			Description: p.Description,
+		})
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	return string(b), err
+}
+
+func (s *Server) handleManageStatus() (string, error) {
+	st := s.store.Redacted()
+	payload := map[string]any{
+		"service":         ServerName,
+		"version":         ServerVersion,
+		"mode":            st.Mode,
+		"project_root":    st.ProjectRoot,
+		"folder_jail":     st.FolderJail,
+		"allow_sudo":      st.AllowSudo,
+		"active_sessions": s.ActiveSessions(),
+		"terminals":       len(s.exec.List()),
+		"ssh_profiles":    len(st.SSHProfiles),
+		"cache":           s.cache.Stats(),
+		"stats":           s.hub.Stats(),
+	}
+	if s.history != nil {
+		payload["history"] = s.history.Stats()
+	}
+	b, err := json.MarshalIndent(payload, "", "  ")
+	return string(b), err
+}
+
+func (s *Server) writeRemoteFile(ctx context.Context, target string, p fsops.WriteParams) (string, error) {
+	rp, oldText, err := s.exec.RemoteReadText(ctx, target, p.Path)
+	if err != nil {
+		return "", err
+	}
+	newText, _, err := fsops.ComputeNewText(rp, oldText, p)
+	if err != nil {
+		return "", err
+	}
+	diff := fsops.UnifiedDiff("a/"+rp, "b/"+rp, oldText, newText)
+	if diff == "" {
+		diff = "(no changes)"
+	}
+	if p.DryRun {
+		return fmt.Sprintf("Dry run [%s] %s\n\n%s", target, rp, diff), nil
+	}
+	written, err := s.exec.RemoteWriteAtomic(ctx, target, rp, []byte(newText))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Wrote [%s] %s (%d bytes)\n\n%s", target, written, len(newText), diff), nil
+}
+
+func resolveToolTarget(target, profile, host string) string {
+	if execx.IsRemoteTarget(target) {
+		return strings.TrimSpace(target)
+	}
+	if p := strings.TrimSpace(profile); p != "" {
+		return p
+	}
+	if h := strings.TrimSpace(host); h != "" {
+		return h
+	}
+	return "local"
+}

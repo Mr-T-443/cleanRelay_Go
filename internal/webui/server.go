@@ -24,6 +24,7 @@ import (
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/gate"
+	"cleanrelay/internal/history"
 	"cleanrelay/internal/mcpserver"
 	"cleanrelay/internal/netinfo"
 	"cleanrelay/internal/safety"
@@ -49,6 +50,7 @@ type Server struct {
 	safety    *safety.Evaluator
 	sys       *sysinfo.Collector
 	redactor  *security.Redactor
+	history   *history.Store
 	lan       bool
 	stdio     bool
 	publicURL string
@@ -63,6 +65,9 @@ type Server struct {
 
 // SetRedactor attaches the shared secret redactor synced on token rotation.
 func (s *Server) SetRedactor(r *security.Redactor) { s.redactor = r }
+
+// SetHistory attaches the persistent SQLite history store for /api/history/*.
+func (s *Server) SetHistory(h *history.Store) { s.history = h }
 
 // SetLAN enables dual-stack private-LAN access to the WebUI dashboard.
 func (s *Server) SetLAN(enabled bool) { s.lan = enabled }
@@ -202,10 +207,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/token/rotate", s.handleRotateToken)
 	mux.HandleFunc("GET /api/config/ini", s.handleConfigINI)
 	mux.HandleFunc("POST /api/instructions", s.handleSetInstructions)
+	mux.HandleFunc("GET /api/ssh/profiles", s.handleListSSHProfiles)
 	mux.HandleFunc("POST /api/ssh/profiles", s.handleUpsertSSHProfile)
+	mux.HandleFunc("PUT /api/ssh/profiles/{name}", s.handleUpsertSSHProfile)
 	mux.HandleFunc("DELETE /api/ssh/profiles/{name}", s.handleDeleteSSHProfile)
+	mux.HandleFunc("POST /api/ssh/profiles/{name}/test", s.handleTestNamedSSHProfile)
+	mux.HandleFunc("POST /api/ssh/profiles/{name}/trust", s.handleTrustNamedSSHProfile)
 	mux.HandleFunc("POST /api/ssh/test", s.handleTestSSHProfile)
 	mux.HandleFunc("POST /api/ssh/trust", s.handleTrustSSHHost)
+	mux.HandleFunc("GET /api/history/sessions", s.handleHistorySessions)
+	mux.HandleFunc("GET /api/history/recent", s.handleHistoryRecent)
+	mux.HandleFunc("GET /api/history/search", s.handleHistorySearch)
+	mux.HandleFunc("GET /api/history/entry/{id}", s.handleHistoryEntry)
+	mux.HandleFunc("GET /api/history/stats", s.handleHistoryStats)
 	mux.HandleFunc("POST /api/project", s.handleSetProject)
 	mux.HandleFunc("POST /api/pick-folder", s.handlePickFolder)
 	mux.HandleFunc("POST /api/tunnel/restart", s.handleRestartTunnel)
@@ -214,7 +228,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/approvals/{id}", s.handleApproval)
 	mux.HandleFunc("POST /api/sessions/start", s.handleStartSession)
 	mux.HandleFunc("POST /api/sessions/kill", s.handleKillSession)
+	mux.HandleFunc("POST /api/sessions/signal", s.handleSignalSession)
+	mux.HandleFunc("POST /api/sessions/resize", s.handleResizeSession)
+	mux.HandleFunc("POST /api/sessions/kill-elevated", s.handleKillElevated)
 	mux.HandleFunc("GET /api/ws/terminal", s.handleTerminalWS)
+	mux.HandleFunc("GET /ws/terminals/{id}", s.handleTerminalWS)
 	mux.HandleFunc("POST /api/audit/clear", s.handleClearAudit)
 	mux.HandleFunc("POST /api/logs/clear", s.handleClearLogs)
 
@@ -282,7 +300,7 @@ func applyCORS(w http.ResponseWriter, p string) {
 }
 
 func isAdminPath(p string) bool {
-	return p == "/" || strings.HasPrefix(p, "/assets/") || p == "/favicon.svg" || strings.HasPrefix(p, "/api/")
+	return p == "/" || strings.HasPrefix(p, "/assets/") || p == "/favicon.svg" || strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/ws/")
 }
 
 func (s *Server) authorizeRequest(w http.ResponseWriter, r *http.Request, pathToken string) bool {
@@ -309,11 +327,11 @@ func (s *Server) authorizeAdminAPI(w http.ResponseWriter, r *http.Request, p str
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:")
-	if !strings.HasPrefix(p, "/api/") {
+	if !strings.HasPrefix(p, "/api/") && !strings.HasPrefix(p, "/ws/") {
 		return true
 	}
 	sec := r.Header.Get("X-Web2Pc-Admin")
-	if sec == "" && (p == "/api/events" || p == "/api/ws/terminal") {
+	if sec == "" && (p == "/api/events" || p == "/api/ws/terminal" || strings.HasPrefix(p, "/ws/terminals/")) {
 		sec = r.URL.Query().Get("admin")
 	}
 	if !s.auth.CheckAdmin(sec) {
@@ -396,6 +414,10 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 		rtSnap.Goroutines, hostSnap.NetRxKBps, hostSnap.NetTxKBps,
 		statsSnap.TotalCalls, statsSnap.TotalErrors, statsSnap.AvgLatencyMs,
 	)
+	var histStats history.Stats
+	if s.history != nil {
+		histStats = s.history.Stats()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":            mcpserver.ServerVersion,
 		"settings":           s.store.Redacted(),
@@ -409,6 +431,7 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 		"tunnel":             tun,
 		"mcp_url":            mcpURL,
 		"stats":              statsSnap,
+		"history_stats":      histStats,
 		"cache":              s.cache.Stats(),
 		"clients":            s.hub.ListClients(),
 		"tools":              s.mcp.Tools(),

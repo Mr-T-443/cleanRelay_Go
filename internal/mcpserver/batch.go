@@ -49,6 +49,11 @@ func (s *Server) handleRead(ctx context.Context, in readInput) (*mcp.CallToolRes
 			Tree: in.Tree, Depth: in.Depth, Info: in.Info, DiffWith: in.DiffWith, Refresh: in.Refresh,
 		}
 		return s.runTool(ctx, "read", in.Path, in, false, nil, func() (string, bool, error) {
+			if execx.IsRemoteTarget(in.Target) {
+				num := in.Numbered == nil || *in.Numbered
+				out, err := s.exec.RemoteRead(ctx, in.Target, in.Path, in.Start, in.End, num, in.Tree, in.Depth, in.Info)
+				return out, false, err
+			}
 			return s.fs.Read(ctx, p)
 		})
 	}
@@ -74,6 +79,11 @@ func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolR
 			rp := fsops.ReadParams{
 				Path: p, Start: in.Start, End: in.End, Numbered: in.Numbered,
 				Tree: in.Tree, Depth: in.Depth, Info: in.Info, DiffWith: in.DiffWith, Refresh: in.Refresh,
+			}
+			if execx.IsRemoteTarget(in.Target) {
+				num := in.Numbered == nil || *in.Numbered
+				out, err := s.exec.RemoteRead(c, in.Target, p, in.Start, in.End, num, in.Tree, in.Depth, in.Info)
+				return itemRes{path: p, out: out, err: err}
 			}
 			out, hit, err := s.fs.Read(c, rp)
 			return itemRes{path: p, out: out, hit: hit, err: err}
@@ -103,8 +113,17 @@ func (s *Server) handleWrite(ctx context.Context, in writeInput) (*mcp.CallToolR
 			Edits: in.Edits, Start: in.Start, End: in.End, Append: in.Append, DryRun: in.DryRun,
 		}
 		return s.runTool(ctx, "write", in.Path, in, !in.DryRun,
-			func() (string, string, string, error) { return s.fs.PreviewWrite(p) },
+			func() (string, string, string, error) {
+				if execx.IsRemoteTarget(in.Target) {
+					return in.Path, fmt.Sprintf("Remote write [%s] %s", in.Target, in.Path), "", nil
+				}
+				return s.fs.PreviewWrite(p)
+			},
 			func() (string, bool, error) {
+				if execx.IsRemoteTarget(in.Target) {
+					out, err := s.writeRemoteFile(ctx, in.Target, p)
+					return out, false, err
+				}
 				unlock := s.pathLock.Lock(s.resolveForSafety(in.Path))
 				defer unlock()
 				out, err := s.fs.Write(p)
@@ -131,7 +150,7 @@ func (s *Server) runBatchWrite(ctx context.Context, in writeInput) (*mcp.CallToo
 			return target, fmt.Sprintf("Write %d files", len(in.Files)), previewWriteBatch(in.Files), nil
 		},
 		func() (string, bool, error) {
-			return s.execWriteBatch(ctx, in.Files)
+			return s.execWriteBatch(ctx, in.Target, in.Files)
 		})
 }
 
@@ -152,7 +171,7 @@ func previewWriteBatch(files []WriteBatchItem) string {
 	return sb.String()
 }
 
-func (s *Server) execWriteBatch(ctx context.Context, files []WriteBatchItem) (string, bool, error) {
+func (s *Server) execWriteBatch(ctx context.Context, target string, files []WriteBatchItem) (string, bool, error) {
 	limit := s.store.Get().MaxConcurrency
 	t0 := time.Now()
 	s.hub.Log(telemetry.LevelInfo, "CONC", "write batch start files=%d workers=%d", len(files), limit)
@@ -162,14 +181,19 @@ func (s *Server) execWriteBatch(ctx context.Context, files []WriteBatchItem) (st
 		err  error
 		ms   int64
 	}
-	res := scheduler.RunPool(ctx, limit, files, func(_ context.Context, _ int, f WriteBatchItem) writeRes {
+	res := scheduler.RunPool(ctx, limit, files, func(c context.Context, _ int, f WriteBatchItem) writeRes {
 		st := time.Now()
-		unlock := s.pathLock.Lock(s.resolveForSafety(f.Path))
-		defer unlock()
-		out, err := s.fs.Write(fsops.WriteParams{
+		wp := fsops.WriteParams{
 			Path: f.Path, Content: f.Content, Old: f.Old, New: f.New,
 			Edits: f.Edits, Start: f.Start, End: f.End, Append: f.Append, DryRun: f.DryRun,
-		})
+		}
+		if execx.IsRemoteTarget(target) {
+			out, err := s.writeRemoteFile(c, target, wp)
+			return writeRes{path: f.Path, out: out, err: err, ms: time.Since(st).Milliseconds()}
+		}
+		unlock := s.pathLock.Lock(s.resolveForSafety(f.Path))
+		defer unlock()
+		out, err := s.fs.Write(wp)
 		return writeRes{path: f.Path, out: out, err: err, ms: time.Since(st).Milliseconds()}
 	})
 	var sb strings.Builder
@@ -198,7 +222,8 @@ func (s *Server) handleExec(ctx context.Context, in execInput) (*mcp.CallToolRes
 
 func (s *Server) runSingleExec(ctx context.Context, in execInput) (*mcp.CallToolResult, any, error) {
 	p := execx.ExecParams{
-		Cmd: in.Cmd, Action: in.Action, ID: in.ID, Input: in.Input,
+		Target: in.Target, Cmd: in.Cmd, Action: in.Action, ID: in.ID, Input: in.Input,
+		Signal: in.Signal, Cols: in.Cols, Rows: in.Rows, Elevated: in.Elevated,
 		TimeoutSec: in.TimeoutSec, WaitMs: in.WaitMs, PTY: in.PTY, Dir: in.Dir,
 		Profile: in.Profile, Host: in.Host, User: in.User, Port: in.Port,
 		Password: in.Password, KeyPath: in.KeyPath, InsecureHostKey: in.InsecureHostKey,
@@ -249,7 +274,7 @@ func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, b
 	res := scheduler.RunPool(ctx, limit, in.Cmds, func(c context.Context, _ int, cmd string) cmdRes {
 		st := time.Now()
 		out, err := s.exec.Execute(c, execx.ExecParams{
-			Cmd: cmd, TimeoutSec: in.TimeoutSec, Dir: in.Dir,
+			Target: in.Target, Cmd: cmd, Elevated: in.Elevated, TimeoutSec: in.TimeoutSec, Dir: in.Dir,
 			Profile: in.Profile, Host: in.Host, User: in.User, Port: in.Port,
 			Password: in.Password, KeyPath: in.KeyPath, InsecureHostKey: in.InsecureHostKey,
 		}, s.store.Get().ProjectRoot)
@@ -316,10 +341,11 @@ func (s *Server) dispatchBatchStep(ctx context.Context, st BatchStep, validateOn
 		})
 	case "search":
 		return runStepTyped(st.Args, validateOnly, func(in searchInput) (*mcp.CallToolResult, any, error) {
-			return s.runTool(ctx, "search", in.Query, in, false, nil, func() (string, bool, error) {
-				out, hits, err := s.fs.Search(ctx, fsops.SearchParams(in))
-				return out, hits > 0, err
-			})
+			return s.handleSearch(ctx, in)
+		})
+	case "history":
+		return runStepTyped(st.Args, validateOnly, func(in historyInput) (*mcp.CallToolResult, any, error) {
+			return s.handleHistory(ctx, in)
 		})
 	case "write":
 		return runStepTyped(st.Args, validateOnly, func(in writeInput) (*mcp.CallToolResult, any, error) {

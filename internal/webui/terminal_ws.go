@@ -11,10 +11,11 @@ import (
 )
 
 type wsControlMsg struct {
-	Type string `json:"type"`
-	Data string `json:"data"`
-	Cols int    `json:"cols"`
-	Rows int    `json:"rows"`
+	Type   string `json:"type"`
+	Data   string `json:"data"`
+	Signal string `json:"signal"`
+	Cols   int    `json:"cols"`
+	Rows   int    `json:"rows"`
 }
 
 func (s *Server) newTerminalUpgrader() websocket.Upgrader {
@@ -39,7 +40,10 @@ func (s *Server) newTerminalUpgrader() websocket.Upgrader {
 }
 
 func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		id = strings.TrimSpace(r.URL.Query().Get("id"))
+	}
 	if id == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session id is required"})
 		return
@@ -115,6 +119,8 @@ func (s *Server) dispatchWSFrame(id string, raw []byte) {
 			_ = s.exec.WriteInput(id, msg.Data)
 		case "resize":
 			_ = s.exec.Resize(id, msg.Cols, msg.Rows)
+		case "signal":
+			_ = s.exec.Signal(id, msg.Signal)
 		}
 		return
 	}

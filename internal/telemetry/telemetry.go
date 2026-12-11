@@ -200,6 +200,13 @@ func (h *Hub) SetRedactor(fn func(string) string) {
 	h.mu.Unlock()
 }
 
+func (h *Hub) scrubLocked(s string) string {
+	if s == "" || h.scrubFn == nil {
+		return s
+	}
+	return h.scrubFn(s)
+}
+
 func (h *Hub) scrub(s string) string {
 	if s == "" {
 		return s
@@ -414,8 +421,8 @@ func (h *Hub) UpdateAudit(id string, mutate func(*AuditEntry)) {
 	}
 	prev := h.audit[slot].Status
 	mutate(&h.audit[slot])
-	h.audit[slot].Result = Truncate(h.scrub(h.audit[slot].Result), maxResultChars)
-	h.audit[slot].Error = h.scrub(h.audit[slot].Error)
+	h.audit[slot].Result = Truncate(h.scrubLocked(h.audit[slot].Result), maxResultChars)
+	h.audit[slot].Error = h.scrubLocked(h.audit[slot].Error)
 	updated := h.audit[slot]
 	if prev != updated.Status && updated.Status != "running" && updated.Status != "waiting_approval" {
 		h.recordToolMetricLocked(updated.Tool, updated.Status, updated.DurationMs, int64(updated.Usage.ReqBytes+updated.Usage.RespBytes))

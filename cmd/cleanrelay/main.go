@@ -22,6 +22,7 @@ import (
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
 	"cleanrelay/internal/gate"
+	"cleanrelay/internal/history"
 	"cleanrelay/internal/mcpserver"
 	"cleanrelay/internal/netinfo"
 	"cleanrelay/internal/safety"
@@ -217,6 +218,13 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	st := store.Get()
 	redactor := security.NewRedactor(store.Secrets()...)
 	hub.SetRedactor(redactor.Scrub)
+	histStore, err := history.Open(store.HomeDir(), st.History, redactor.Scrub)
+	if err != nil {
+		hub.Log(telemetry.LevelWarn, "HIST", "history db unavailable: %v", err)
+	}
+	if histStore != nil {
+		defer histStore.Close()
+	}
 
 	var wsCache *cache.WorkspaceCache
 	wsCache = cache.New(st.CacheMB, func(n int) {
@@ -237,6 +245,10 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 		hub.Broadcast(telemetry.Event{Type: "execs_changed", Data: map[string]bool{"ok": true}})
 	})
 	execMgr.ConfigureSSH(hub, filepath.Join(store.HomeDir(), "known_hosts"), store.LookupSSHProfile)
+	execMgr.ConfigureSudo(func() (bool, string) {
+		cur := store.Get()
+		return cur.AllowSudo, cur.SudoCommand
+	})
 	tunMgr := tunnel.NewManager(store.HomeDir(), port, st.CFToken, st.CFBin, func(ts tunnel.State) {
 		if ts.PublicURL != "" {
 			if !f.quiet && !f.stdio {
@@ -261,8 +273,11 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	safetyEval := safety.NewEvaluator(store.HomeDir(), st.Safety)
 	sysCol := sysinfo.NewCollector()
 	mcpSrv := mcpserver.New(store, hub, wsCache, fsSvc, execMgr, gateMgr, authMgr, safetyEval, sysCol)
+	mcpSrv.SetHistory(histStore)
+	mcpSrv.SetRedactor(redactor)
 	uiSrv = webui.NewServer(port, store, hub, wsCache, gateMgr, execMgr, tunMgr, authMgr, mcpSrv, safetyEval, sysCol)
 	uiSrv.SetRedactor(redactor)
+	uiSrv.SetHistory(histStore)
 	uiSrv.SetLAN(f.lan)
 	uiSrv.SetPublicURL(f.publicURL)
 	uiSrv.SetStdio(f.stdio)

@@ -1,0 +1,151 @@
+package webui
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"cleanrelay/internal/execx"
+	"cleanrelay/internal/history"
+	"cleanrelay/internal/telemetry"
+)
+
+func (s *Server) handleHistorySessions(w http.ResponseWriter, r *http.Request) {
+	if s.history == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": []history.SessionRecord{}})
+		return
+	}
+	limit := parseQueryInt(r, "limit", 50)
+	list, err := s.history.Sessions(limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
+}
+
+func (s *Server) handleHistoryRecent(w http.ResponseWriter, r *http.Request) {
+	if s.history == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"entries": []history.EntrySummary{}})
+		return
+	}
+	q := r.URL.Query()
+	list, err := s.history.Recent(q.Get("session_id"), q.Get("tool"), q.Get("target"), parseQueryInt(r, "limit", 50))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": list})
+}
+
+func (s *Server) handleHistorySearch(w http.ResponseWriter, r *http.Request) {
+	if s.history == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"entries": []history.EntrySummary{}})
+		return
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("q"))
+	list, err := s.history.Search(raw, parseQueryInt(r, "limit", 50))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": list, "query": raw})
+}
+
+func (s *Server) handleHistoryEntry(w http.ResponseWriter, r *http.Request) {
+	if s.history == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "history disabled"})
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid history id"})
+		return
+	}
+	rec, err := s.history.ReadEntry(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entry": rec})
+}
+
+func (s *Server) handleHistoryStats(w http.ResponseWriter, _ *http.Request) {
+	if s.history == nil {
+		writeJSON(w, http.StatusOK, history.Stats{Enabled: false})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.history.Stats())
+}
+
+func (s *Server) handleSignalSession(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID     string `json:"id"`
+		Signal string `json:"signal"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if err := s.exec.Signal(body.ID, body.Signal); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "signaled"})
+}
+
+func (s *Server) handleResizeSession(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID   string `json:"id"`
+		Cols int    `json:"cols"`
+		Rows int    `json:"rows"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if err := s.exec.Resize(body.ID, body.Cols, body.Rows); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "resized"})
+}
+
+func (s *Server) handleKillElevated(w http.ResponseWriter, _ *http.Request) {
+	n := s.exec.KillElevated()
+	s.hub.Log(telemetry.LevelWarn, "SEC", "Kill-elevated stopped %d session(s)", n)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "stopped": n})
+}
+
+func (s *Server) handleListSSHProfiles(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"profiles": s.store.Redacted().SSHProfiles})
+}
+
+func (s *Server) handleTestNamedSSHProfile(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	res := s.exec.TestSSH(r.Context(), execx.ExecParams{Profile: name})
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTrustNamedSSHProfile(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	res, err := s.exec.TrustHostKey(r.Context(), execx.ExecParams{Profile: name})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func parseQueryInt(r *http.Request, key string, def int) int {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return def
+	}
+	return v
+}

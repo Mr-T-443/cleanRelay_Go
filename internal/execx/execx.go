@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"cleanrelay/internal/config"
@@ -21,6 +23,13 @@ import (
 
 	"github.com/aymanbagabas/go-pty"
 )
+
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+
+// StripANSI removes ANSI/VT100 escape sequences for clean LLM text consumption.
+func StripANSI(s string) string {
+	return ansiEscapeRe.ReplaceAllString(s, "")
+}
 
 const (
 	maxLogBytes       = 250_000
@@ -34,14 +43,19 @@ type ProfileLookup func(name string) (config.SSHProfile, bool)
 
 type ExecParams struct {
 	Cmd        string `json:"cmd,omitempty"`
-	Action     string `json:"action,omitempty"` // run (default) | start | send | read | list | kill
+	Action     string `json:"action,omitempty"` // run (default) | start | send | read | resize | signal | list | kill | kill_elevated
 	ID         string `json:"id,omitempty"`
 	Input      string `json:"input,omitempty"`
+	Signal     string `json:"signal,omitempty"`
+	Cols       int    `json:"cols,omitempty"`
+	Rows       int    `json:"rows,omitempty"`
+	Elevated   bool   `json:"elevated,omitempty"`
 	TimeoutSec int    `json:"timeout,omitempty"`
 	WaitMs     int    `json:"wait_ms,omitempty"`
 	PTY        *bool  `json:"pty,omitempty"`
 	Dir        string `json:"dir,omitempty"`
-	// Named SSH profile or optional ad-hoc SSH target parameters
+	// Unified target ("local" or SSH profile name) or optional ad-hoc SSH target parameters
+	Target          string `json:"target,omitempty"`
 	Profile         string `json:"profile,omitempty"`
 	Host            string `json:"host,omitempty"`
 	User            string `json:"user,omitempty"`
@@ -49,6 +63,8 @@ type ExecParams struct {
 	Password        string `json:"password,omitempty"`
 	Passphrase      string `json:"passphrase,omitempty"`
 	KeyPath         string `json:"key_path,omitempty"`
+	DefaultCWD      string `json:"default_cwd,omitempty"`
+	AllowSudo       bool   `json:"-"`
 	InsecureHostKey bool   `json:"insecure_host_key,omitempty"`
 }
 
@@ -59,6 +75,7 @@ type SessionSnapshot struct {
 	Command   string    `json:"command"`
 	Host      string    `json:"host,omitempty"`
 	Status    string    `json:"status"` // running | exited | stopped
+	Elevated  bool      `json:"elevated,omitempty"`
 	ExitCode  *int      `json:"exit_code,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 }
@@ -110,12 +127,14 @@ type sessionEntry struct {
 	command   string
 	host      string
 	status    string
+	elevated  bool
 	exitCode  *int
 	startedAt time.Time
 	readPos   int
 	log       ringBuffer
 	stdin     io.WriteCloser
 	resizer   func(cols, rows int) error
+	signaler  func(sig string) error
 	closer    func()
 	subs      map[uint64]chan []byte
 	subSeq    uint64
@@ -142,8 +161,30 @@ type Manager struct {
 	onChange       func()
 	hub            *telemetry.Hub
 	profileLookup  ProfileLookup
+	sudoConfigFn   func() (bool, string)
 	knownHostsPath string
 	pool           *sshPool
+}
+
+// ConfigureSudo registers a live provider for global allow_sudo and sudo_command settings.
+func (m *Manager) ConfigureSudo(fn func() (bool, string)) {
+	m.mu.Lock()
+	m.sudoConfigFn = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) sudoPolicy() (bool, string) {
+	m.mu.RLock()
+	fn := m.sudoConfigFn
+	m.mu.RUnlock()
+	if fn == nil {
+		return false, "sudo -n"
+	}
+	allow, cmd := fn()
+	if strings.TrimSpace(cmd) == "" {
+		cmd = "sudo -n"
+	}
+	return allow, cmd
 }
 
 func NewManager(onChange func()) *Manager {
@@ -183,6 +224,9 @@ func (m *Manager) ResolvedSSHTarget(p ExecParams) (string, string) {
 }
 
 func (m *Manager) Execute(ctx context.Context, p ExecParams, defaultDir string) (string, error) {
+	if p.Profile == "" && IsRemoteTarget(p.Target) {
+		p.Profile = strings.TrimSpace(p.Target)
+	}
 	action := strings.ToLower(strings.TrimSpace(p.Action))
 	if action == "" {
 		action = "run"
@@ -193,10 +237,32 @@ func (m *Manager) Execute(ctx context.Context, p ExecParams, defaultDir string) 
 			return "", err
 		}
 		if resolved.Host != "" {
+			if resolved.Elevated {
+				var wrapErr error
+				resolved.Cmd, wrapErr = m.wrapElevatedCommand(resolved.Cmd, resolved.AllowSudo, resolved.Profile)
+				if wrapErr != nil {
+					return "", wrapErr
+				}
+			}
 			return m.execSSH(ctx, action, resolved)
 		}
 	}
 	return m.executeLocal(ctx, action, p, defaultDir)
+}
+
+func (m *Manager) wrapElevatedCommand(cmd string, profileAllowed bool, target string) (string, error) {
+	globalAllow, sudoCmd := m.sudoPolicy()
+	allowed := globalAllow
+	if target != "" {
+		allowed = globalAllow || profileAllowed
+	}
+	if !allowed {
+		return "", errors.New("elevated execution denied: set allow_sudo = true in config.ini, CLI -allow-sudo, or WebUI Settings")
+	}
+	if strings.TrimSpace(cmd) == "" {
+		return sudoCmd + " -s", nil
+	}
+	return fmt.Sprintf("%s sh -c %s", sudoCmd, ShellQuote(cmd)), nil
 }
 
 func (m *Manager) resolveSSHParams(p ExecParams) (ExecParams, error) {
@@ -238,6 +304,10 @@ func mergeExecProfile(p ExecParams, prof config.SSHProfile) ExecParams {
 	if out.Password == "" {
 		out.Password = prof.Password
 	}
+	if out.DefaultCWD == "" {
+		out.DefaultCWD = prof.DefaultCWD
+	}
+	out.AllowSudo = prof.AllowSudo
 	if !out.InsecureHostKey {
 		out.InsecureHostKey = prof.InsecureHostKey
 	}
@@ -249,17 +319,37 @@ func (m *Manager) executeLocal(ctx context.Context, action string, p ExecParams,
 	case "run":
 		return m.runOnce(ctx, p, defaultDir)
 	case "start":
-		return m.startLocalSession(p, defaultDir, defaultTermCols, defaultTermRows)
+		cols, rows := clampTermSize(p.Cols, p.Rows)
+		return m.startLocalSession(p, defaultDir, cols, rows)
 	case "send":
 		return m.sendToSession(p.ID, p.Input, p.WaitMs)
 	case "read":
 		return m.readSession(p.ID)
 	case "list":
 		return formatSessionList(m.List()), nil
+	default:
+		return m.executeLocalControl(action, p)
+	}
+}
+
+func (m *Manager) executeLocalControl(action string, p ExecParams) (string, error) {
+	switch action {
+	case "resize":
+		if err := m.Resize(p.ID, p.Cols, p.Rows); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Resized %s to %dx%d", p.ID, p.Cols, p.Rows), nil
+	case "signal":
+		if err := m.Signal(p.ID, p.Signal); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Sent signal %s to %s", p.Signal, p.ID), nil
 	case "kill":
 		return "Stopped " + p.ID, m.Kill(p.ID)
+	case "kill_elevated":
+		return fmt.Sprintf("Stopped %d elevated session(s)", m.KillElevated()), nil
 	default:
-		return "", fmt.Errorf("unknown exec action %q (use run, start, send, read, list, kill)", action)
+		return "", fmt.Errorf("unknown exec action %q (use run, start, send, read, resize, signal, list, kill, kill_elevated)", action)
 	}
 }
 
@@ -342,9 +432,83 @@ func (m *Manager) Resize(id string, cols, rows int) error {
 	return se.resizer(c, r)
 }
 
+// Signal delivers a POSIX signal or terminal control sequence (SIGINT, EOF, SIGTERM, SIGKILL, SIGHUP).
+func (m *Manager) Signal(id, sig string) error {
+	se, err := m.lookup(id)
+	if err != nil {
+		return err
+	}
+	norm := normalizeSignalName(sig)
+	if ctrl, ok := signalControlByte(norm); ok && se.stdin != nil {
+		_, err = io.WriteString(se.stdin, ctrl)
+		return err
+	}
+	if se.signaler != nil {
+		return se.signaler(norm)
+	}
+	if norm == "SIGKILL" || norm == "SIGTERM" {
+		return m.Kill(id)
+	}
+	return fmt.Errorf("signal %q unsupported for session %s", sig, id)
+}
+
+func normalizeSignalName(sig string) string {
+	switch strings.ToUpper(strings.TrimSpace(sig)) {
+	case "", "INT", "SIGINT", "CTRL+C":
+		return "SIGINT"
+	case "EOF", "CTRL+D":
+		return "EOF"
+	case "TERM", "SIGTERM":
+		return "SIGTERM"
+	case "KILL", "SIGKILL":
+		return "SIGKILL"
+	case "HUP", "SIGHUP":
+		return "SIGHUP"
+	default:
+		return strings.ToUpper(strings.TrimSpace(sig))
+	}
+}
+
+func signalControlByte(norm string) (string, bool) {
+	switch norm {
+	case "EOF":
+		return "\x04", true
+	case "SIGINT":
+		return "\x03", true
+	default:
+		return "", false
+	}
+}
+
+// KillElevated stops all currently running elevated sessions and returns the count stopped.
+func (m *Manager) KillElevated() int {
+	m.mu.RLock()
+	var ids []string
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		if s.elevated && s.status == "running" {
+			ids = append(ids, s.id)
+		}
+		s.mu.Unlock()
+	}
+	m.mu.RUnlock()
+	for _, id := range ids {
+		_ = m.Kill(id)
+	}
+	return len(ids)
+}
+
 func (m *Manager) runOnce(ctx context.Context, p ExecParams, defaultDir string) (string, error) {
 	if strings.TrimSpace(p.Cmd) == "" {
 		return "", errors.New("cmd is required")
+	}
+	rawCmd := p.Cmd
+	if p.Elevated {
+		var err error
+		rawCmd, err = m.wrapElevatedCommand(rawCmd, false, "")
+		if err != nil {
+			return "", err
+		}
 	}
 	dir := defaultDir
 	if p.Dir != "" {
@@ -354,7 +518,7 @@ func (m *Manager) runOnce(ctx context.Context, p ExecParams, defaultDir string) 
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := shellCommand(cctx, p.Cmd, dir)
+	cmd := shellCommand(cctx, rawCmd, dir)
 	var out ringBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -378,24 +542,35 @@ func (m *Manager) startLocalSession(p ExecParams, defaultDir string, cols, rows 
 	if command == "" {
 		command = defaultInteractiveShell()
 	}
+	if p.Elevated {
+		var err error
+		command, err = m.wrapElevatedCommand(p.Cmd, false, "")
+		if err != nil {
+			return "", err
+		}
+	}
 	dir := defaultDir
 	if p.Dir != "" {
 		dir = p.Dir
 	}
 	usePTY := p.PTY == nil || *p.PTY
 	if usePTY {
-		if snap, out, err := m.startPTYSession(command, dir, p.WaitMs, cols, rows); err == nil {
-			return fmt.Sprintf("Started PTY session %s (%s)\n\n%s", snap.ID, command, out), nil
+		if snap, out, err := m.startPTYSessionElevated(command, dir, p.WaitMs, cols, rows, p.Elevated); err == nil {
+			return fmt.Sprintf("Started PTY session %s (%s)\n\n%s", snap.ID, command, StripANSI(out)), nil
 		}
 	}
-	snap, out, err := m.startPipeSession(command, dir, p.WaitMs)
+	snap, out, err := m.startPipeSessionElevated(command, dir, p.WaitMs, p.Elevated)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Started pipe session %s (%s)\n\n%s", snap.ID, command, out), nil
+	return fmt.Sprintf("Started pipe session %s (%s)\n\n%s", snap.ID, command, StripANSI(out)), nil
 }
 
 func (m *Manager) startPTYSession(command, dir string, waitMs, cols, rows int) (SessionSnapshot, string, error) {
+	return m.startPTYSessionElevated(command, dir, waitMs, cols, rows, false)
+}
+
+func (m *Manager) startPTYSessionElevated(command, dir string, waitMs, cols, rows int, elevated bool) (SessionSnapshot, string, error) {
 	pt, err := pty.New()
 	if err != nil {
 		return SessionSnapshot{}, "", err
@@ -416,9 +591,11 @@ func (m *Manager) startPTYSession(command, dir string, waitMs, cols, rows int) (
 		kind:      "pty",
 		command:   command,
 		status:    "running",
+		elevated:  elevated,
 		startedAt: time.Now(),
 		stdin:     pt,
 		resizer:   func(c, r int) error { return pt.Resize(c, r) },
+		signaler:  func(sig string) error { return sendOSProcessSignal(cmd.Process, sig) },
 		closer: func() {
 			_ = pt.Close()
 			if cmd.Process != nil {
@@ -442,6 +619,10 @@ func (m *Manager) startPTYSession(command, dir string, waitMs, cols, rows int) (
 }
 
 func (m *Manager) startPipeSession(command, dir string, waitMs int) (SessionSnapshot, string, error) {
+	return m.startPipeSessionElevated(command, dir, waitMs, false)
+}
+
+func (m *Manager) startPipeSessionElevated(command, dir string, waitMs int, elevated bool) (SessionSnapshot, string, error) {
 	cmd := shellCommand(context.Background(), command, dir)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -453,8 +634,10 @@ func (m *Manager) startPipeSession(command, dir string, waitMs int) (SessionSnap
 		kind:      "pipe",
 		command:   command,
 		status:    "running",
+		elevated:  elevated,
 		startedAt: time.Now(),
 		stdin:     stdin,
+		signaler:  func(sig string) error { return sendOSProcessSignal(cmd.Process, sig) },
 		closer: func() {
 			_ = stdin.Close()
 			killProcessTree(cmd)
@@ -490,7 +673,7 @@ func (m *Manager) sendToSession(id, input string, waitMs int) (string, error) {
 	}
 	time.Sleep(clampWait(waitMs))
 	out, st := m.drainNew(se)
-	return fmt.Sprintf("%s (%s)\n\n%s", id, st, out), nil
+	return fmt.Sprintf("%s (%s)\n\n%s", id, st, StripANSI(out)), nil
 }
 
 func (m *Manager) readSession(id string) (string, error) {
@@ -499,7 +682,7 @@ func (m *Manager) readSession(id string) (string, error) {
 		return "", err
 	}
 	snap := se.snapshot()
-	txt := se.log.Tail(12_000)
+	txt := StripANSI(se.log.Tail(12_000))
 	if txt == "" {
 		txt = "(no output yet)"
 	}
@@ -608,6 +791,7 @@ func (se *sessionEntry) snapshot() SessionSnapshot {
 		Command:   se.command,
 		Host:      se.host,
 		Status:    se.status,
+		Elevated:  se.elevated,
 		ExitCode:  se.exitCode,
 		StartedAt: se.startedAt,
 	}
@@ -645,12 +829,29 @@ func sanitizedEnv() []string {
 	raw := os.Environ()
 	out := make([]string, 0, len(raw))
 	for _, kv := range raw {
-		if strings.HasPrefix(kv, "WEB2PC_TOKEN=") || strings.HasPrefix(kv, "WEB2PC_CF_TOKEN=") {
+		if strings.HasPrefix(kv, "WEB2PC_TOKEN=") || strings.HasPrefix(kv, "WEB2PC_CF_TOKEN=") ||
+			strings.HasPrefix(kv, "CLEANRELAY_TOKEN=") || strings.HasPrefix(kv, "CLEANRELAY_CF_TOKEN=") {
 			continue
 		}
 		out = append(out, kv)
 	}
 	return out
+}
+
+func sendOSProcessSignal(proc *os.Process, sig string) error {
+	if proc == nil {
+		return errors.New("process not running")
+	}
+	switch sig {
+	case "SIGKILL", "KILL":
+		return proc.Kill()
+	case "SIGTERM", "TERM":
+		return proc.Signal(syscall.SIGTERM)
+	case "SIGHUP", "HUP":
+		return proc.Signal(syscall.SIGHUP)
+	default:
+		return proc.Signal(os.Interrupt)
+	}
 }
 
 func killProcessTree(cmd *exec.Cmd) {

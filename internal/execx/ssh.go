@@ -221,7 +221,7 @@ func (m *Manager) dialAndStartSSHShell(ctx context.Context, p ExecParams, cols, 
 		_ = sess.Close()
 		return nil, nil, err
 	}
-	se := m.buildSSHSessionEntry(entry, p.Profile, sess, stdin)
+	se := m.buildSSHSessionEntry(entry, p.Profile, p.Elevated, sess, stdin)
 	sess.Stdout = se
 	sess.Stderr = se
 	if err := sess.Shell(); err != nil {
@@ -241,7 +241,7 @@ func (m *Manager) dialAndStartSSHShell(ctx context.Context, p ExecParams, cols, 
 	return se, entry.client, nil
 }
 
-func (m *Manager) buildSSHSessionEntry(entry *pooledSSH, profile string, sess *ssh.Session, stdin io.WriteCloser) *sessionEntry {
+func (m *Manager) buildSSHSessionEntry(entry *pooledSSH, profile string, elevated bool, sess *ssh.Session, stdin io.WriteCloser) *sessionEntry {
 	id := fmt.Sprintf("ssh-%d", m.seq.Add(1))
 	cmdLabel := "ssh " + entry.target
 	if profile != "" {
@@ -254,13 +254,30 @@ func (m *Manager) buildSSHSessionEntry(entry *pooledSSH, profile string, sess *s
 		command:   cmdLabel,
 		host:      entry.target,
 		status:    "running",
+		elevated:  elevated,
 		startedAt: time.Now(),
 		stdin:     stdin,
 		resizer:   func(c, r int) error { return sess.WindowChange(r, c) },
+		signaler: func(sig string) error {
+			return sess.Signal(sshSignalFromName(sig))
+		},
 		closer: func() {
 			_ = stdin.Close()
 			_ = sess.Close()
 		},
+	}
+}
+
+func sshSignalFromName(sig string) ssh.Signal {
+	switch strings.ToUpper(strings.TrimSpace(sig)) {
+	case "SIGKILL", "KILL":
+		return ssh.SIGKILL
+	case "SIGTERM", "TERM":
+		return ssh.SIGTERM
+	case "SIGHUP", "HUP":
+		return ssh.SIGHUP
+	default:
+		return ssh.SIGINT
 	}
 }
 

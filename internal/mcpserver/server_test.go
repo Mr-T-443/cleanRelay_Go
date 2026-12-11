@@ -72,8 +72,8 @@ func TestStreamableHTTPInitializeToolsAndExec(t *testing.T) {
 
 	listResp := rpcPost(t, srv, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 6 {
-		t.Fatalf("expected 6 tools, got %d", len(tools))
+	if len(tools) != 7 {
+		t.Fatalf("expected 7 tools, got %d", len(tools))
 	}
 
 	// Direct execution in YOLO default mode: first call injects HostTime + HostSys + Mode banner

@@ -17,8 +17,10 @@ import (
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
 	"cleanrelay/internal/gate"
+	"cleanrelay/internal/history"
 	"cleanrelay/internal/safety"
 	"cleanrelay/internal/scheduler"
+	"cleanrelay/internal/security"
 	"cleanrelay/internal/sysinfo"
 	"cleanrelay/internal/telemetry"
 
@@ -26,8 +28,8 @@ import (
 )
 
 const (
-	ServerName    = "web2pc"
-	ServerVersion = "3.0.0"
+	ServerName    = "cleanrelay"
+	ServerVersion = "4.0.0"
 	sessionTTL    = 30 * time.Minute
 )
 
@@ -38,6 +40,7 @@ type ToolDescriptor struct {
 }
 
 type readInput struct {
+	Target   string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Path     string   `json:"path,omitempty" jsonschema:"File, dir, or https:// URL (default '.')"`
 	Paths    []string `json:"paths,omitempty" jsonschema:"Batch read multiple paths concurrently in one call"`
 	Start    int      `json:"start,omitempty" jsonschema:"1-based start line"`
@@ -51,6 +54,7 @@ type readInput struct {
 }
 
 type writeInput struct {
+	Target  string           `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Path    string           `json:"path,omitempty" jsonschema:"Target file path"`
 	Files   []WriteBatchItem `json:"files,omitempty" jsonschema:"Batch write/edit multiple files concurrently in one call"`
 	Content *string          `json:"content,omitempty" jsonschema:"Full file content (preferred) or line patch text"`
@@ -64,6 +68,7 @@ type writeInput struct {
 }
 
 type searchInput struct {
+	Target        string `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Query         string `json:"query" jsonschema:"Text, regex, or filename pattern"`
 	Path          string `json:"path,omitempty" jsonschema:"Start dir or file (default '.')"`
 	Glob          string `json:"glob,omitempty" jsonschema:"Filename glob filter e.g. '*.go'"`
@@ -76,7 +81,8 @@ type searchInput struct {
 }
 
 type manageInput struct {
-	Op        string   `json:"op" jsonschema:"mkdir | mv | cp | rm | git | pwd | cd"`
+	Target    string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
+	Op        string   `json:"op" jsonschema:"mkdir | mv | cp | rm | git | pwd | cd | devices | status"`
 	Path      string   `json:"path,omitempty" jsonschema:"Target path"`
 	Dest      string   `json:"dest,omitempty" jsonschema:"Destination for mv/cp"`
 	Recursive bool     `json:"recursive,omitempty" jsonschema:"Recursive rm"`
@@ -85,22 +91,27 @@ type manageInput struct {
 }
 
 type execInput struct {
-	Cmd        string   `json:"cmd,omitempty" jsonschema:"Shell command to execute"`
-	Cmds       []string `json:"cmds,omitempty" jsonschema:"Batch execute multiple independent shell commands concurrently"`
-	Action     string   `json:"action,omitempty" jsonschema:"run (default) | start | send | read | list | kill"`
-	ID         string `json:"id,omitempty" jsonschema:"Session ID for send/read/kill"`
-	Input      string `json:"input,omitempty" jsonschema:"Stdin input for action=send"`
-	TimeoutSec int    `json:"timeout,omitempty" jsonschema:"Timeout seconds (default 120, max 600)"`
-	WaitMs     int    `json:"wait_ms,omitempty" jsonschema:"Wait ms after start/send before reading output"`
-	PTY        *bool  `json:"pty,omitempty" jsonschema:"Use PTY for interactive session (default true)"`
-	Dir        string `json:"dir,omitempty" jsonschema:"Working directory override"`
-	Host            string `json:"host,omitempty" jsonschema:"Optional SSH target (user@host or host)"`
-	Profile         string `json:"profile,omitempty" jsonschema:"Saved SSH profile name from WebUI/config"`
-	User            string `json:"user,omitempty" jsonschema:"SSH username"`
-	Port            int    `json:"port,omitempty" jsonschema:"SSH port (default 22)"`
-	Password        string `json:"password,omitempty" jsonschema:"SSH password"`
-	KeyPath         string `json:"key_path,omitempty" jsonschema:"SSH private key path"`
-	InsecureHostKey bool   `json:"insecure_host_key,omitempty" jsonschema:"Skip SSH known_hosts check (insecure)"`
+	Target          string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
+	Cmd             string   `json:"cmd,omitempty" jsonschema:"Shell command to execute"`
+	Cmds            []string `json:"cmds,omitempty" jsonschema:"Batch execute multiple independent shell commands concurrently"`
+	Action          string   `json:"action,omitempty" jsonschema:"run (default) | start | send | read | resize | signal | list | kill | kill_elevated"`
+	ID              string   `json:"id,omitempty" jsonschema:"Session ID for send/read/resize/signal/kill"`
+	Input           string   `json:"input,omitempty" jsonschema:"Stdin input for action=send"`
+	Signal          string   `json:"signal,omitempty" jsonschema:"Signal name for action=signal (SIGINT, EOF, SIGTERM, SIGKILL, SIGHUP)"`
+	Cols            int      `json:"cols,omitempty" jsonschema:"Terminal columns for start/resize"`
+	Rows            int      `json:"rows,omitempty" jsonschema:"Terminal rows for start/resize"`
+	Elevated        bool     `json:"elevated,omitempty" jsonschema:"Run with sudo (requires explicit allow_sudo opt-in)"`
+	TimeoutSec      int      `json:"timeout,omitempty" jsonschema:"Timeout seconds (default 120, max 600)"`
+	WaitMs          int      `json:"wait_ms,omitempty" jsonschema:"Wait ms after start/send before reading output"`
+	PTY             *bool    `json:"pty,omitempty" jsonschema:"Use PTY for interactive session (default true)"`
+	Dir             string   `json:"dir,omitempty" jsonschema:"Working directory override"`
+	Host            string   `json:"host,omitempty" jsonschema:"Optional ad-hoc SSH target (user@host or host)"`
+	Profile         string   `json:"profile,omitempty" jsonschema:"Saved SSH profile name (alias for target)"`
+	User            string   `json:"user,omitempty" jsonschema:"SSH username"`
+	Port            int      `json:"port,omitempty" jsonschema:"SSH port (default 22)"`
+	Password        string   `json:"password,omitempty" jsonschema:"SSH password"`
+	KeyPath         string   `json:"key_path,omitempty" jsonschema:"SSH private key path"`
+	InsecureHostKey bool     `json:"insecure_host_key,omitempty" jsonschema:"Skip SSH known_hosts check (insecure)"`
 }
 
 type Server struct {
@@ -113,6 +124,8 @@ type Server struct {
 	auth      *auth.Manager
 	safety    *safety.Evaluator
 	sys       *sysinfo.Collector
+	history   *history.Store
+	redactor  *security.Redactor
 	sdk       *mcp.Server
 	streamH   http.Handler
 	sseH      http.Handler
@@ -192,6 +205,12 @@ func New(
 	return s
 }
 
+// SetHistory attaches the persistent SQLite WAL+FTS5 history store.
+func (s *Server) SetHistory(h *history.Store) { s.history = h }
+
+// SetRedactor attaches the shared secret redactor for tool output scrubbing.
+func (s *Server) SetRedactor(r *security.Redactor) { s.redactor = r }
+
 func (s *Server) Tools() []ToolDescriptor {
 	return slices.Clone(s.toolsList)
 }
@@ -226,7 +245,7 @@ func (s *Server) HandleHTTPMCP(w http.ResponseWriter, r *http.Request) {
 				"service": ServerName,
 				"version": ServerVersion,
 				"mode":    st.Mode,
-				"tools":   []string{"read", "write", "search", "manage", "exec", "batch"},
+				"tools":   []string{"batch", "exec", "history", "manage", "read", "search", "write"},
 			})
 			return
 		}
@@ -300,6 +319,12 @@ func (s *Server) recordSessionMeta(req mcp.Request, meta remoteMeta) {
 			ver = ir.Params.ClientInfo.Version
 		}
 		s.hub.RecordClient(sid, name, ver, proto, meta.transport, meta.remote)
+		if s.history != nil {
+			_ = s.history.UpsertSession(history.SessionRecord{
+				SessionID: sid, ClientName: name, ClientVersion: ver,
+				Hostname: meta.remote, InitialCWD: s.store.ProjectRoot(),
+			})
+		}
 		return
 	}
 	s.hub.RecordClient(sid, "", "", "", meta.transport, meta.remote)
@@ -325,54 +350,91 @@ func (s *Server) registerTools() {
 	wr := &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(false)}
 	ex := &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true)}
 
-	s.addToolMeta("read", "Read file(s), list dir/tree, inspect info, diff, or fetch https:// URL.", "read")
-	mcp.AddTool(s.sdk, &mcp.Tool{Name: "read", Description: "Read file(s) (path or paths[]), list dir/tree, inspect info, diff, or fetch https:// URL.", Annotations: ro},
-		func(ctx context.Context, req *mcp.CallToolRequest, in readInput) (*mcp.CallToolResult, any, error) {
-			return s.handleRead(withToolRequest(ctx, req), in)
+	// Registered in deterministic alphabetical order for LLM prompt-cache stability.
+	s.addToolMeta("batch", "Run multi-tool DAG steps concurrently across local and SSH targets with optional depends_on.", "exec")
+	mcp.AddTool(s.sdk, &mcp.Tool{Name: "batch", Description: "Execute multiple read/write/search/manage/exec/history steps concurrently with optional depends_on.", Annotations: ex},
+		func(ctx context.Context, req *mcp.CallToolRequest, in batchInput) (*mcp.CallToolResult, any, error) {
+			return s.handleBatch(withToolRequest(ctx, req), in)
 		})
 
-	s.addToolMeta("search", "Parallel grep/regex content search or filename search across workspace.", "read")
-	mcp.AddTool(s.sdk, &mcp.Tool{Name: "search", Description: "Parallel grep/regex content search or filename search.", Annotations: ro},
-		func(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
-			c := withToolRequest(ctx, req)
-			p := fsops.SearchParams(in)
-			return s.runTool(c, "search", in.Query, in, false, nil, func() (string, bool, error) {
-				out, hits, err := s.fs.Search(c, p)
-				return out, hits > 0, err
-			})
-		})
-
-	s.addToolMeta("write", "Atomic full-file write(s), snippet replace, edits, patch, or append.", "write")
-	mcp.AddTool(s.sdk, &mcp.Tool{Name: "write", Description: "Atomic write/edit single (path) or multiple files concurrently (files[]).", Annotations: wr},
-		func(ctx context.Context, req *mcp.CallToolRequest, in writeInput) (*mcp.CallToolResult, any, error) {
-			return s.handleWrite(withToolRequest(ctx, req), in)
-		})
-
-	s.addToolMeta("manage", "Filesystem ops (mkdir, mv, cp, rm), git commands, and workspace pwd/cd.", "write")
-	mcp.AddTool(s.sdk, &mcp.Tool{Name: "manage", Description: "Manage files/dirs (mkdir, mv, cp, rm), git, or workspace (pwd, cd).", Annotations: wr},
-		func(ctx context.Context, req *mcp.CallToolRequest, in manageInput) (*mcp.CallToolResult, any, error) {
-			return s.handleManage(withToolRequest(ctx, req), in)
-		})
-
-	s.addToolMeta("exec", "Execute local shell command(s), persistent PTY sessions, or SSH profile targets.", "exec")
-	mcp.AddTool(s.sdk, &mcp.Tool{Name: "exec", Description: "Run shell command(s) (cmd or cmds[] concurrently), interactive PTY, or saved SSH profile (profile).", Annotations: ex},
+	s.addToolMeta("exec", "Execute local/SSH shell command(s), persistent PTY sessions, resize/signal, and opt-in sudo.", "exec")
+	mcp.AddTool(s.sdk, &mcp.Tool{Name: "exec", Description: "Run shell command(s) (cmd or cmds[]), interactive PTY (start/send/read/resize/signal/kill), or SSH target/profile.", Annotations: ex},
 		func(ctx context.Context, req *mcp.CallToolRequest, in execInput) (*mcp.CallToolResult, any, error) {
 			return s.handleExec(withToolRequest(ctx, req), in)
 		})
 
-	s.addToolMeta("batch", "Run multi-tool DAG steps concurrently with optional depends_on ordering.", "exec")
-	mcp.AddTool(s.sdk, &mcp.Tool{Name: "batch", Description: "Execute multiple read/write/search/manage/exec steps concurrently with optional depends_on.", Annotations: ex},
-		func(ctx context.Context, req *mcp.CallToolRequest, in batchInput) (*mcp.CallToolResult, any, error) {
-			return s.handleBatch(withToolRequest(ctx, req), in)
+	s.addToolMeta("history", "Search and read persistent SQLite WAL + FTS5 execution history across sessions.", "read")
+	mcp.AddTool(s.sdk, &mcp.Tool{Name: "history", Description: "Query persistent tool execution history (sessions, recent, search, read, stats).", Annotations: ro},
+		func(ctx context.Context, req *mcp.CallToolRequest, in historyInput) (*mcp.CallToolResult, any, error) {
+			return s.handleHistory(withToolRequest(ctx, req), in)
+		})
+
+	s.addToolMeta("manage", "Filesystem ops (mkdir, mv, cp, rm), git, workspace pwd/cd, SSH device roster, and server status.", "write")
+	mcp.AddTool(s.sdk, &mcp.Tool{Name: "manage", Description: "Manage files/dirs (mkdir, mv, cp, rm), git, workspace (pwd, cd), devices, or status on local/SSH target.", Annotations: wr},
+		func(ctx context.Context, req *mcp.CallToolRequest, in manageInput) (*mcp.CallToolResult, any, error) {
+			return s.handleManage(withToolRequest(ctx, req), in)
+		})
+
+	s.addToolMeta("read", "Read file(s), list dir/tree, inspect info, diff, or fetch https:// URL on local or SSH target.", "read")
+	mcp.AddTool(s.sdk, &mcp.Tool{Name: "read", Description: "Read file(s) (path or paths[]), list dir/tree, inspect info, diff, or fetch https:// URL on local/SSH target.", Annotations: ro},
+		func(ctx context.Context, req *mcp.CallToolRequest, in readInput) (*mcp.CallToolResult, any, error) {
+			return s.handleRead(withToolRequest(ctx, req), in)
+		})
+
+	s.addToolMeta("search", "Parallel grep/regex content search or filename search across local or SSH target.", "read")
+	mcp.AddTool(s.sdk, &mcp.Tool{Name: "search", Description: "Parallel grep/regex content search or filename search on local or SSH target.", Annotations: ro},
+		func(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
+			return s.handleSearch(withToolRequest(ctx, req), in)
+		})
+
+	s.addToolMeta("write", "Atomic full-file write(s), snippet replace, edits, patch, or append on local or SSH target.", "write")
+	mcp.AddTool(s.sdk, &mcp.Tool{Name: "write", Description: "Atomic write/edit single (path) or multiple files concurrently (files[]) on local or SSH target.", Annotations: wr},
+		func(ctx context.Context, req *mcp.CallToolRequest, in writeInput) (*mcp.CallToolResult, any, error) {
+			return s.handleWrite(withToolRequest(ctx, req), in)
 		})
 }
 
+func (s *Server) handleSearch(ctx context.Context, in searchInput) (*mcp.CallToolResult, any, error) {
+	return s.runTool(ctx, "search", in.Query, in, false, nil, func() (string, bool, error) {
+		if execx.IsRemoteTarget(in.Target) {
+			out, err := s.exec.RemoteSearch(ctx, in.Target, in.Query, in.Path, in.Glob, in.Regex, in.CaseSensitive, in.NamesOnly, in.Context, in.MaxResults)
+			return out, false, err
+		}
+		p := fsops.SearchParams{
+			Query: in.Query, Path: in.Path, Glob: in.Glob, Regex: in.Regex,
+			CaseSensitive: in.CaseSensitive, NamesOnly: in.NamesOnly, Context: in.Context,
+			MaxResults: in.MaxResults, Refresh: in.Refresh,
+		}
+		out, hits, err := s.fs.Search(ctx, p)
+		return out, hits > 0, err
+	})
+}
+
 func (s *Server) handleManage(ctx context.Context, in manageInput) (*mcp.CallToolResult, any, error) {
-	p := fsops.ManageParams(in)
-	mut := s.fs.ManageMutating(in.Op)
-	return s.runTool(ctx, "manage", in.Op+" "+in.Path, in, mut,
+	op := strings.ToLower(strings.TrimSpace(in.Op))
+	if op == "devices" {
+		return s.runTool(ctx, "manage", "devices", in, false, nil, func() (string, bool, error) {
+			out, err := s.handleManageDevices()
+			return out, false, err
+		})
+	}
+	if op == "status" {
+		return s.runTool(ctx, "manage", "status", in, false, nil, func() (string, bool, error) {
+			out, err := s.handleManageStatus()
+			return out, false, err
+		})
+	}
+	p := fsops.ManageParams{
+		Op: op, Path: in.Path, Dest: in.Dest, Recursive: in.Recursive, Overwrite: in.Overwrite, Args: in.Args,
+	}
+	mut := s.fs.ManageMutating(op)
+	return s.runTool(ctx, "manage", op+" "+in.Path, in, mut,
 		func() (string, string, string, error) { return s.fs.PreviewManage(p) },
 		func() (string, bool, error) {
+			if execx.IsRemoteTarget(in.Target) {
+				out, err := s.exec.RemoteManage(ctx, in.Target, op, in.Path, in.Dest, in.Recursive, in.Overwrite, in.Args)
+				return out, false, err
+			}
 			if mut {
 				unlock := s.pathLock.Lock(s.resolveForSafety(in.Path), s.resolveForSafety(in.Dest))
 				defer unlock()
@@ -437,7 +499,11 @@ func (s *Server) runTool(
 	}
 	if err != nil {
 		s.finishToolErrorWithTiming(auditID, "error", deriveDecision(mode, "error", verdict), err.Error(), "", gateWaitMs, execMs, t0)
+		s.recordToolHistory(ctx, name, args, string(argsJSON), err.Error(), true, time.Since(t0).Milliseconds())
 		return errResult(err.Error()), nil, nil
+	}
+	if s.redactor != nil {
+		out = s.redactor.Scrub(out)
 	}
 	usage.RespBytes = len(out)
 	out = telemetry.Truncate(out, maxOutChars)
@@ -451,19 +517,81 @@ func (s *Server) runTool(
 		e.CacheHit = cacheHit
 		e.Usage = usage
 	})
+	s.recordToolHistory(ctx, name, args, string(argsJSON), out, false, time.Since(t0).Milliseconds())
 	injected := s.injectHostContext(ctx, out)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: injected}}}, nil, nil
 }
 
+func (s *Server) recordToolHistory(ctx context.Context, name string, args any, argsJSON, output string, isErr bool, ms int64) {
+	if s.history == nil || name == "history" {
+		return
+	}
+	target, elevated := extractHistoryMeta(args)
+	_, _ = s.history.RecordCall(history.EntryRecord{
+		SessionID:     s.sessionKey(ctx),
+		ToolName:      name,
+		Target:        target,
+		ArgumentsJSON: argsJSON,
+		OutputText:    output,
+		IsError:       isErr,
+		DurationMs:    ms,
+		Elevated:      elevated,
+	})
+}
+
+func extractHistoryMeta(args any) (string, bool) {
+	switch v := args.(type) {
+	case readInput:
+		return resolveToolTarget(v.Target, "", ""), false
+	case writeInput:
+		return resolveToolTarget(v.Target, "", ""), false
+	case searchInput:
+		return resolveToolTarget(v.Target, "", ""), false
+	case manageInput:
+		return resolveToolTarget(v.Target, "", ""), false
+	case execInput:
+		return resolveToolTarget(v.Target, v.Profile, v.Host), v.Elevated
+	default:
+		return "local", false
+	}
+}
+
 func (s *Server) auditSSHMeta(name string, args any) (string, string) {
-	if name != "exec" || s.exec == nil {
+	if s.exec == nil {
 		return "", ""
 	}
-	ei, ok := args.(execInput)
-	if !ok || (ei.Profile == "" && ei.Host == "") {
+	switch v := args.(type) {
+	case execInput:
+		return s.resolveExecSSHMeta(v)
+	case readInput:
+		return s.resolveTargetMeta(v.Target)
+	case writeInput:
+		return s.resolveTargetMeta(v.Target)
+	case searchInput:
+		return s.resolveTargetMeta(v.Target)
+	case manageInput:
+		return s.resolveTargetMeta(v.Target)
+	default:
 		return "", ""
 	}
-	return s.exec.ResolvedSSHTarget(execx.ExecParams{Profile: ei.Profile, Host: ei.Host, User: ei.User, Port: ei.Port})
+}
+
+func (s *Server) resolveExecSSHMeta(v execInput) (string, string) {
+	prof := v.Profile
+	if prof == "" && execx.IsRemoteTarget(v.Target) {
+		prof = v.Target
+	}
+	if prof == "" && v.Host == "" {
+		return "", ""
+	}
+	return s.exec.ResolvedSSHTarget(execx.ExecParams{Profile: prof, Host: v.Host, User: v.User, Port: v.Port})
+}
+
+func (s *Server) resolveTargetMeta(target string) (string, string) {
+	if !execx.IsRemoteTarget(target) {
+		return "", ""
+	}
+	return s.exec.ResolvedSSHTarget(execx.ExecParams{Profile: target})
 }
 
 func deriveDecision(mode config.PermissionMode, status string, v safety.Verdict) string {
@@ -706,7 +834,7 @@ func (s *Server) buildInstructions() string {
 	st := s.store.Get()
 	rules := s.fs.DetectInstructionFiles()
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Workspace: %s | Mode: %s | Tools: read, write, search, manage, exec, batch.\n", st.ProjectRoot, st.Mode)
+	fmt.Fprintf(&sb, "Workspace: %s | Mode: %s | Tools: batch, exec, history, manage, read, search, write.\n", st.ProjectRoot, st.Mode)
 	sb.WriteString(modeInstruction(st.Mode))
 	sb.WriteByte('\n')
 	if len(rules) > 0 {
@@ -741,7 +869,7 @@ func formatSSHProfilesSummary(profiles []config.SSHProfile) string {
 		}
 		parts = append(parts, item)
 	}
-	return `SSH Profiles (use exec profile="<name>"): ` + strings.Join(parts, "; ")
+	return `SSH Targets (pass target="<name>" to read/write/search/manage/exec, or manage op="devices"): ` + strings.Join(parts, "; ")
 }
 
 func modeInstruction(mode config.PermissionMode) string {

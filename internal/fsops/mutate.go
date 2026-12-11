@@ -117,6 +117,11 @@ func (s *Service) readExistingText(resolved string) (string, error) {
 	return string(snap.Raw), nil
 }
 
+// ComputeNewText applies WriteParams (full write, append, line patch, or snippet edits) to oldText.
+func ComputeNewText(rel, oldText string, p WriteParams) (string, string, error) {
+	return computeNewText(rel, oldText, p)
+}
+
 func computeNewText(rel, oldText string, p WriteParams) (string, string, error) {
 	if p.Append && p.Content != nil {
 		return oldText + *p.Content, fmt.Sprintf("Append %d bytes to %s", len(*p.Content), rel), nil
