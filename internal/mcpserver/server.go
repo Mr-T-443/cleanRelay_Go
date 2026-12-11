@@ -66,6 +66,7 @@ type writeInput struct {
 	End     int              `json:"end,omitempty" jsonschema:"1-based end line (end < start inserts)"`
 	Append  bool             `json:"append,omitempty" jsonschema:"Append content to end of file"`
 	DryRun  bool             `json:"dry_run,omitempty" jsonschema:"Preview unified diff without writing"`
+	Diff    bool             `json:"diff,omitempty" jsonschema:"Include unified diff in write response (default compact JSON ACK)"`
 }
 
 type searchInput struct {
@@ -480,12 +481,12 @@ func (s *Server) registerResources() {
 		Name:     "Server Status & Cache Metrics",
 		MIMEType: "application/json",
 	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		b, _ := json.MarshalIndent(map[string]any{
+		b, _ := json.Marshal(map[string]any{
 			"settings":         s.store.Redacted(),
 			"mode_instruction": modeInstruction(s.store.Get().Mode),
 			"cache":            s.cache.Stats(),
 			"stats":            s.hub.Stats(),
-		}, "", "  ")
+		})
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "application/json", Text: string(b)}},
 		}, nil
@@ -532,9 +533,10 @@ func (s *Server) runTool(
 		s.hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: s.cache.Stats()})
 	}
 	if err != nil {
-		s.finishToolErrorWithTiming(auditID, "error", deriveDecision(mode, "error", verdict), err.Error(), "", gateWaitMs, execMs, t0)
-		s.recordToolHistory(ctx, name, args, string(argsJSON), err.Error(), true, time.Since(t0).Milliseconds())
-		return errResult(err.Error()), nil, nil
+		te := classifyError(name, target, err)
+		s.finishToolErrorWithTiming(auditID, "error", deriveDecision(mode, "error", verdict), te.Message, te.Hint, gateWaitMs, execMs, t0)
+		s.recordToolHistory(ctx, name, args, string(argsJSON), te.Message, true, time.Since(t0).Milliseconds())
+		return errResultStructured(te), nil, nil
 	}
 	if s.redactor != nil {
 		out = s.redactor.Scrub(out)
@@ -677,9 +679,14 @@ func (s *Server) writeSysContext(out *strings.Builder, ctx context.Context, mc c
 	if s.sys == nil || !mc.IncludeTimestampAck {
 		return
 	}
-	out.WriteString(s.sys.NowHeader())
+	firstCall := s.markFirstSessionSys(ctx)
+	if firstCall {
+		out.WriteString(s.sys.NowHeader())
+	} else {
+		out.WriteString(s.sys.CompactNowHeader())
+	}
 	out.WriteByte('\n')
-	if mc.AutoInjectBootstrap && mc.IncludeSystemInfo && s.markFirstSessionSys(ctx) {
+	if firstCall && mc.AutoInjectBootstrap && mc.IncludeSystemInfo {
 		out.WriteString(s.sys.CompactSummary())
 		out.WriteByte('\n')
 	}
@@ -754,11 +761,22 @@ func (s *Server) enforceModeGate(
 	status, gErr := s.gate.CheckMode(ctx, config.Settings{Mode: mode, ApprovalTimeoutSec: approvalSec}, auditID, name, tgt, summary, prev, argsJSON, true)
 	if gErr != nil {
 		dec := "webui-denied"
+		code := ErrPermissionDenied
+		retryable := false
 		if status != "denied" {
 			dec = status
 		}
-		s.finishToolErrorWithTiming(auditID, status, dec, gErr.Error(), "Switch mode to YOLO in WebUI to run directly", time.Since(started).Milliseconds(), 0, started)
-		return "", errResult(gErr.Error())
+		if status == "blocked_readonly" {
+			code = ErrReadOnlyMode
+		} else if status == "timeout" {
+			code = ErrApprovalTimeout
+			retryable = true
+		}
+		hint := "Switch mode to YOLO in WebUI to run directly"
+		s.finishToolErrorWithTiming(auditID, status, dec, gErr.Error(), hint, time.Since(started).Milliseconds(), 0, started)
+		return "", errResultStructured(ToolError{
+			Code: code, Retryable: retryable, Tool: name, Target: target, Message: gErr.Error(), Hint: hint,
+		})
 	}
 	return status, nil
 }
@@ -787,7 +805,12 @@ func (s *Server) runSafetyHook(
 	})
 	if v.Action == safety.ActionBlock {
 		s.finishToolErrorWithTiming(auditID, "blocked_safety", "safety-blocked", v.Reason, v.Hint, 0, 0, started)
-		return v, errResult("blocked by safety hook (" + v.RuleID + "): " + v.Reason)
+		return v, errResultStructured(ToolError{
+			Code: ErrSafetyBlocked, Retryable: false, Tool: name, Target: target,
+			Message: "blocked by safety hook (" + v.RuleID + "): " + v.Reason,
+			Hint:    v.Hint,
+			Details: map[string]any{"rule_id": v.RuleID, "category": v.Category},
+		})
 	}
 	if v.Action == safety.ActionConfirm {
 		return v, s.confirmSafetyAction(ctx, mode, approvalSec, auditID, name, target, argsJSON, mutating, v, started)
@@ -959,13 +982,6 @@ func modeBanner(mode config.PermissionMode) string {
 
 func (s *Server) addToolMeta(name, desc, mode string) {
 	s.toolsList = append(s.toolsList, ToolDescriptor{Name: name, Description: desc, Mode: mode})
-}
-
-func errResult(msg string) *mcp.CallToolResult {
-	return &mcp.CallToolResult{
-		IsError: true,
-		Content: []mcp.Content{&mcp.TextContent{Text: "Error: " + msg}},
-	}
 }
 
 func boolPtr(v bool) *bool { return &v }

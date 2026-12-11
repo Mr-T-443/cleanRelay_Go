@@ -27,6 +27,7 @@ type WriteBatchItem struct {
 	End     int              `json:"end,omitempty" jsonschema:"1-based end line"`
 	Append  bool             `json:"append,omitempty" jsonschema:"Append content to end of file"`
 	DryRun  bool             `json:"dry_run,omitempty" jsonschema:"Preview unified diff without writing"`
+	Diff    bool             `json:"diff,omitempty" jsonschema:"Include unified diff in write response"`
 }
 
 // BatchStep describes one step in a dependency-aware batch(steps=[...]) call.
@@ -102,7 +103,11 @@ func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolR
 			fmt.Fprintf(&sb, "=== %s ===\n%s\n", r.path, r.out)
 		}
 		s.hub.Log(telemetry.LevelDebug, "CONC", "read batch done count=%d errs=%d (%dms)", len(in.Paths), errs, time.Since(t0).Milliseconds())
-		return sb.String(), anyHit, nil
+		body := formatBatchHeader("read", len(in.Paths), errs) + sb.String()
+		if errs == len(in.Paths) && errs > 0 {
+			return "", anyHit, fmt.Errorf("%s", body)
+		}
+		return body, anyHit, nil
 	})
 }
 
@@ -110,7 +115,7 @@ func (s *Server) handleWrite(ctx context.Context, in writeInput) (*mcp.CallToolR
 	if len(in.Files) == 0 {
 		p := fsops.WriteParams{
 			Path: in.Path, Content: in.Content, Old: in.Old, New: in.New,
-			Edits: in.Edits, Start: in.Start, End: in.End, Append: in.Append, DryRun: in.DryRun,
+			Edits: in.Edits, Start: in.Start, End: in.End, Append: in.Append, DryRun: in.DryRun, Diff: in.Diff,
 		}
 		return s.runTool(ctx, "write", in.Path, in, !in.DryRun,
 			func() (string, string, string, error) {
@@ -185,7 +190,7 @@ func (s *Server) execWriteBatch(ctx context.Context, target string, files []Writ
 		st := time.Now()
 		wp := fsops.WriteParams{
 			Path: f.Path, Content: f.Content, Old: f.Old, New: f.New,
-			Edits: f.Edits, Start: f.Start, End: f.End, Append: f.Append, DryRun: f.DryRun,
+			Edits: f.Edits, Start: f.Start, End: f.End, Append: f.Append, DryRun: f.DryRun, Diff: f.Diff,
 		}
 		if execx.IsRemoteTarget(target) {
 			out, err := s.writeRemoteFile(c, target, wp)
@@ -207,10 +212,11 @@ func (s *Server) execWriteBatch(ctx context.Context, target string, files []Writ
 		fmt.Fprintf(&sb, "[OK]  %s (%dms): %s\n", r.path, r.ms, r.out)
 	}
 	s.hub.Log(telemetry.LevelInfo, "CONC", "write batch done files=%d errs=%d (%dms)", len(files), errs, time.Since(t0).Milliseconds())
+	body := formatBatchHeader("write", len(files), errs) + sb.String()
 	if errs == len(files) && errs > 0 {
-		return "", false, fmt.Errorf("%s", sb.String())
+		return "", false, fmt.Errorf("%s", body)
 	}
-	return sb.String(), false, nil
+	return body, false, nil
 }
 
 func (s *Server) handleExec(ctx context.Context, in execInput) (*mcp.CallToolResult, any, error) {
@@ -293,7 +299,11 @@ func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, b
 		fmt.Fprintf(&sb, "=== $ %s [OK %dms] ===\n%s\n\n", r.cmd, r.ms, r.out)
 	}
 	s.hub.Log(telemetry.LevelInfo, "CONC", "exec batch done cmds=%d errs=%d (%dms)", len(in.Cmds), errs, time.Since(t0).Milliseconds())
-	return sb.String(), false, nil
+	body := formatBatchHeader("exec", len(in.Cmds), errs) + sb.String()
+	if errs == len(in.Cmds) && errs > 0 {
+		return "", false, fmt.Errorf("%s", body)
+	}
+	return body, false, nil
 }
 
 func (s *Server) handleBatch(ctx context.Context, in batchInput) (*mcp.CallToolResult, any, error) {
@@ -316,7 +326,11 @@ func (s *Server) handleBatch(ctx context.Context, in batchInput) (*mcp.CallToolR
 			return "", false, runErr
 		}
 		s.hub.Log(telemetry.LevelInfo, "CONC", "DAG batch done steps=%d (%dms)", len(steps), time.Since(t0).Milliseconds())
-		return formatBatchResults(results), false, nil
+		out, failed := formatBatchResults(results)
+		if failed == len(results) && failed > 0 {
+			return "", false, fmt.Errorf("%s", out)
+		}
+		return out, false, nil
 	})
 }
 
@@ -404,9 +418,13 @@ func unwrapCallResult(res *mcp.CallToolResult, _ any, err error) (string, error)
 	return tc.Text, nil
 }
 
-func formatBatchResults(results []scheduler.StepResult) string {
+func formatBatchResults(results []scheduler.StepResult) (string, int) {
 	var sb strings.Builder
+	failed := 0
 	for _, r := range results {
+		if r.Status != "ok" {
+			failed++
+		}
 		fmt.Fprintf(&sb, "=== [%s] %s (%dms) ===\n", strings.ToUpper(r.Status), r.ID, r.DurationMs)
 		if r.Error != "" {
 			fmt.Fprintf(&sb, "Error: %s\n", r.Error)
@@ -418,7 +436,7 @@ func formatBatchResults(results []scheduler.StepResult) string {
 			}
 		}
 	}
-	return sb.String()
+	return formatBatchHeader("batch", len(results), failed) + sb.String(), failed
 }
 
 func (s *Server) checkSafetyItem(ctx context.Context, tool, target string, mutating bool, args any) string {

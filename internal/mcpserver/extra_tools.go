@@ -143,11 +143,22 @@ func (s *Server) handleManageStatus() (string, error) {
 }
 
 func (s *Server) handleManageAck(idOrAll, note string) string {
+	type ackResp struct {
+		OK           bool   `json:"ok"`
+		Acknowledged int    `json:"acknowledged"`
+		Message      string `json:"message"`
+	}
 	if s.inbox == nil {
-		return "Live guidance inbox is not configured."
+		b, _ := json.Marshal(ackResp{OK: false, Message: "Live guidance inbox is not configured."})
+		return string(b)
 	}
 	n := s.inbox.Acknowledge(idOrAll, note)
-	return fmt.Sprintf("Acknowledged %d live guidance message(s).", n)
+	b, _ := json.Marshal(ackResp{
+		OK:           true,
+		Acknowledged: n,
+		Message:      fmt.Sprintf("Acknowledged %d live guidance message(s).", n),
+	})
+	return string(b)
 }
 
 func (s *Server) handleManageTransfer(ctx context.Context, op string, in manageInput) (*mcp.CallToolResult, any, error) {
@@ -202,17 +213,14 @@ func (s *Server) writeRemoteFile(ctx context.Context, target string, p fsops.Wri
 		return "", err
 	}
 	diff := fsops.UnifiedDiff("a/"+rp, "b/"+rp, oldText, newText)
-	if diff == "" {
-		diff = "(no changes)"
-	}
 	if p.DryRun {
-		return fmt.Sprintf("Dry run [%s] %s\n\n%s", target, rp, diff), nil
+		return fsops.FormatWriteAck(target, rp, newText, diff, true, true), nil
 	}
 	written, err := s.exec.RemoteWriteAtomic(ctx, target, rp, []byte(newText))
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Wrote [%s] %s (%d bytes)\n\n%s", target, written, len(newText), diff), nil
+	return fsops.FormatWriteAck(target, written, newText, diff, false, p.Diff), nil
 }
 
 func resolveToolTarget(target, profile, host string) string {

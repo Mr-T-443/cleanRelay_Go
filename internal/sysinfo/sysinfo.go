@@ -132,6 +132,15 @@ func (c *Collector) NowHeader() string {
 	return string(b)
 }
 
+// CompactNowHeader returns a shorter time-only header for repeat calls within a session.
+func (c *Collector) CompactNowHeader() string {
+	var buf [32]byte
+	b := append(buf[:0], "[HostTime: "...)
+	b = time.Now().AppendFormat(b, "15:04:05 MST")
+	b = append(b, ']')
+	return string(b)
+}
+
 func (c *Collector) Snapshot() Snapshot {
 	c.staticOnce.Do(func() {
 		c.staticInfo = collectStatic()

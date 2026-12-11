@@ -27,6 +27,87 @@ type WriteParams struct {
 	End     int        `json:"end,omitempty"`
 	Append  bool       `json:"append,omitempty"`
 	DryRun  bool       `json:"dry_run,omitempty"`
+	Diff    bool       `json:"diff,omitempty"`
+}
+
+// WriteAck is the compact structured JSON acknowledgement returned on file writes.
+type WriteAck struct {
+	OK      bool   `json:"ok"`
+	DryRun  bool   `json:"dry_run,omitempty"`
+	Target  string `json:"target,omitempty"`
+	Path    string `json:"path"`
+	Bytes   int    `json:"bytes"`
+	Lines   int    `json:"lines"`
+	Added   int    `json:"added"`
+	Removed int    `json:"removed"`
+}
+
+// EditMismatchError provides actionable recovery context when a snippet edit cannot match.
+type EditMismatchError struct {
+	EditIndex      int
+	Matches        int
+	NearestLine    int
+	TotalLines     int
+	NearestSnippet string
+}
+
+func (e *EditMismatchError) Error() string {
+	if e.Matches > 1 {
+		return fmt.Sprintf("edit[%d]: old matched %d times (add surrounding context or set replace_all=true)", e.EditIndex, e.Matches)
+	}
+	if e.NearestLine > 0 {
+		return fmt.Sprintf("edit[%d]: old snippet not found (nearest match near line %d/%d)", e.EditIndex, e.NearestLine, e.TotalLines)
+	}
+	return fmt.Sprintf("edit[%d]: old snippet not found (%d lines in file)", e.EditIndex, e.TotalLines)
+}
+
+// FormatWriteAck builds a compact JSON acknowledgement, appending unified diff only when requested or dry-run.
+func FormatWriteAck(target, rel, newText, diff string, dryRun, includeDiff bool) string {
+	added, removed := CountDiffDelta(diff)
+	ack := WriteAck{
+		OK:      true,
+		DryRun:  dryRun,
+		Target:  target,
+		Path:    rel,
+		Bytes:   len(newText),
+		Lines:   countTextLines(newText),
+		Added:   added,
+		Removed: removed,
+	}
+	b, _ := json.Marshal(ack)
+	if !dryRun && !includeDiff {
+		return string(b)
+	}
+	if diff == "" {
+		diff = "(no changes)"
+	}
+	return string(b) + "\n" + diff
+}
+
+// CountDiffDelta counts added (+) and removed (-) content lines in a unified diff.
+func CountDiffDelta(diff string) (added, removed int) {
+	for _, line := range strings.Split(diff, "\n") {
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] == '+' && !strings.HasPrefix(line, "+++") {
+			added++
+		} else if line[0] == '-' && !strings.HasPrefix(line, "---") {
+			removed++
+		}
+	}
+	return added, removed
+}
+
+func countTextLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	n := strings.Count(s, "\n")
+	if !strings.HasSuffix(s, "\n") {
+		n++
+	}
+	return n
 }
 
 type ManageParams struct {
@@ -80,11 +161,8 @@ func (s *Service) Write(p WriteParams) (string, error) {
 		return "", err
 	}
 	diff := UnifiedDiff("a/"+rel, "b/"+rel, oldText, newText)
-	if diff == "" {
-		diff = "(no changes)"
-	}
 	if p.DryRun {
-		return fmt.Sprintf("Dry run for %s\n\n%s", rel, diff), nil
+		return FormatWriteAck("", rel, newText, diff, true, true), nil
 	}
 	if err := os.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
 		return "", err
@@ -93,7 +171,7 @@ func (s *Service) Write(p WriteParams) (string, error) {
 		return "", err
 	}
 	s.cache.InvalidatePath(resolved)
-	return fmt.Sprintf("Wrote %s (%d bytes)\n\n%s", rel, len(newText), diff), nil
+	return FormatWriteAck("", rel, newText, diff, false, p.Diff), nil
 }
 
 func (s *Service) readExistingText(resolved string) (string, error) {
@@ -156,10 +234,10 @@ func applyEdits(text string, edits []TextEdit) (string, int, error) {
 		}
 		n := strings.Count(cur, e.Old)
 		if n == 0 {
-			return "", 0, fmt.Errorf("edit[%d]: old snippet not found", i)
+			return "", 0, buildEditMismatch(i, cur, e.Old, 0)
 		}
 		if !e.ReplaceAll && n > 1 {
-			return "", 0, fmt.Errorf("edit[%d]: old matched %d times (add context or set replace_all=true)", i, n)
+			return "", 0, buildEditMismatch(i, cur, e.Old, n)
 		}
 		if e.ReplaceAll {
 			cur = strings.ReplaceAll(cur, e.Old, e.New)
@@ -170,6 +248,73 @@ func applyEdits(text string, edits []TextEdit) (string, int, error) {
 		}
 	}
 	return cur, total, nil
+}
+
+func buildEditMismatch(idx int, cur, old string, matches int) error {
+	lines := splitRawLines(cur)
+	nearLine, snippet := findNearestLineWindow(lines, old)
+	return &EditMismatchError{
+		EditIndex:      idx,
+		Matches:        matches,
+		NearestLine:    nearLine,
+		TotalLines:     len(lines),
+		NearestSnippet: snippet,
+	}
+}
+
+func findNearestLineWindow(lines []string, old string) (int, string) {
+	needle := firstNonEmptyTrimmed(old)
+	if needle == "" || len(lines) == 0 {
+		return 0, ""
+	}
+	bestIdx, bestScore := -1, 0
+	lowerNeedle := strings.ToLower(needle)
+	for i, ln := range lines {
+		score := lineSimilarityScore(strings.TrimSpace(ln), needle, lowerNeedle)
+		if score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 || bestScore < 2 {
+		return 0, ""
+	}
+	lo := max(0, bestIdx-1)
+	hi := min(len(lines), bestIdx+3)
+	var sb strings.Builder
+	for i := lo; i < hi; i++ {
+		fmt.Fprintf(&sb, "%d: %s\n", i+1, lines[i])
+	}
+	return bestIdx + 1, strings.TrimRight(sb.String(), "\n")
+}
+
+func firstNonEmptyTrimmed(s string) string {
+	for _, ln := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func lineSimilarityScore(trimmedLine, needle, lowerNeedle string) int {
+	if trimmedLine == "" {
+		return 0
+	}
+	if trimmedLine == needle {
+		return 100
+	}
+	lowerLine := strings.ToLower(trimmedLine)
+	if strings.Contains(lowerLine, lowerNeedle) || strings.Contains(lowerNeedle, lowerLine) {
+		return 50
+	}
+	score := 0
+	for _, tok := range strings.Fields(lowerNeedle) {
+		if len(tok) >= 3 && strings.Contains(lowerLine, tok) {
+			score++
+		}
+	}
+	return score
 }
 
 func patchLineRange(oldText string, start, end int, newContent string) (string, error) {
@@ -307,9 +452,19 @@ func (s *Service) Manage(ctx context.Context, p ManageParams) (string, error) {
 
 func (s *Service) opPwd() string {
 	st := s.store.Get()
-	b, _ := json.Marshal(map[string]any{
-		"project": st.ProjectRoot, "mode": st.Mode,
-		"folder_jail": st.FolderJail, "rules": s.DetectInstructionFiles(),
+	type pwdResp struct {
+		OK         bool     `json:"ok"`
+		Project    string   `json:"project"`
+		Mode       string   `json:"mode"`
+		FolderJail bool     `json:"folder_jail"`
+		Rules      []string `json:"rules,omitempty"`
+	}
+	b, _ := json.Marshal(pwdResp{
+		OK:         true,
+		Project:    st.ProjectRoot,
+		Mode:       string(st.Mode),
+		FolderJail: st.FolderJail,
+		Rules:      s.DetectInstructionFiles(),
 	})
 	return string(b)
 }
