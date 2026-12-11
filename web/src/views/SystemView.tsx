@@ -1,4 +1,5 @@
 import { Activity, Cpu, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
+import { CacheManagerPanel } from '../components/CacheManagerPanel';
 import { apiRequest, formatBytes, formatCount, formatDuration, formatRate } from '../lib/api';
 import type { DashboardState } from '../types/api';
 
@@ -311,6 +312,8 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
           )}
         </section>
       </div>
+
+      <CacheManagerPanel state={state} onNotify={onNotify} />
 
       <section
         className="rounded-xl border p-4"

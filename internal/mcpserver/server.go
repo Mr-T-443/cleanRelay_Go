@@ -430,8 +430,7 @@ func (s *Server) registerTools() {
 func (s *Server) handleSearch(ctx context.Context, in searchInput) (*mcp.CallToolResult, any, error) {
 	return s.runTool(ctx, "search", in.Query, in, false, nil, func() (string, bool, error) {
 		if execx.IsRemoteTarget(in.Target) {
-			out, err := s.exec.RemoteSearch(ctx, in.Target, in.Query, in.Path, in.Glob, in.Regex, in.CaseSensitive, in.NamesOnly, in.Context, in.MaxResults)
-			return out, false, err
+			return s.remoteSearchCached(ctx, in)
 		}
 		p := fsops.SearchParams{
 			Query: in.Query, Path: in.Path, Glob: in.Glob, Regex: in.Regex,
@@ -474,6 +473,9 @@ func (s *Server) handleManage(ctx context.Context, in manageInput) (*mcp.CallToo
 		func() (string, bool, error) {
 			if execx.IsRemoteTarget(in.Target) {
 				out, err := s.exec.RemoteManage(ctx, in.Target, op, in.Path, in.Dest, in.Recursive, in.Overwrite, in.Args)
+				if err == nil && mut {
+					s.cache.InvalidateTarget(in.Target)
+				}
 				return out, false, err
 			}
 			if mut {

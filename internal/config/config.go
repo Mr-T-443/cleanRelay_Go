@@ -45,6 +45,15 @@ const (
 	tokenRandomBytes           = 24
 )
 
+// IndexedPath configures one local or remote root indexed and/or watched by WorkspaceCache.
+type IndexedPath struct {
+	Path         string   `json:"path"`
+	Enabled      bool     `json:"enabled"`
+	Watch        bool     `json:"watch"`
+	ExcludeGlobs []string `json:"exclude_globs,omitempty"`
+	MaxDepth     int      `json:"max_depth,omitempty"`
+}
+
 // HistoryConfig controls persistent SQLite WAL + FTS5 execution history.
 type HistoryConfig struct {
 	Enabled             bool   `json:"enabled"`
@@ -87,6 +96,7 @@ type Settings struct {
 	ExtraAllowedHosts      []string          `json:"extra_allowed_hosts,omitempty"`
 	RedactionPatterns      []string          `json:"redaction_patterns,omitempty"`
 	CacheMB                int               `json:"cache_mb"`
+	IndexedPaths           []IndexedPath     `json:"indexed_paths,omitempty"`
 	MaxConcurrency         int               `json:"max_concurrency"`
 	MaxFileSizeBytes       int64             `json:"max_file_size_bytes"`
 	MaxOutputChars         int               `json:"max_output_chars"`

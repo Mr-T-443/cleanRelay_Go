@@ -255,6 +255,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	store.SetOnChange(func(_ config.Settings) {
 		redactor.Update(store.Secrets())
 		if uiSrv != nil {
+			uiSrv.SyncCacheTargets(false)
 			uiSrv.BroadcastSettings()
 		} else {
 			hub.Broadcast(telemetry.Event{Type: "state", Data: map[string]bool{"ok": true}})
@@ -298,6 +299,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	uiSrv.SetStdio(f.stdio)
 	uiSrv.SetPprof(f.pprof)
 	uiSrv.SetAccess(access)
+	uiSrv.SyncCacheTargets(true)
 
 	httpSrv := &http.Server{Handler: uiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -488,12 +488,23 @@ func buildINIProfile(name string, kv map[string]string) (SSHProfile, error) {
 	if err := parseINIOptionalInt(kv["connect_timeout_sec"], &timeoutSec); err != nil {
 		return SSHProfile{}, fmt.Errorf("ssh.%s.connect_timeout_sec: %w", name, err)
 	}
-	var insecure, allowSudo bool
+	var insecure, allowSudo, cacheEnabled bool
 	if err := parseINIOptionalBool(kv["insecure_host_key"], &insecure); err != nil {
 		return SSHProfile{}, fmt.Errorf("ssh.%s.insecure_host_key: %w", name, err)
 	}
 	if err := parseINIOptionalBool(kv["allow_sudo"], &allowSudo); err != nil {
 		return SSHProfile{}, fmt.Errorf("ssh.%s.allow_sudo: %w", name, err)
+	}
+	if err := parseINIOptionalBool(kv["cache_enabled"], &cacheEnabled); err != nil {
+		return SSHProfile{}, fmt.Errorf("ssh.%s.cache_enabled: %w", name, err)
+	}
+	cacheTTL := 0
+	if err := parseINIOptionalInt(kv["cache_ttl_sec"], &cacheTTL); err != nil {
+		return SSHProfile{}, fmt.Errorf("ssh.%s.cache_ttl_sec: %w", name, err)
+	}
+	var idxPaths []IndexedPath
+	for _, rp := range splitCSV(kv["indexed_paths"]) {
+		idxPaths = append(idxPaths, IndexedPath{Path: rp, Enabled: true})
 	}
 	return validateProfileInput(SSHProfile{
 		Name:              name,
@@ -509,6 +520,10 @@ func buildINIProfile(name string, kv map[string]string) (SSHProfile, error) {
 		ConnectTimeoutSec: timeoutSec,
 		InsecureHostKey:   insecure,
 		Description:       kv["description"],
+		CacheEnabled:      cacheEnabled,
+		CacheTTLSec:       cacheTTL,
+		IndexedPaths:      idxPaths,
+		ExcludeGlobs:      splitCSV(kv["exclude_globs"]),
 	})
 }
 
@@ -546,8 +561,8 @@ func (s *Store) DumpINI() string {
 	fmt.Fprintf(&sb, "[safety]\nenabled = %v\nblock_destructive = %v\nblock_system_paths = %v\nblock_credentials = %v\nescalate_high_risk = %v\nstrict_git = %v\n",
 		st.Safety.Enabled, st.Safety.BlockDestructive, st.Safety.BlockSystemPaths, st.Safety.BlockCredentials, st.Safety.EscalateHighRisk, st.Safety.StrictGit)
 	for _, p := range st.SSHProfiles {
-		fmt.Fprintf(&sb, "\n[ssh.%s]\nhost = %s\nport = %d\nuser = %s\nkey_path = %s\ndefault_cwd = %s\nallow_sudo = %v\ninsecure_host_key = %v\ndescription = %s\n",
-			p.Name, p.Host, p.Port, p.User, p.KeyPath, p.DefaultCWD, p.AllowSudo, p.InsecureHostKey, p.Description)
+		fmt.Fprintf(&sb, "\n[ssh.%s]\nhost = %s\nport = %d\nuser = %s\nkey_path = %s\ndefault_cwd = %s\nallow_sudo = %v\ninsecure_host_key = %v\ncache_enabled = %v\ncache_ttl_sec = %d\ndescription = %s\n",
+			p.Name, p.Host, p.Port, p.User, p.KeyPath, p.DefaultCWD, p.AllowSudo, p.InsecureHostKey, p.CacheEnabled, p.CacheTTLSec, p.Description)
 	}
 	return sb.String()
 }

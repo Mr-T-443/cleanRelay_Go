@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
@@ -185,7 +186,11 @@ func (s *Server) execManageTransfer(ctx context.Context, op string, in manageInp
 		if err != nil {
 			return "", err
 		}
-		return s.exec.TransferToRemote(ctx, in.Target, localPath, in.Dest)
+		out, err := s.exec.TransferToRemote(ctx, in.Target, localPath, in.Dest)
+		if err == nil {
+			s.cache.InvalidateTarget(in.Target)
+		}
+		return out, err
 	}
 	localDest, _, err := s.store.ResolvePath(in.Dest)
 	if err != nil {
@@ -220,7 +225,58 @@ func (s *Server) writeRemoteFile(ctx context.Context, target string, p fsops.Wri
 	if err != nil {
 		return "", err
 	}
+	s.cache.InvalidateTarget(target)
 	return fsops.FormatWriteAck(target, written, newText, diff, false, p.Diff), nil
+}
+
+func (s *Server) remoteCacheTTL(target string) (time.Duration, bool) {
+	prof, ok := s.store.LookupSSHProfile(target)
+	if !ok || !prof.CacheEnabled {
+		return 0, false
+	}
+	ttl := prof.CacheTTLSec
+	if ttl <= 0 {
+		ttl = 60
+	}
+	return time.Duration(ttl) * time.Second, true
+}
+
+func (s *Server) remoteReadCached(ctx context.Context, target, path string, start, end int, num, tree bool, depth int, info, refresh bool) (string, bool, error) {
+	ttl, enabled := s.remoteCacheTTL(target)
+	key := fmt.Sprintf("read:%s:%d:%d:%v:%v:%d:%v", path, start, end, num, tree, depth, info)
+	if enabled {
+		if val, hit := s.cache.GetRemote(target, key, refresh); hit {
+			return val, true, nil
+		}
+	}
+	out, err := s.exec.RemoteRead(ctx, target, path, start, end, num, tree, depth, info)
+	if err == nil && enabled {
+		s.cache.PutRemote(target, key, out, ttl)
+	}
+	return out, false, err
+}
+
+func (s *Server) remoteSearchCached(ctx context.Context, in searchInput) (string, bool, error) {
+	ttl, enabled := s.remoteCacheTTL(in.Target)
+	key := fmt.Sprintf("search:%s:%s:%s:%v:%v:%v:%d:%d", in.Query, in.Path, in.Glob, in.Regex, in.CaseSensitive, in.NamesOnly, in.Context, in.MaxResults)
+	if enabled {
+		if val, hit := s.cache.GetRemote(in.Target, key, in.Refresh); hit {
+			return val, true, nil
+		}
+	}
+	out, err := s.exec.RemoteSearch(ctx, in.Target, in.Query, in.Path, in.Glob, in.Regex, in.CaseSensitive, in.NamesOnly, in.Context, in.MaxResults)
+	if err == nil && enabled {
+		s.cache.PutRemote(in.Target, key, out, ttl)
+	}
+	return out, false, err
+}
+
+func (s *Server) invalidateForTarget(target string) {
+	if execx.IsRemoteTarget(target) {
+		s.cache.InvalidateTarget(target)
+		return
+	}
+	s.cache.InvalidateIndexes()
 }
 
 func resolveToolTarget(target, profile, host string) string {

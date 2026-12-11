@@ -10,6 +10,14 @@ export interface SafetyPolicy {
   strict_git: boolean;
 }
 
+export interface IndexedPath {
+  path: string;
+  enabled: boolean;
+  watch: boolean;
+  exclude_globs?: string[];
+  max_depth?: number;
+}
+
 export interface SSHProfile {
   name: string;
   host: string;
@@ -26,6 +34,10 @@ export interface SSHProfile {
   connect_timeout_sec?: number;
   insecure_host_key?: boolean;
   description?: string;
+  cache_enabled?: boolean;
+  cache_ttl_sec?: number;
+  indexed_paths?: IndexedPath[];
+  exclude_globs?: string[];
 }
 
 export interface SSHTestResult {
@@ -50,6 +62,7 @@ export interface Settings {
   allow_sudo?: boolean;
   sudo_command?: string;
   cache_mb: number;
+  indexed_paths?: IndexedPath[];
   max_concurrency: number;
   max_file_size_bytes: number;
   max_output_chars: number;
@@ -222,6 +235,34 @@ export interface HotFile {
   bytes: number;
 }
 
+export interface RootCacheStatus {
+  path: string;
+  enabled: boolean;
+  watch: boolean;
+  status: string;
+  files: number;
+  exclude_globs?: string[];
+  max_depth?: number;
+  error?: string;
+}
+
+export interface TargetCacheMetrics {
+  target: string;
+  mode: string;
+  enabled: boolean;
+  ttl_sec?: number;
+  files: number;
+  indexed_files: number;
+  bytes_used: number;
+  hits: number;
+  misses: number;
+  hit_rate: number;
+  watched_dirs?: number;
+  watch_truncated?: boolean;
+  last_indexed_at?: string;
+  roots?: RootCacheStatus[];
+}
+
 export interface CacheMetrics {
   files: number;
   dirs: number;
@@ -244,6 +285,7 @@ export interface CacheMetrics {
   avg_miss_us: number;
   watcher_active: boolean;
   hot_files: HotFile[];
+  targets?: TargetCacheMetrics[];
 }
 
 export interface ClientRecord {

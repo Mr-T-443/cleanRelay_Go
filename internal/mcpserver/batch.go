@@ -52,8 +52,7 @@ func (s *Server) handleRead(ctx context.Context, in readInput) (*mcp.CallToolRes
 		return s.runTool(ctx, "read", in.Path, in, false, nil, func() (string, bool, error) {
 			if execx.IsRemoteTarget(in.Target) {
 				num := in.Numbered == nil || *in.Numbered
-				out, err := s.exec.RemoteRead(ctx, in.Target, in.Path, in.Start, in.End, num, in.Tree, in.Depth, in.Info)
-				return out, false, err
+				return s.remoteReadCached(ctx, in.Target, in.Path, in.Start, in.End, num, in.Tree, in.Depth, in.Info, in.Refresh)
 			}
 			return s.fs.Read(ctx, p)
 		})
@@ -83,8 +82,8 @@ func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolR
 			}
 			if execx.IsRemoteTarget(in.Target) {
 				num := in.Numbered == nil || *in.Numbered
-				out, err := s.exec.RemoteRead(c, in.Target, p, in.Start, in.End, num, in.Tree, in.Depth, in.Info)
-				return itemRes{path: p, out: out, err: err}
+				out, hit, err := s.remoteReadCached(c, in.Target, p, in.Start, in.End, num, in.Tree, in.Depth, in.Info, in.Refresh)
+				return itemRes{path: p, out: out, hit: hit, err: err}
 			}
 			out, hit, err := s.fs.Read(c, rp)
 			return itemRes{path: p, out: out, hit: hit, err: err}
@@ -247,7 +246,7 @@ func (s *Server) runSingleExec(ctx context.Context, in execInput) (*mcp.CallTool
 		func() (string, bool, error) {
 			out, err := s.exec.Execute(ctx, p, s.store.ProjectRoot())
 			if err == nil && mut {
-				s.cache.InvalidateIndexes()
+				s.invalidateForTarget(resolveToolTarget(p.Target, p.Profile, p.Host))
 			}
 			return out, false, err
 		})
@@ -289,7 +288,7 @@ func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, b
 		}, projRoot)
 		return cmdRes{cmd: cmd, out: out, err: err, ms: time.Since(st).Milliseconds()}
 	})
-	s.cache.InvalidateIndexes()
+	s.invalidateForTarget(resolveToolTarget(in.Target, in.Profile, in.Host))
 	var sb strings.Builder
 	errs := 0
 	for _, r := range res {

@@ -35,8 +35,12 @@ type SSHProfile struct {
 	Tags              string `json:"tags,omitempty"`
 	AllowSudo         bool   `json:"allow_sudo,omitempty"`
 	ConnectTimeoutSec int    `json:"connect_timeout_sec,omitempty"`
-	InsecureHostKey   bool   `json:"insecure_host_key,omitempty"`
-	Description       string `json:"description,omitempty"`
+	InsecureHostKey   bool          `json:"insecure_host_key,omitempty"`
+	Description       string        `json:"description,omitempty"`
+	CacheEnabled      bool          `json:"cache_enabled,omitempty"`
+	CacheTTLSec       int           `json:"cache_ttl_sec,omitempty"`
+	IndexedPaths      []IndexedPath `json:"indexed_paths,omitempty"`
+	ExcludeGlobs      []string      `json:"exclude_globs,omitempty"`
 }
 
 // SSHProfileUpdate carries profile mutations while allowing selective secret clearing.
@@ -44,6 +48,122 @@ type SSHProfileUpdate struct {
 	SSHProfile
 	ClearPassphrase bool `json:"clear_passphrase,omitempty"`
 	ClearPassword   bool `json:"clear_password,omitempty"`
+}
+
+// EffectiveLocalIndexedPaths returns configured local indexed paths, defaulting to ProjectRoot.
+func (s *Store) EffectiveLocalIndexedPaths() []IndexedPath {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.settings.IndexedPaths) > 0 {
+		return slices.Clone(s.settings.IndexedPaths)
+	}
+	if s.settings.ProjectRoot == "" {
+		return nil
+	}
+	return []IndexedPath{{Path: s.settings.ProjectRoot, Enabled: true, Watch: true}}
+}
+
+// SetIndexedPaths validates and persists local indexed/watched cache paths.
+func (s *Store) SetIndexedPaths(paths []IndexedPath) error {
+	norm := make([]IndexedPath, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	s.mu.RLock()
+	root := s.settings.ProjectRoot
+	jail := s.settings.FolderJail
+	s.mu.RUnlock()
+	for _, p := range paths {
+		clean, err := normalizeLocalIndexedPath(p, root, jail)
+		if err != nil {
+			return err
+		}
+		if clean.Path == "" || seen[clean.Path] {
+			continue
+		}
+		seen[clean.Path] = true
+		norm = append(norm, clean)
+	}
+	s.mu.Lock()
+	s.settings.IndexedPaths = norm
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	s.persistAndNotify(snap)
+	return nil
+}
+
+func normalizeLocalIndexedPath(p IndexedPath, root string, jail bool) (IndexedPath, error) {
+	raw := strings.TrimSpace(p.Path)
+	if raw == "" {
+		return IndexedPath{}, nil
+	}
+	expanded := expandHome(raw)
+	if !filepath.IsAbs(expanded) && root != "" {
+		expanded = filepath.Join(root, expanded)
+	}
+	clean := filepath.Clean(expanded)
+	if jail && root != "" && !isSubpath(root, clean) {
+		return IndexedPath{}, fmt.Errorf("indexed path %q escapes project jail %q", raw, root)
+	}
+	p.Path = clean
+	if p.MaxDepth < 0 {
+		p.MaxDepth = 0
+	}
+	return p, nil
+}
+
+func isSubpath(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+}
+
+// UpdateSSHProfileCache updates opt-in TTL caching and indexed paths for a saved SSH profile.
+func (s *Store) UpdateSSHProfileCache(name string, enabled *bool, ttlSec *int, paths []IndexedPath, excludes []string) (SSHProfile, error) {
+	want := strings.TrimSpace(name)
+	s.mu.Lock()
+	idx := -1
+	for i, p := range s.settings.SSHProfiles {
+		if strings.EqualFold(p.Name, want) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return SSHProfile{}, fmt.Errorf("SSH profile %q not found", want)
+	}
+	prof := s.settings.SSHProfiles[idx]
+	applySSHCacheUpdate(&prof, enabled, ttlSec, paths, excludes)
+	s.settings.SSHProfiles[idx] = prof
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	s.persistAndNotify(snap)
+	return redactProfiles([]SSHProfile{prof})[0], nil
+}
+
+func applySSHCacheUpdate(prof *SSHProfile, enabled *bool, ttlSec *int, paths []IndexedPath, excludes []string) {
+	if enabled != nil {
+		prof.CacheEnabled = *enabled
+	}
+	if ttlSec != nil {
+		prof.CacheTTLSec = max(5, min(*ttlSec, 3600))
+	} else if prof.CacheEnabled && prof.CacheTTLSec <= 0 {
+		prof.CacheTTLSec = 60
+	}
+	if paths != nil {
+		norm := make([]IndexedPath, 0, len(paths))
+		for _, p := range paths {
+			p.Path = strings.TrimSpace(p.Path)
+			if p.Path != "" {
+				norm = append(norm, p)
+			}
+		}
+		prof.IndexedPaths = norm
+	}
+	if excludes != nil {
+		prof.ExcludeGlobs = excludes
+	}
 }
 
 // LookupSSHProfile returns a saved SSH profile by case-insensitive name.

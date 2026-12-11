@@ -281,6 +281,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tunnel/restart", s.handleRestartTunnel)
 	mux.HandleFunc("POST /api/cache/refresh", s.handleRefreshCache)
 	mux.HandleFunc("POST /api/cache/clear", s.handleClearCache)
+	mux.HandleFunc("GET /api/cache/targets", s.handleCacheTargets)
+	mux.HandleFunc("POST /api/cache/target/config", s.handleCacheTargetConfig)
+	mux.HandleFunc("POST /api/cache/target/refresh", s.handleCacheTargetRefresh)
+	mux.HandleFunc("POST /api/cache/target/clear", s.handleCacheTargetClear)
+	mux.HandleFunc("POST /api/cache/pick-path", s.handlePickCachePath)
 	mux.HandleFunc("POST /api/approvals/{id}", s.handleApproval)
 	mux.HandleFunc("DELETE /api/approvals/rules/{id}", s.handleDeleteApprovalRule)
 	mux.HandleFunc("POST /api/approvals/rules/clear", s.handleClearApprovalRules)
@@ -900,7 +905,8 @@ func (s *Server) handleRestartTunnel(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleRefreshCache(w http.ResponseWriter, _ *http.Request) {
-	s.cache.RefreshAll(s.store.ProjectRoot(), true)
+	s.SyncCacheTargets(false)
+	s.cache.RefreshLocalRoots(toWatchRoots(s.store.EffectiveLocalIndexedPaths()), true)
 	m := s.cache.Stats()
 	s.hub.Log(telemetry.LevelInfo, "CACH", "Manual cache refresh (%d files, %d KB)", m.FilesCached, m.BytesUsed/1024)
 	s.hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: m})
@@ -908,7 +914,7 @@ func (s *Server) handleRefreshCache(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleClearCache(w http.ResponseWriter, _ *http.Request) {
-	s.cache.RefreshAll("", false)
+	s.cache.RefreshLocalRoots(toWatchRoots(s.store.EffectiveLocalIndexedPaths()), false)
 	m := s.cache.Stats()
 	s.hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: m})
 	writeJSON(w, http.StatusOK, map[string]any{"cache": m})

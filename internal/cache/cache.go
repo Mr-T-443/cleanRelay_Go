@@ -75,8 +75,9 @@ type Metrics struct {
 	ManualRefreshes   int64     `json:"manual_refreshes"`
 	AvgHitUs          int64     `json:"avg_hit_us"`
 	AvgMissUs         int64     `json:"avg_miss_us"`
-	WatcherActive     bool      `json:"watcher_active"`
-	HotFiles          []HotFile `json:"hot_files"`
+	WatcherActive     bool                 `json:"watcher_active"`
+	HotFiles          []HotFile            `json:"hot_files"`
+	Targets           []TargetCacheMetrics `json:"targets,omitempty"`
 }
 
 type fileNode struct {
@@ -116,10 +117,14 @@ type WorkspaceCache struct {
 
 	watcher        *fsnotify.Watcher
 	watchRoot      string
+	watchRoots     []WatchRoot
 	watchedDirs    int
 	watchTruncated bool
 	stopCh         chan struct{}
 	onAutoRefresh  func(count int)
+
+	localRootStats map[string]*rootIndexState
+	remoteTargets  map[string]*remoteTargetState
 }
 
 func New(cacheMB int, onAutoRefresh func(int)) *WorkspaceCache {
@@ -127,12 +132,14 @@ func New(cacheMB int, onAutoRefresh func(int)) *WorkspaceCache {
 		cacheMB = 64
 	}
 	return &WorkspaceCache{
-		capBytes:      int64(cacheMB) * 1024 * 1024,
-		lru:           list.New(),
-		files:         make(map[string]*list.Element),
-		dirs:          make(map[string]dirEntry),
-		trees:         make(map[string]treeEntry),
-		onAutoRefresh: onAutoRefresh,
+		capBytes:       int64(cacheMB) * 1024 * 1024,
+		lru:            list.New(),
+		files:          make(map[string]*list.Element),
+		dirs:           make(map[string]dirEntry),
+		trees:          make(map[string]treeEntry),
+		localRootStats: make(map[string]*rootIndexState),
+		remoteTargets:  make(map[string]*remoteTargetState),
+		onAutoRefresh:  onAutoRefresh,
 	}
 }
 
@@ -679,6 +686,7 @@ func (c *WorkspaceCache) Stats() Metrics {
 		AvgMissUs:         avgMiss,
 		WatcherActive:     c.watcher != nil,
 		HotFiles:          c.topHotLocked(8),
+		Targets:           c.targetMetricsLocked(),
 	}
 }
 
