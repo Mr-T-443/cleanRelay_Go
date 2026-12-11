@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"cleanrelay/internal/config"
-
-	_ "modernc.org/sqlite"
 )
 
 const (
@@ -108,7 +106,7 @@ type Store struct {
 
 // Open initializes the SQLite database at cfg.DBPath (or <homeDir>/history.db).
 func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string) (*Store, error) {
-	if !cfg.Enabled {
+	if !cfg.Enabled || !sqliteAvailable {
 		return nil, nil
 	}
 	dbPath := strings.TrimSpace(cfg.DBPath)

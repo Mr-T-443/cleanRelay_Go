@@ -57,6 +57,7 @@ type Snapshot struct {
 type Queue struct {
 	mu       sync.RWMutex
 	seq      atomic.Uint64
+	version  atomic.Uint64
 	active   atomic.Int64 // pending + delivered count for lock-free hot-path check
 	msgs     []Message
 	onChange func()
@@ -77,6 +78,14 @@ func (q *Queue) SetRedactor(fn func(string) string) {
 	q.mu.Lock()
 	q.scrubFn = fn
 	q.mu.Unlock()
+}
+
+// Version returns a monotonic counter bumped on every queue state change.
+func (q *Queue) Version() uint64 {
+	if q == nil {
+		return 0
+	}
+	return q.version.Load()
 }
 
 // HasActive reports whether any pending or delivered messages require MCP lifecycle processing.
@@ -354,6 +363,7 @@ func (q *Queue) recountActiveLocked() {
 }
 
 func (q *Queue) notify() {
+	q.version.Add(1)
 	if q.onChange != nil {
 		q.onChange()
 	}

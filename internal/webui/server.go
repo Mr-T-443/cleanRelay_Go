@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
@@ -71,6 +72,24 @@ type Server struct {
 	lanNetsMu  sync.Mutex
 	lanNetsExp time.Time
 	lanNets    []*net.IPNet
+
+	uiVer        atomic.Uint64
+	stateCacheMu sync.Mutex
+	stateKey     stateCacheKey
+	stateAt      time.Time
+	stateBody    []byte
+}
+
+const stateCacheTTL = 250 * time.Millisecond
+
+type stateCacheKey struct {
+	hubVer      uint64
+	storeVer    uint64
+	inboxVer    uint64
+	uiVer       uint64
+	histEntries int64
+	tunnelStat  string
+	tunnelURL   string
 }
 
 // SetRedactor attaches the shared secret redactor synced on token rotation.
@@ -281,6 +300,9 @@ func (s *Server) Handler() http.Handler {
 		if !s.authorizeRequest(w, r, pathToken) {
 			return
 		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && strings.HasPrefix(r.URL.Path, "/api/") {
+			s.uiVer.Add(1)
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -484,6 +506,50 @@ func (s *Server) connectionModes() connectionModesResponse {
 
 func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 	tun := s.tunnel.State()
+	var histStats history.Stats
+	if s.history != nil {
+		histStats = s.history.Stats()
+	}
+	key := stateCacheKey{
+		hubVer:      s.hub.Version(),
+		storeVer:    s.store.Version(),
+		inboxVer:    s.inbox.Version(),
+		uiVer:       s.uiVer.Load(),
+		histEntries: histStats.TotalEntries,
+		tunnelStat:  tun.Status,
+		tunnelURL:   tun.PublicURL,
+	}
+	if cached := s.getCachedState(key); cached != nil {
+		writeRawJSON(w, http.StatusOK, cached)
+		return
+	}
+	b, err := json.Marshal(s.buildStateResponse(tun, histStats))
+	if err != nil {
+		http.Error(w, `{"error":"encode failed"}`, http.StatusInternalServerError)
+		return
+	}
+	s.putCachedState(key, b)
+	writeRawJSON(w, http.StatusOK, b)
+}
+
+func (s *Server) getCachedState(key stateCacheKey) []byte {
+	s.stateCacheMu.Lock()
+	defer s.stateCacheMu.Unlock()
+	if s.stateBody != nil && s.stateKey == key && time.Since(s.stateAt) < stateCacheTTL {
+		return s.stateBody
+	}
+	return nil
+}
+
+func (s *Server) putCachedState(key stateCacheKey, body []byte) {
+	s.stateCacheMu.Lock()
+	s.stateKey = key
+	s.stateAt = time.Now()
+	s.stateBody = body
+	s.stateCacheMu.Unlock()
+}
+
+func (s *Server) buildStateResponse(tun tunnel.State, histStats history.Stats) stateResponse {
 	mcpURL := ""
 	if s.publicURL != "" {
 		mcpURL = fmt.Sprintf("%s/mcp/%s", s.publicURL, s.store.Token())
@@ -499,15 +565,11 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 		rtSnap.Goroutines, hostSnap.NetRxKBps, hostSnap.NetTxKBps,
 		statsSnap.TotalCalls, statsSnap.TotalErrors, statsSnap.AvgLatencyMs,
 	)
-	var histStats history.Stats
-	if s.history != nil {
-		histStats = s.history.Stats()
-	}
 	inboxSnap := inbox.Snapshot{Messages: []inbox.Message{}}
 	if s.inbox != nil {
 		inboxSnap = s.inbox.Snapshot()
 	}
-	writeJSON(w, http.StatusOK, stateResponse{
+	return stateResponse{
 		Version:           mcpserver.ServerVersion,
 		Settings:          s.store.Redacted(),
 		ConnectionModes:   s.connectionModes(),
@@ -532,7 +594,15 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 		Audit:             s.hub.ListAudit(),
 		SafetyEvents:      s.hub.ListSafety(),
 		Logs:              s.hub.ListLogs(),
-	})
+	}
+}
+
+func writeRawJSON(w http.ResponseWriter, code int, b []byte) {
+	h := w.Header()
+	h["Content-Type"] = hdrJSONContent
+	h["Content-Length"] = []string{strconv.Itoa(len(b))}
+	w.WriteHeader(code)
+	_, _ = w.Write(b)
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -947,18 +1017,33 @@ func pickNativeFolder(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-var hdrJSONContent = []string{"application/json"}
+var (
+	hdrJSONContent = []string{"application/json"}
+	jsonBufPool    = sync.Pool{
+		New: func() any { return bytes.NewBuffer(make([]byte, 0, 8192)) },
+	}
+)
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
-	b, err := json.Marshal(v)
-	if err != nil {
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		if buf.Cap() <= 1024*1024 {
+			jsonBufPool.Put(buf)
+		}
 		http.Error(w, `{"error":"encode failed"}`, http.StatusInternalServerError)
 		return
 	}
+	b := buf.Bytes()
 	h := w.Header()
 	h["Content-Type"] = hdrJSONContent
-	h.Set("Content-Length", strconv.Itoa(len(b)))
+	h["Content-Length"] = []string{strconv.Itoa(len(b))}
 	w.WriteHeader(code)
 	_, _ = w.Write(b)
+	if buf.Cap() <= 1024*1024 {
+		jsonBufPool.Put(buf)
+	}
 }
 

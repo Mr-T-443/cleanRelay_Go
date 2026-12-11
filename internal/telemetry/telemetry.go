@@ -135,6 +135,7 @@ type Hub struct {
 	logFile     *os.File
 	startedAt   time.Time
 	seq         atomic.Uint64
+	version     atomic.Uint64
 	subSeq      atomic.Uint64
 	subCount    atomic.Int64
 	subs        map[uint64]chan Event
@@ -221,6 +222,9 @@ func (h *Hub) scrub(s string) string {
 	return fn(s)
 }
 
+// Version returns a monotonically increasing revision bumped on hub state changes.
+func (h *Hub) Version() uint64 { return h.version.Load() }
+
 func (h *Hub) SetLevel(s string) {
 	h.level.Store(int32(parseLevel(s)))
 }
@@ -287,6 +291,7 @@ func (h *Hub) Log(lvl Level, component, format string, args ...any) {
 	h.pushLogLocked(entry)
 	h.writeSinkLocked(entry)
 	h.mu.Unlock()
+	h.version.Add(1)
 
 	if h.subCount.Load() > 0 {
 		h.Broadcast(Event{Type: "log_added", Data: entry})
@@ -359,6 +364,7 @@ func (h *Hub) RecordClient(id, name, version, protocol, transport, remote string
 	rec.LastSeen = now
 	rec.Requests++
 	h.mu.Unlock()
+	h.version.Add(1)
 	if h.subCount.Load() > 0 {
 		h.Broadcast(Event{Type: "clients_changed", Data: h.ListClients()})
 	}
@@ -411,6 +417,7 @@ func (h *Hub) StartAudit(entry AuditEntry) string {
 		h.auditHead = (h.auditHead + 1) % maxAuditEntries
 	}
 	h.mu.Unlock()
+	h.version.Add(1)
 
 	if int32(LevelInfo) >= h.level.Load() {
 		h.Log(LevelInfo, "TOOL", "--> %-7s mode=%s target=%s ssh=%s args=%s",
@@ -440,6 +447,7 @@ func (h *Hub) UpdateAudit(id string, mutate func(*AuditEntry)) {
 		h.recordCumulativeUsage(updated)
 	}
 	h.mu.Unlock()
+	h.version.Add(1)
 
 	if prev != updated.Status {
 		h.bumpStatusCounters(updated.Status)
@@ -458,6 +466,7 @@ func (h *Hub) ClearAudit() {
 	h.auditCount = 0
 	clear(h.auditIdx)
 	h.mu.Unlock()
+	h.version.Add(1)
 	if h.subCount.Load() > 0 {
 		h.Broadcast(Event{Type: "audit_cleared", Data: map[string]bool{"ok": true}})
 	}
@@ -469,6 +478,7 @@ func (h *Hub) ClearLogs() {
 	h.logHead = 0
 	h.logCount = 0
 	h.mu.Unlock()
+	h.version.Add(1)
 	if h.subCount.Load() > 0 {
 		h.Broadcast(Event{Type: "logs_cleared", Data: map[string]bool{"ok": true}})
 	}
@@ -552,6 +562,7 @@ func (h *Hub) RecordSafety(ev SafetyEvent) {
 		h.safety = slices.Clone(h.safety[:100])
 	}
 	h.mu.Unlock()
+	h.version.Add(1)
 	h.Log(LevelWarn, "SAFE", "[%s] tool=%s rule=%s target=%s reason=%s",
 		strings.ToUpper(ev.Action), ev.Tool, ev.RuleID, Truncate(ev.Target, 80), ev.Reason)
 	if h.subCount.Load() > 0 {

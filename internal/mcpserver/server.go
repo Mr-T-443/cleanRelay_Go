@@ -629,28 +629,30 @@ func deriveDecision(mode config.PermissionMode, status string, v safety.Verdict)
 }
 
 func (s *Server) injectHostContext(ctx context.Context, toolName, body string) string {
-	var prefix strings.Builder
+	var out strings.Builder
+	out.Grow(len(body) + 80)
 	if s.sys != nil {
-		prefix.WriteString(s.sys.NowHeader())
-		prefix.WriteByte('\n')
+		out.WriteString(s.sys.NowHeader())
+		out.WriteByte('\n')
 		if s.markFirstSessionSys(ctx) {
-			prefix.WriteString(s.sys.CompactSummary())
-			prefix.WriteByte('\n')
+			out.WriteString(s.sys.CompactSummary())
+			out.WriteByte('\n')
 		}
 	}
 	if banner := s.modeBannerForSession(ctx, s.store.Mode()); banner != "" {
-		prefix.WriteString(banner)
-		prefix.WriteByte('\n')
+		out.WriteString(banner)
+		out.WriteByte('\n')
 	}
 	if instrBanner := s.instrBannerForSession(ctx); instrBanner != "" {
-		prefix.WriteString(instrBanner)
+		out.WriteString(instrBanner)
 	}
 	if s.inbox != nil && s.inbox.HasActive() {
 		if msgs := s.inbox.DeliverNext(s.sessionKey(ctx), toolName); len(msgs) > 0 {
-			prefix.WriteString(inbox.FormatForMCP(msgs))
+			out.WriteString(inbox.FormatForMCP(msgs))
 		}
 	}
-	return prefix.String() + body
+	out.WriteString(body)
+	return out.String()
 }
 
 func (s *Server) sessionKey(ctx context.Context) string {

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"cleanrelay/internal/safety"
 )
@@ -135,6 +136,7 @@ type Store struct {
 	token      string
 	settings   Settings
 	onChange   func(Settings)
+	version    atomic.Uint64
 	instrMu    sync.Mutex
 	instrCache instrCacheEntry
 }
@@ -459,11 +461,15 @@ func (s *Store) RotateToken() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	s.version.Add(1)
 	if fn != nil {
 		fn(snap)
 	}
 	return tok, nil
 }
+
+// Version returns a monotonic revision bumped whenever settings or tokens change.
+func (s *Store) Version() uint64 { return s.version.Load() }
 
 func (s *Store) HomeDir() string       { return s.homeDir }
 func (s *Store) ConfigINIPath() string { return s.iniFile }
@@ -803,6 +809,7 @@ func (s *Store) snapshotLocked() Settings {
 }
 
 func (s *Store) persistAndNotify(snap Settings) {
+	s.version.Add(1)
 	if b, err := json.MarshalIndent(snap, "", "  "); err == nil {
 		_ = writeAtomicFile(s.cfgFile, append(b, '\n'), 0o600)
 	}
