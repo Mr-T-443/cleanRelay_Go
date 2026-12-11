@@ -239,7 +239,7 @@ func (s *Server) runSingleExec(ctx context.Context, in execInput) (*mcp.CallTool
 		func() (string, bool, error) {
 			out, err := s.exec.Execute(ctx, p, s.store.ProjectRoot())
 			if err == nil && mut {
-				s.cache.RefreshAll("", false)
+				s.cache.InvalidateIndexes()
 			}
 			return out, false, err
 		})
@@ -281,7 +281,7 @@ func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, b
 		}, projRoot)
 		return cmdRes{cmd: cmd, out: out, err: err, ms: time.Since(st).Milliseconds()}
 	})
-	s.cache.RefreshAll("", false)
+	s.cache.InvalidateIndexes()
 	var sb strings.Builder
 	errs := 0
 	for _, r := range res {

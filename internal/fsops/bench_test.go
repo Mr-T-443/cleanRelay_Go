@@ -31,3 +31,28 @@ func BenchmarkFSReadCached(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkFSSearchLiteral(b *testing.B) {
+	st, err := config.Load(config.LoadOptions{
+		DataDir:       b.TempDir(),
+		ProjectDir:    "../..",
+		TokenOverride: "tok",
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	c := cache.New(16, nil)
+	_ = c.StartWatcher(st.ProjectRoot())
+	defer c.StopWatcher()
+	svc := NewService(st, c)
+	// Warm tree once
+	_, _, _ = svc.Search(context.Background(), SearchParams{Query: "WorkspaceCache", CaseSensitive: true})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, _, err := svc.Search(context.Background(), SearchParams{Query: "WorkspaceCache", CaseSensitive: true}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

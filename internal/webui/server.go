@@ -561,8 +561,8 @@ func (s *Server) buildStateResponse(tun tunnel.State, histStats history.Stats) s
 	statsSnap := s.hub.Stats()
 	rtSnap := sysinfo.ProcessRuntime()
 	s.series.Record(
-		hostSnap.CPUPct, hostSnap.MemPct, rtSnap.HeapAllocMB,
-		rtSnap.Goroutines, hostSnap.NetRxKBps, hostSnap.NetTxKBps,
+		hostSnap.CPUPct, hostSnap.MemPct, rtSnap.HeapAllocMB, rtSnap.RSSMB,
+		rtSnap.Goroutines, hostSnap.DiskReadKBps, hostSnap.DiskWriteKBps, hostSnap.NetRxKBps, hostSnap.NetTxKBps,
 		statsSnap.TotalCalls, statsSnap.TotalErrors, statsSnap.AvgLatencyMs,
 	)
 	inboxSnap := inbox.Snapshot{Messages: []inbox.Message{}}
@@ -645,8 +645,8 @@ func (s *Server) liveSnapshot() map[string]any {
 	statsSnap := s.hub.Stats()
 	rtSnap := sysinfo.ProcessRuntime()
 	pt := s.series.Record(
-		hostSnap.CPUPct, hostSnap.MemPct, rtSnap.HeapAllocMB,
-		rtSnap.Goroutines, hostSnap.NetRxKBps, hostSnap.NetTxKBps,
+		hostSnap.CPUPct, hostSnap.MemPct, rtSnap.HeapAllocMB, rtSnap.RSSMB,
+		rtSnap.Goroutines, hostSnap.DiskReadKBps, hostSnap.DiskWriteKBps, hostSnap.NetRxKBps, hostSnap.NetTxKBps,
 		statsSnap.TotalCalls, statsSnap.TotalErrors, statsSnap.AvgLatencyMs,
 	)
 	return map[string]any{

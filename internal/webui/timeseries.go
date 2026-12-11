@@ -9,16 +9,19 @@ const maxSeriesPoints = 120
 
 // TelemetryPoint captures a single 2s telemetry sample for live dashboard charts.
 type TelemetryPoint struct {
-	Ts          int64   `json:"ts"`
-	CPUPct      float64 `json:"cpu_pct"`
-	MemPct      float64 `json:"mem_pct"`
-	HeapMB      float64 `json:"heap_mb"`
-	Goroutines  int     `json:"goroutines"`
-	NetRxKBps   float64 `json:"net_rx_kbps"`
-	NetTxKBps   float64 `json:"net_tx_kbps"`
-	CallsDelta  int64   `json:"calls_delta"`
-	ErrorsDelta int64   `json:"errors_delta"`
-	AvgMs       int64   `json:"avg_ms"`
+	Ts            int64   `json:"ts"`
+	CPUPct        float64 `json:"cpu_pct"`
+	MemPct        float64 `json:"mem_pct"`
+	HeapMB        float64 `json:"heap_mb"`
+	RSSMB         float64 `json:"rss_mb"`
+	Goroutines    int     `json:"goroutines"`
+	DiskReadKBps  float64 `json:"disk_read_kbps"`
+	DiskWriteKBps float64 `json:"disk_write_kbps"`
+	NetRxKBps     float64 `json:"net_rx_kbps"`
+	NetTxKBps     float64 `json:"net_tx_kbps"`
+	CallsDelta    int64   `json:"calls_delta"`
+	ErrorsDelta   int64   `json:"errors_delta"`
+	AvgMs         int64   `json:"avg_ms"`
 }
 
 type seriesRing struct {
@@ -32,9 +35,9 @@ type seriesRing struct {
 }
 
 func (r *seriesRing) Record(
-	cpuPct, memPct, heapMB float64,
+	cpuPct, memPct, heapMB, rssMB float64,
 	goroutines int,
-	netRxKBps, netTxKBps float64,
+	diskReadKBps, diskWriteKBps, netRxKBps, netTxKBps float64,
 	totalCalls, totalErrors, avgMs int64,
 ) TelemetryPoint {
 	now := time.Now().Unix()
@@ -50,16 +53,19 @@ func (r *seriesRing) Record(
 	r.lastErrors = totalErrors
 	r.lastTs = now
 	pt := TelemetryPoint{
-		Ts:          now,
-		CPUPct:      float64(int(cpuPct*10)) / 10,
-		MemPct:      float64(int(memPct*10)) / 10,
-		HeapMB:      heapMB,
-		Goroutines:  goroutines,
-		NetRxKBps:   netRxKBps,
-		NetTxKBps:   netTxKBps,
-		CallsDelta:  callsDelta,
-		ErrorsDelta: errsDelta,
-		AvgMs:       avgMs,
+		Ts:            now,
+		CPUPct:        float64(int(cpuPct*10)) / 10,
+		MemPct:        float64(int(memPct*10)) / 10,
+		HeapMB:        heapMB,
+		RSSMB:         rssMB,
+		Goroutines:    goroutines,
+		DiskReadKBps:  diskReadKBps,
+		DiskWriteKBps: diskWriteKBps,
+		NetRxKBps:     netRxKBps,
+		NetTxKBps:     netTxKBps,
+		CallsDelta:    callsDelta,
+		ErrorsDelta:   errsDelta,
+		AvgMs:         avgMs,
 	}
 	if r.count < maxSeriesPoints {
 		slot := (r.head + r.count) % maxSeriesPoints

@@ -1,6 +1,7 @@
 package fsops
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -322,11 +323,11 @@ func (s *Service) Search(ctx context.Context, p SearchParams) (string, int, erro
 	if p.NamesOnly {
 		return s.filterFileNames(files, p.Query, maxRes), hits, nil
 	}
-	re, err := compileRegex(p.Query, p.Regex, p.CaseSensitive)
+	matcher, err := newSearchMatcher(p.Query, p.Regex, p.CaseSensitive)
 	if err != nil {
 		return "", hits, err
 	}
-	lines, fileHits := s.parallelGrep(ctx, files, re, p.Context, maxRes, p.Refresh)
+	lines, fileHits := s.parallelGrep(ctx, files, matcher, p.Context, maxRes, p.Refresh)
 	if len(lines) == 0 {
 		return "No matches.", hits + fileHits, nil
 	}
@@ -405,23 +406,64 @@ type grepFileResult struct {
 	hit   bool
 }
 
-func (s *Service) parallelGrep(ctx context.Context, files []string, re *regexp.Regexp, ctxLines, maxRes int, refresh bool) ([]string, int) {
-	results := make([]grepFileResult, len(files))
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
-	maxFile := min(s.store.Get().MaxFileSizeBytes, int64(2*1024*1024))
+type searchMatcher struct {
+	literal     string
+	literalByte []byte
+	caseSens    bool
+	re          *regexp.Regexp
+}
 
-	for i, f := range files {
-		if ctx.Err() != nil {
-			break
-		}
+func newSearchMatcher(query string, isRegex, caseSensitive bool) (searchMatcher, error) {
+	if !isRegex && caseSensitive {
+		return searchMatcher{literal: query, literalByte: []byte(query), caseSens: true}, nil
+	}
+	re, err := compileRegex(query, isRegex, caseSensitive)
+	if err != nil {
+		return searchMatcher{}, err
+	}
+	return searchMatcher{re: re}, nil
+}
+
+func (m searchMatcher) mayContain(raw []byte) bool {
+	if m.re == nil {
+		return bytes.Contains(raw, m.literalByte)
+	}
+	return m.re.Match(raw)
+}
+
+func (m searchMatcher) matchLine(line string) bool {
+	if m.re == nil {
+		return strings.Contains(line, m.literal)
+	}
+	return m.re.MatchString(line)
+}
+
+func (s *Service) parallelGrep(ctx context.Context, files []string, m searchMatcher, ctxLines, maxRes int, refresh bool) ([]string, int) {
+	results := make([]grepFileResult, len(files))
+	_, _, _, conc := s.store.FastLimits()
+	if conc <= 0 {
+		conc = 8
+	}
+	workers := min(conc, max(1, len(files)))
+	jobs := make(chan int, len(files))
+	for i := range files {
+		jobs <- i
+	}
+	close(jobs)
+
+	maxFile := min(s.store.MaxFileSizeBytes(), int64(2*1024*1024))
+	var wg sync.WaitGroup
+	for range workers {
 		wg.Add(1)
-		go func(idx int, path string) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results[idx] = s.grepOne(path, re, ctxLines, refresh, maxFile)
-		}(i, f)
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				results[idx] = s.grepOne(files[idx], m, ctxLines, refresh, maxFile)
+			}
+		}()
 	}
 	wg.Wait()
 
@@ -442,27 +484,25 @@ func (s *Service) parallelGrep(ctx context.Context, files []string, re *regexp.R
 	return out, cacheHits
 }
 
-func (s *Service) grepOne(path string, re *regexp.Regexp, ctxLines int, refresh bool, maxBytes int64) grepFileResult {
-	snap, hit, err := s.cache.GetFile(path, refresh, maxBytes)
-	if err != nil || snap.IsBinary {
+func (s *Service) grepOne(path string, m searchMatcher, ctxLines int, refresh bool, maxBytes int64) grepFileResult {
+	raw, lines, isBin, hit, err := s.cache.PeekRaw(path, refresh, maxBytes)
+	if err != nil || isBin {
 		return grepFileResult{}
+	}
+	if !m.mayContain(raw) {
+		return grepFileResult{hit: hit}
+	}
+	if lines == nil {
+		lines = splitRawLines(string(raw))
 	}
 	rel := s.store.RelOf(path)
 	var matches []string
-	for i, line := range snap.Lines {
-		if !re.MatchString(line) {
+	for i, line := range lines {
+		if !m.matchLine(line) {
 			continue
 		}
 		if ctxLines > 0 {
-			lo := max(0, i-ctxLines)
-			hi := min(len(snap.Lines), i+1+ctxLines)
-			for j := lo; j < hi; j++ {
-				sep := "-"
-				if j == i {
-					sep = ":"
-				}
-				matches = append(matches, fmt.Sprintf("%s%s%d%s %s", rel, sep, j+1, sep, trimLine(snap.Lines[j], 200)))
-			}
+			matches = appendContextLines(matches, rel, lines, i, ctxLines)
 		} else {
 			matches = append(matches, fmt.Sprintf("%s:%d: %s", rel, i+1, trimLine(line, 200)))
 		}
@@ -471,6 +511,19 @@ func (s *Service) grepOne(path string, re *regexp.Regexp, ctxLines int, refresh 
 		}
 	}
 	return grepFileResult{file: rel, lines: matches, hit: hit}
+}
+
+func appendContextLines(matches []string, rel string, lines []string, idx, ctxLines int) []string {
+	lo := max(0, idx-ctxLines)
+	hi := min(len(lines), idx+1+ctxLines)
+	for j := lo; j < hi; j++ {
+		sep := "-"
+		if j == idx {
+			sep = ":"
+		}
+		matches = append(matches, fmt.Sprintf("%s%s%d%s %s", rel, sep, j+1, sep, trimLine(lines[j], 200)))
+	}
+	return matches
 }
 
 func (s *Service) RunGit(ctx context.Context, args ...string) (string, error) {

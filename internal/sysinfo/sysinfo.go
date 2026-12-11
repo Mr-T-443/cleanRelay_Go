@@ -17,6 +17,7 @@ import (
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
 	gnet "github.com/shirou/gopsutil/v4/net"
+	"github.com/shirou/gopsutil/v4/sensors"
 )
 
 const liveTTL = 1500 * time.Millisecond
@@ -59,24 +60,36 @@ type NetSummary struct {
 }
 
 type Snapshot struct {
-	Static      StaticInfo    `json:"static"`
-	LiveAt      time.Time     `json:"live_at"`
-	CPUPct      float64       `json:"cpu_pct"`
-	Load1       float64       `json:"load_1"`
-	Load5       float64       `json:"load_5"`
-	Load15      float64       `json:"load_15"`
-	MemTotalMB  uint64        `json:"mem_total_mb"`
-	MemUsedMB   uint64        `json:"mem_used_mb"`
-	MemAvailMB  uint64        `json:"mem_avail_mb"`
-	MemPct      float64       `json:"mem_pct"`
-	SwapTotalMB uint64        `json:"swap_total_mb"`
-	SwapUsedMB  uint64        `json:"swap_used_mb"`
-	SwapPct     float64       `json:"swap_pct"`
-	NetRxKBps   float64       `json:"net_rx_kbps"`
-	NetTxKBps   float64       `json:"net_tx_kbps"`
-	UptimeSec   uint64        `json:"uptime_sec"`
-	Disks       []DiskSummary `json:"disks,omitempty"`
-	Nets        []NetSummary  `json:"nets,omitempty"`
+	Static        StaticInfo    `json:"static"`
+	LiveAt        time.Time     `json:"live_at"`
+	CPUPct        float64       `json:"cpu_pct"`
+	PerCoreCPU    []float64     `json:"per_core_cpu,omitempty"`
+	CPUUserPct    float64       `json:"cpu_user_pct"`
+	CPUSystemPct  float64       `json:"cpu_system_pct"`
+	CPUIOWaitPct  float64       `json:"cpu_iowait_pct"`
+	CPUIdlePct    float64       `json:"cpu_idle_pct"`
+	Load1         float64       `json:"load_1"`
+	Load5         float64       `json:"load_5"`
+	Load15        float64       `json:"load_15"`
+	MemTotalMB    uint64        `json:"mem_total_mb"`
+	MemUsedMB     uint64        `json:"mem_used_mb"`
+	MemAvailMB    uint64        `json:"mem_avail_mb"`
+	MemCachedMB   uint64        `json:"mem_cached_mb"`
+	MemBuffersMB  uint64        `json:"mem_buffers_mb"`
+	MemPct        float64       `json:"mem_pct"`
+	SwapTotalMB   uint64        `json:"swap_total_mb"`
+	SwapUsedMB    uint64        `json:"swap_used_mb"`
+	SwapPct       float64       `json:"swap_pct"`
+	DiskReadKBps  float64       `json:"disk_read_kbps"`
+	DiskWriteKBps float64       `json:"disk_write_kbps"`
+	DiskIOPS      float64       `json:"disk_iops"`
+	NetRxKBps     float64       `json:"net_rx_kbps"`
+	NetTxKBps     float64       `json:"net_tx_kbps"`
+	Procs         uint64        `json:"procs"`
+	TempC         float64       `json:"temp_c,omitempty"`
+	UptimeSec     uint64        `json:"uptime_sec"`
+	Disks         []DiskSummary `json:"disks,omitempty"`
+	Nets          []NetSummary  `json:"nets,omitempty"`
 }
 
 type netSample struct {
@@ -85,14 +98,25 @@ type netSample struct {
 	at time.Time
 }
 
+type diskIOSample struct {
+	readBytes  uint64
+	writeBytes uint64
+	ops        uint64
+	at         time.Time
+}
+
 type Collector struct {
 	staticOnce sync.Once
 	staticInfo StaticInfo
 
-	mu       sync.Mutex
-	lastLive time.Time
-	cached   Snapshot
-	prevNet  map[string]netSample
+	mu          sync.Mutex
+	lastLive    time.Time
+	cached      Snapshot
+	prevNet     map[string]netSample
+	prevDisk    diskIOSample
+	hasPrevDisk bool
+	prevCPU     cpu.TimesStat
+	hasPrevCPU  bool
 }
 
 func NewCollector() *Collector {
@@ -172,21 +196,147 @@ func (c *Collector) collectLiveLocked(st StaticInfo) Snapshot {
 
 	now := time.Now()
 	snap := Snapshot{Static: st, LiveAt: now}
+	c.collectCPULocked(ctx, &snap)
+	collectLoadAndHost(ctx, &snap)
+	collectMemory(ctx, &snap)
+	snap.TempC = sampleMaxTempC(ctx)
+	snap.Disks = collectDisks(ctx)
+	snap.DiskReadKBps, snap.DiskWriteKBps, snap.DiskIOPS = c.collectDiskIOLocked(ctx, now)
+	snap.Nets, snap.NetRxKBps, snap.NetTxKBps = c.collectNetsLocked(ctx, now)
+	return snap
+}
+
+func (c *Collector) collectCPULocked(ctx context.Context, snap *Snapshot) {
 	if pcts, err := cpu.PercentWithContext(ctx, 0, false); err == nil && len(pcts) > 0 {
 		snap.CPUPct = round1Dec(pcts[0])
 	}
+	if perCore, err := cpu.PercentWithContext(ctx, 0, true); err == nil && len(perCore) > 0 {
+		snap.PerCoreCPU = make([]float64, len(perCore))
+		for i, v := range perCore {
+			snap.PerCoreCPU[i] = round1Dec(v)
+		}
+	}
+	c.collectCPUBreakdownLocked(ctx, snap)
+}
+
+func collectLoadAndHost(ctx context.Context, snap *Snapshot) {
 	if avg, err := load.AvgWithContext(ctx); err == nil && avg != nil {
 		snap.Load1 = round2Dec(avg.Load1)
 		snap.Load5 = round2Dec(avg.Load5)
 		snap.Load15 = round2Dec(avg.Load15)
 	}
-	collectMemory(ctx, &snap)
-	if up, err := host.UptimeWithContext(ctx); err == nil {
+	if hi, err := host.InfoWithContext(ctx); err == nil && hi != nil {
+		snap.UptimeSec = hi.Uptime
+		snap.Procs = hi.Procs
+	} else if up, err := host.UptimeWithContext(ctx); err == nil {
 		snap.UptimeSec = up
 	}
-	snap.Disks = collectDisks(ctx)
-	snap.Nets, snap.NetRxKBps, snap.NetTxKBps = c.collectNetsLocked(ctx, now)
-	return snap
+}
+
+func (c *Collector) collectCPUBreakdownLocked(ctx context.Context, snap *Snapshot) {
+	times, err := cpu.TimesWithContext(ctx, false)
+	if err != nil || len(times) == 0 {
+		return
+	}
+	cur := times[0]
+	if !c.hasPrevCPU {
+		c.prevCPU = cur
+		c.hasPrevCPU = true
+		return
+	}
+	dUser := max(0.0, (cur.User+cur.Nice)-(c.prevCPU.User+c.prevCPU.Nice))
+	dSys := max(0.0, (cur.System+cur.Irq+cur.Softirq)-(c.prevCPU.System+c.prevCPU.Irq+c.prevCPU.Softirq))
+	dIO := max(0.0, cur.Iowait-c.prevCPU.Iowait)
+	dIdle := max(0.0, cur.Idle-c.prevCPU.Idle)
+	total := dUser + dSys + dIO + dIdle + max(0.0, cur.Steal-c.prevCPU.Steal)
+	c.prevCPU = cur
+	if total <= 0 {
+		return
+	}
+	snap.CPUUserPct = round1Dec((dUser / total) * 100)
+	snap.CPUSystemPct = round1Dec((dSys / total) * 100)
+	snap.CPUIOWaitPct = round1Dec((dIO / total) * 100)
+	snap.CPUIdlePct = round1Dec((dIdle / total) * 100)
+}
+
+func (c *Collector) collectDiskIOLocked(ctx context.Context, now time.Time) (float64, float64, float64) {
+	counters, err := disk.IOCountersWithContext(ctx)
+	if err != nil || len(counters) == 0 {
+		return 0, 0, 0
+	}
+	var readB, writeB, ops uint64
+	for name, st := range counters {
+		if isDiskPartitionName(name) {
+			continue
+		}
+		readB += st.ReadBytes
+		writeB += st.WriteBytes
+		ops += st.ReadCount + st.WriteCount
+	}
+	cur := diskIOSample{readBytes: readB, writeBytes: writeB, ops: ops, at: now}
+	if !c.hasPrevDisk {
+		c.prevDisk = cur
+		c.hasPrevDisk = true
+		return 0, 0, 0
+	}
+	dt := now.Sub(c.prevDisk.at).Seconds()
+	prev := c.prevDisk
+	c.prevDisk = cur
+	if dt <= 0.05 {
+		return 0, 0, 0
+	}
+	var rk, wk, iops float64
+	if readB >= prev.readBytes {
+		rk = float64(readB-prev.readBytes) / 1024.0 / dt
+	}
+	if writeB >= prev.writeBytes {
+		wk = float64(writeB-prev.writeBytes) / 1024.0 / dt
+	}
+	if ops >= prev.ops {
+		iops = float64(ops-prev.ops) / dt
+	}
+	return round1Dec(rk), round1Dec(wk), round1Dec(iops)
+}
+
+func isDiskPartitionName(name string) bool {
+	if strings.HasPrefix(name, "loop") || strings.HasPrefix(name, "ram") {
+		return true
+	}
+	if strings.HasPrefix(name, "nvme") {
+		return strings.Contains(name, "p")
+	}
+	if strings.HasPrefix(name, "sd") || strings.HasPrefix(name, "vd") || strings.HasPrefix(name, "xvd") {
+		last := name[len(name)-1]
+		return last >= '0' && last <= '9'
+	}
+	return false
+}
+
+func sampleMaxTempC(ctx context.Context) float64 {
+	temps, err := sensors.TemperaturesWithContext(ctx)
+	if err != nil || len(temps) == 0 {
+		return 0
+	}
+	var best float64
+	for _, t := range temps {
+		if t.Temperature <= 0 || t.Temperature > 130 {
+			continue
+		}
+		if (isCPUTempSensor(t.SensorKey) || best == 0) && t.Temperature > best {
+			best = t.Temperature
+		}
+	}
+	return round1Dec(best)
+}
+
+func isCPUTempSensor(sensorKey string) bool {
+	key := strings.ToLower(sensorKey)
+	for _, marker := range []string{"coretemp", "package", "cpu", "k10temp"} {
+		if strings.Contains(key, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func collectMemory(ctx context.Context, snap *Snapshot) {
@@ -194,6 +344,8 @@ func collectMemory(ctx context.Context, snap *Snapshot) {
 		snap.MemTotalMB = vm.Total / (1024 * 1024)
 		snap.MemUsedMB = vm.Used / (1024 * 1024)
 		snap.MemAvailMB = vm.Available / (1024 * 1024)
+		snap.MemCachedMB = vm.Cached / (1024 * 1024)
+		snap.MemBuffersMB = vm.Buffers / (1024 * 1024)
 		snap.MemPct = round1Dec(vm.UsedPercent)
 	}
 	if sw, err := mem.SwapMemoryWithContext(ctx); err == nil {
