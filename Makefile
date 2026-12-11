@@ -1,5 +1,5 @@
-BIN := web2pc
-PKG := ./cmd/web2pc
+BIN := cleanrelay
+PKG := ./cmd/cleanrelay
 WEB_DIR := web
 WEB_DIST := internal/webui/dist
 GO := $(shell command -v go 2>/dev/null)
@@ -116,4 +116,3 @@ endif
 
 pgo: $(WEB_DIST)/index.html
 	$(GO) test -run=^$$ -bench=BenchmarkMCP -benchtime=2s -cpuprofile=$(PKG)/default.pgo ./internal/mcpserver
-

@@ -1,43 +1,86 @@
-# Web2PC Configuration Template
-# Copy to ./config.ini (project-local) or ~/.web2pc/config.ini (global),
-# or pass explicitly via: web2pc -config /path/to/config.ini
-#
-# Precedence: CLI flags > config.ini > ~/.web2pc/config.json > defaults
+# cleanRelay_Go — Complete Single-File INI Configuration
+# Search order: -config <path> > CLEANRELAY_CONFIG > ./config.ini > ~/.cleanrelay/config.ini
+# Precedence:   CLI flags > CLEANRELAY_* env vars > config.ini > ~/.cleanrelay/config.json > defaults
+# Tip: run `cleanrelay -dump-config` to print active configuration as INI.
 
 [server]
-port = 9494
-lan = false                   # true = allow LAN IPv4/IPv6 + hostname access to WebUI (headless devices)
-no_tunnel = false             # true = disable cloudflared (use with Tailscale Funnel or LAN-only)
-# public_url = https://mybox.tailnet.ts.net  # explicit public HTTPS base URL for Tailscale Funnel / reverse proxy
-# project_root = /path/to/project
-# mode = yolo                 # yolo | permission | readonly
+port = 9494                   # 0 = pick random unused port
+random_port = false
+bind =                        # Explicit IPv4/IPv6 bind IP (blank = dual-stack)
+lan = false                   # true = allow LAN IPv4/IPv6 + hostname access to WebUI
+ipv4_only = false
+ipv6_only = false
+hostname =                    # Override auto-detected LAN hostname
+public_url =                  # Explicit public HTTPS base URL (e.g. Tailscale Funnel)
+project_root =                # Default workspace root (blank = cwd)
+data_dir =                    # Default: ~/.cleanrelay
+mode = yolo                   # yolo | permission | readonly
 cache_mb = 64
-max_concurrency = 8           # range 1-32
-max_file_size_bytes = 10485760
-max_output_chars = 40000
-approval_timeout_sec = 120
-log_level = info              # trace | debug | info | warn | error
-log_json = false
-# log_file = ~/.web2pc/web2pc.log
+no_tunnel = false
+no_qr = false
 quiet = false
 no_open = false
 stdio = false
 
+[limits]
+max_concurrency = 8           # Range: 1-64
+max_file_size_bytes = 10485760
+max_output_chars = 40000
+max_batch_steps = 32          # Range: 1-256
+approval_timeout_sec = 120
+default_cmd_timeout_sec = 120
+max_cmd_timeout_sec = 600
+terminal_ring_bytes = 524288
+max_terminals = 32
+
 [security]
 folder_jail = false
+protect_data_dir = true       # Block tool reads/writes inside ~/.cleanrelay
+block_admin_on_tunnels = true # Stealth 404 on /, /assets/*, /api/*, /ws/* over tunnels
+allow_sudo = false            # EXPLICIT OPT-IN: non-interactive privileged execution
+sudo_command = sudo -n
 # token =
-# token_env = WEB2PC_TOKEN
+# token_env = CLEANRELAY_TOKEN
+# extra_allowed_hosts =
+# redaction_patterns =
 
-[tunnel]
-# Optional Cloudflare Named Tunnel token (leave blank for Quick Tunnel)
-# cf_token =
-# cf_token_env = WEB2PC_CF_TOKEN
-# cf_bin = /usr/local/bin/cloudflared
+[mcp]
+include_timestamp_ack = true
+auto_inject_bootstrap = true
+include_system_info = true
+include_ssh_roster = true
 
 [instructions]
 # Both options work independently and combine automatically when both are set.
 # file = GEMINI.md
 # text = "Always run make test before reporting completion."
+auto_discover_files = true
+auto_discover_names = AGENTS.md,GEMINI.md,CLAUDE.md
+
+[history]
+enabled = true
+db_path =                     # Default: ~/.cleanrelay/history.db
+max_entries = 50000
+retention_days = 90
+max_output_store_bytes = 262144
+redact_secrets = true
+
+[terminal]
+default_shell =               # Blank = OS default
+default_cols = 120
+default_rows = 36
+record_transcripts = true
+
+[tunnel]
+# Optional Cloudflare Named Tunnel token (leave blank for Quick Tunnel)
+# cf_token =
+# cf_token_env = CLEANRELAY_CF_TOKEN
+# cf_bin = /usr/local/bin/cloudflared
+
+[logging]
+level = info                  # trace | debug | info | warn | error
+json = false
+# file = ~/.cleanrelay/cleanrelay.log
 
 [safety]
 enabled = true
@@ -47,7 +90,7 @@ block_credentials = true
 escalate_high_risk = true
 strict_git = true
 
-# Named SSH profiles (used via WebUI terminal or MCP exec profile="<name>").
+# Named SSH profiles (used across read/write/search/manage/exec/batch via target="<name>").
 # Add as many [ssh.<name>] sections as needed.
 #
 # [ssh.openwrt]
@@ -57,12 +100,9 @@ strict_git = true
 # key_path = ~/.ssh/id_ed25519
 # passphrase_env = OPENWRT_KEY_PASS
 # password_env = OPENWRT_SSH_PASS
+# default_cwd = /root
+# allow_sudo = false
+# connect_timeout_sec = 15
 # insecure_host_key = false
+# tags = router,openwrt
 # description = OpenWrt router (16MB flash / 128MB RAM)
-#
-# [ssh.pi]
-# host = 192.168.1.50
-# port = 22
-# user = pi
-# key_path = ~/.ssh/id_ed25519
-# description = Raspberry Pi node

@@ -26,7 +26,7 @@ type BannerData struct {
 // PrintBanner renders the startup access table and optional QR code box to w.
 func PrintBanner(w io.Writer, d BannerData) {
 	lines := buildInfoLines(d)
-	printBox(w, fmt.Sprintf("web2pc v%s (%s)", d.Version, d.Platform), lines)
+	printBox(w, fmt.Sprintf("cleanRelay_Go v%s (%s)", d.Version, d.Platform), lines)
 	if d.ShowQR && d.Access.QRURL != "" {
 		printQRBox(w, d.Access.QRURL, d.Access.LAN)
 	}

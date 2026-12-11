@@ -22,17 +22,21 @@ var validProfileNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // SSHProfile configures a saved SSH remote target reusable by the AI and WebUI terminal.
 type SSHProfile struct {
-	Name            string `json:"name"`
-	Host            string `json:"host"`
-	Port            int    `json:"port,omitempty"`
-	User            string `json:"user,omitempty"`
-	KeyPath         string `json:"key_path,omitempty"`
-	Passphrase      string `json:"passphrase,omitempty"`
-	Password        string `json:"password,omitempty"`
-	HasPassphrase   bool   `json:"has_passphrase,omitempty"`
-	HasPassword     bool   `json:"has_password,omitempty"`
-	InsecureHostKey bool   `json:"insecure_host_key,omitempty"`
-	Description     string `json:"description,omitempty"`
+	Name              string `json:"name"`
+	Host              string `json:"host"`
+	Port              int    `json:"port,omitempty"`
+	User              string `json:"user,omitempty"`
+	KeyPath           string `json:"key_path,omitempty"`
+	Passphrase        string `json:"passphrase,omitempty"`
+	Password          string `json:"password,omitempty"`
+	HasPassphrase     bool   `json:"has_passphrase,omitempty"`
+	HasPassword       bool   `json:"has_password,omitempty"`
+	DefaultCWD        string `json:"default_cwd,omitempty"`
+	Tags              string `json:"tags,omitempty"`
+	AllowSudo         bool   `json:"allow_sudo,omitempty"`
+	ConnectTimeoutSec int    `json:"connect_timeout_sec,omitempty"`
+	InsecureHostKey   bool   `json:"insecure_host_key,omitempty"`
+	Description       string `json:"description,omitempty"`
 }
 
 // SSHProfileUpdate carries profile mutations while allowing selective secret clearing.
@@ -237,7 +241,12 @@ func validateProfileInput(p SSHProfile) (SSHProfile, error) {
 	p.Host = strings.TrimSpace(p.Host)
 	p.User = strings.TrimSpace(p.User)
 	p.KeyPath = strings.TrimSpace(p.KeyPath)
+	p.DefaultCWD = strings.TrimSpace(p.DefaultCWD)
+	p.Tags = strings.TrimSpace(p.Tags)
 	p.Description = strings.TrimSpace(p.Description)
+	if strings.EqualFold(p.Name, "local") {
+		return SSHProfile{}, errors.New("profile name \"local\" is reserved")
+	}
 	if !validProfileNameRe.MatchString(p.Name) {
 		return SSHProfile{}, errors.New("profile name must match [a-zA-Z0-9._-] and start with alphanumeric")
 	}
@@ -253,13 +262,16 @@ func validateProfileInput(p SSHProfile) (SSHProfile, error) {
 	if p.User == "" {
 		p.User = "root"
 	}
-	if p.Passphrase == redactedSentinel {
-		p.Passphrase = ""
-	}
-	if p.Password == redactedSentinel {
-		p.Password = ""
-	}
+	p.Passphrase = stripSentinel(p.Passphrase)
+	p.Password = stripSentinel(p.Password)
 	return p, nil
+}
+
+func stripSentinel(v string) string {
+	if v == redactedSentinel {
+		return ""
+	}
+	return v
 }
 
 func mergeProfileSecrets(dst *SSHProfile, existing SSHProfile, clearPass, clearPwd bool) {

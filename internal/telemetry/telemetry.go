@@ -147,6 +147,7 @@ type Hub struct {
 	auditIdx    map[string]int
 	clients     map[string]*ClientRecord
 	toolMetrics map[string]*ToolMetric
+	scrubFn     func(string) string
 
 	totalCalls     atomic.Int64
 	totalErrors    atomic.Int64
@@ -191,6 +192,25 @@ func (h *Hub) Close() {
 		h.logFile = nil
 	}
 	h.mu.Unlock()
+}
+
+func (h *Hub) SetRedactor(fn func(string) string) {
+	h.mu.Lock()
+	h.scrubFn = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) scrub(s string) string {
+	if s == "" {
+		return s
+	}
+	h.mu.RLock()
+	fn := h.scrubFn
+	h.mu.RUnlock()
+	if fn == nil {
+		return s
+	}
+	return fn(s)
 }
 
 func (h *Hub) SetLevel(s string) {
@@ -247,7 +267,7 @@ func (h *Hub) Log(lvl Level, component, format string, args ...any) {
 	if int32(lvl) < h.level.Load() {
 		return
 	}
-	msg := fmt.Sprintf(format, args...)
+	msg := h.scrub(fmt.Sprintf(format, args...))
 	entry := LogEntry{
 		Timestamp: time.Now().Format("15:04:05.000"),
 		Level:     levelName(lvl),
@@ -357,7 +377,8 @@ func (h *Hub) StartAudit(entry AuditEntry) string {
 	if entry.Status == "" {
 		entry.Status = "running"
 	}
-	entry.Args = Truncate(entry.Args, maxArgsChars)
+	entry.Args = Truncate(h.scrub(entry.Args), maxArgsChars)
+	entry.Target = h.scrub(entry.Target)
 	h.totalCalls.Add(1)
 
 	h.mu.Lock()
@@ -393,7 +414,8 @@ func (h *Hub) UpdateAudit(id string, mutate func(*AuditEntry)) {
 	}
 	prev := h.audit[slot].Status
 	mutate(&h.audit[slot])
-	h.audit[slot].Result = Truncate(h.audit[slot].Result, maxResultChars)
+	h.audit[slot].Result = Truncate(h.scrub(h.audit[slot].Result), maxResultChars)
+	h.audit[slot].Error = h.scrub(h.audit[slot].Error)
 	updated := h.audit[slot]
 	if prev != updated.Status && updated.Status != "running" && updated.Status != "waiting_approval" {
 		h.recordToolMetricLocked(updated.Tool, updated.Status, updated.DurationMs, int64(updated.Usage.ReqBytes+updated.Usage.RespBytes))
@@ -498,6 +520,8 @@ func (h *Hub) Stats() StatsSnapshot {
 }
 
 func (h *Hub) RecordSafety(ev SafetyEvent) {
+	ev.Target = h.scrub(ev.Target)
+	ev.Reason = h.scrub(ev.Reason)
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().Format("15:04:05")
 	}

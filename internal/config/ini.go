@@ -66,32 +66,49 @@ func parseINI(src string) (iniSectionMap, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
-			if !strings.HasSuffix(line, "]") {
-				return nil, fmt.Errorf("line %d: unclosed section header", i+1)
+			hdr, err := parseINISectionHeader(line, i+1)
+			if err != nil {
+				return nil, err
 			}
-			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
-			if section == "" {
-				return nil, fmt.Errorf("line %d: empty section header", i+1)
-			}
+			section = hdr
 			if _, ok := out[section]; !ok {
 				out[section] = make(map[string]string)
 			}
 			continue
 		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			return nil, fmt.Errorf("line %d: expected key = value", i+1)
-		}
-		key := strings.ToLower(strings.TrimSpace(k))
-		if key == "" {
-			return nil, fmt.Errorf("line %d: empty key", i+1)
+		key, val, err := parseINIKeyVal(line, i+1)
+		if err != nil {
+			return nil, err
 		}
 		if _, exists := out[section]; !exists {
 			out[section] = make(map[string]string)
 		}
-		out[section][key] = unquoteINIValue(strings.TrimSpace(v))
+		out[section][key] = val
 	}
 	return out, nil
+}
+
+func parseINISectionHeader(line string, lineNo int) (string, error) {
+	if !strings.HasSuffix(line, "]") {
+		return "", fmt.Errorf("line %d: unclosed section header", lineNo)
+	}
+	section := strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+	if section == "" {
+		return "", fmt.Errorf("line %d: empty section header", lineNo)
+	}
+	return section, nil
+}
+
+func parseINIKeyVal(line string, lineNo int) (string, string, error) {
+	k, v, ok := strings.Cut(line, "=")
+	if !ok {
+		return "", "", fmt.Errorf("line %d: expected key = value", lineNo)
+	}
+	key := strings.ToLower(strings.TrimSpace(k))
+	if key == "" {
+		return "", "", fmt.Errorf("line %d: empty key", lineNo)
+	}
+	return key, unquoteINIValue(strings.TrimSpace(v)), nil
 }
 
 func stripINIComment(line string) string {
@@ -141,18 +158,25 @@ func unquoteINIValue(v string) string {
 }
 
 func (s *Store) applyINISections(sec iniSectionMap) error {
-	if err := s.applyINIServer(sec["server"]); err != nil {
-		return err
+	steps := []func() error{
+		func() error { return s.applyINIServer(sec["server"]) },
+		func() error { return s.applyINILimits(sec["limits"]) },
+		func() error { return s.applyINISecurity(sec["security"]) },
+		func() error { return s.applyINIMCP(sec["mcp"]) },
+		func() error { return s.applyINIHistory(sec["history"]) },
+		func() error { return s.applyINITerminal(sec["terminal"]) },
+		func() error { return s.applyINILogging(sec["logging"]) },
+		func() error { return s.applyINISafety(sec["safety"]) },
+		func() error { return s.applyINISSHProfiles(sec) },
 	}
-	if err := s.applyINISecurity(sec["security"]); err != nil {
-		return err
+	for _, fn := range steps {
+		if err := fn(); err != nil {
+			return err
+		}
 	}
 	s.applyINITunnel(sec["tunnel"])
 	s.applyINIInstructions(sec["instructions"])
-	if err := s.applyINISafety(sec["safety"]); err != nil {
-		return err
-	}
-	return s.applyINISSHProfiles(sec)
+	return nil
 }
 
 func (s *Store) applyINIServer(kv map[string]string) error {
@@ -197,12 +221,42 @@ func (s *Store) applyINIServerNumbers(kv map[string]string) error {
 	if err := parseINIOptionalInt(kv["approval_timeout_sec"], &s.settings.ApprovalTimeoutSec); err != nil {
 		return fmt.Errorf("server.approval_timeout_sec: %w", err)
 	}
-	s.settings.MaxConcurrency = max(1, min(s.settings.MaxConcurrency, 32))
+	s.settings.MaxConcurrency = max(1, min(s.settings.MaxConcurrency, 64))
 	s.iniRuntime.LogFile = kv["log_file"]
 	s.iniRuntime.Bind = strings.TrimSpace(kv["bind"])
 	s.iniRuntime.Hostname = strings.TrimSpace(kv["hostname"])
 	s.iniRuntime.PublicURL = strings.TrimSpace(kv["public_url"])
 	return applyINIRuntimeBools(kv, &s.iniRuntime)
+}
+
+func (s *Store) applyINILimits(kv map[string]string) error {
+	if len(kv) == 0 {
+		return nil
+	}
+	ints := []struct {
+		key string
+		dst *int
+	}{
+		{"max_concurrency", &s.settings.MaxConcurrency},
+		{"max_output_chars", &s.settings.MaxOutputChars},
+		{"max_batch_steps", &s.settings.MaxBatchSteps},
+		{"approval_timeout_sec", &s.settings.ApprovalTimeoutSec},
+		{"default_cmd_timeout_sec", &s.settings.DefaultCmdTimeoutSec},
+		{"max_cmd_timeout_sec", &s.settings.MaxCmdTimeoutSec},
+		{"terminal_ring_bytes", &s.settings.Terminal.RingBytes},
+		{"max_terminals", &s.settings.Terminal.MaxTerminals},
+	}
+	for _, p := range ints {
+		if err := parseINIOptionalInt(kv[p.key], p.dst); err != nil {
+			return fmt.Errorf("limits.%s: %w", p.key, err)
+		}
+	}
+	if err := parseINIOptionalInt64(kv["max_file_size_bytes"], &s.settings.MaxFileSizeBytes); err != nil {
+		return fmt.Errorf("limits.max_file_size_bytes: %w", err)
+	}
+	s.settings.MaxConcurrency = max(1, min(s.settings.MaxConcurrency, 64))
+	s.settings.MaxBatchSteps = max(1, min(s.settings.MaxBatchSteps, 256))
+	return nil
 }
 
 func applyINIRuntimeBools(kv map[string]string, rt *RuntimeFlags) error {
@@ -233,11 +287,115 @@ func (s *Store) applyINISecurity(kv map[string]string) error {
 	if len(kv) == 0 {
 		return nil
 	}
-	if err := parseINIOptionalBool(kv["folder_jail"], &s.settings.FolderJail); err != nil {
-		return fmt.Errorf("security.folder_jail: %w", err)
+	bools := []struct {
+		key string
+		dst *bool
+	}{
+		{"folder_jail", &s.settings.FolderJail},
+		{"protect_data_dir", &s.settings.ProtectDataDir},
+		{"block_admin_on_tunnels", &s.settings.BlockAdminOnTunnels},
+		{"allow_sudo", &s.settings.AllowSudo},
+	}
+	for _, p := range bools {
+		if err := parseINIOptionalBool(kv[p.key], p.dst); err != nil {
+			return fmt.Errorf("security.%s: %w", p.key, err)
+		}
+	}
+	if cmd := strings.TrimSpace(kv["sudo_command"]); cmd != "" {
+		s.settings.SudoCommand = cmd
+	}
+	if hosts := splitCSV(kv["extra_allowed_hosts"]); len(hosts) > 0 {
+		s.settings.ExtraAllowedHosts = hosts
+	}
+	if pats := splitCSV(kv["redaction_patterns"]); len(pats) > 0 {
+		s.settings.RedactionPatterns = pats
 	}
 	if tok := resolveINIEnv(kv["token"], kv["token_env"]); tok != "" {
 		s.iniToken = tok
+	}
+	return nil
+}
+
+func (s *Store) applyINIMCP(kv map[string]string) error {
+	if len(kv) == 0 {
+		return nil
+	}
+	bools := []struct {
+		key string
+		dst *bool
+	}{
+		{"include_timestamp_ack", &s.settings.MCP.IncludeTimestampAck},
+		{"auto_inject_bootstrap", &s.settings.MCP.AutoInjectBootstrap},
+		{"include_system_info", &s.settings.MCP.IncludeSystemInfo},
+		{"include_ssh_roster", &s.settings.MCP.IncludeSSHRoster},
+	}
+	for _, p := range bools {
+		if err := parseINIOptionalBool(kv[p.key], p.dst); err != nil {
+			return fmt.Errorf("mcp.%s: %w", p.key, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) applyINIHistory(kv map[string]string) error {
+	if len(kv) == 0 {
+		return nil
+	}
+	if err := parseINIOptionalBool(kv["enabled"], &s.settings.History.Enabled); err != nil {
+		return fmt.Errorf("history.enabled: %w", err)
+	}
+	if err := parseINIOptionalBool(kv["redact_secrets"], &s.settings.History.RedactSecrets); err != nil {
+		return fmt.Errorf("history.redact_secrets: %w", err)
+	}
+	if p := strings.TrimSpace(kv["db_path"]); p != "" {
+		s.settings.History.DBPath = expandHome(p)
+	}
+	if err := parseINIOptionalInt(kv["max_entries"], &s.settings.History.MaxEntries); err != nil {
+		return fmt.Errorf("history.max_entries: %w", err)
+	}
+	if err := parseINIOptionalInt(kv["retention_days"], &s.settings.History.RetentionDays); err != nil {
+		return fmt.Errorf("history.retention_days: %w", err)
+	}
+	if err := parseINIOptionalInt(kv["max_output_store_bytes"], &s.settings.History.MaxOutputStoreBytes); err != nil {
+		return fmt.Errorf("history.max_output_store_bytes: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) applyINITerminal(kv map[string]string) error {
+	if len(kv) == 0 {
+		return nil
+	}
+	if sh := strings.TrimSpace(kv["default_shell"]); sh != "" {
+		s.settings.Terminal.DefaultShell = sh
+	}
+	if err := parseINIOptionalInt(kv["default_cols"], &s.settings.Terminal.DefaultCols); err != nil {
+		return fmt.Errorf("terminal.default_cols: %w", err)
+	}
+	if err := parseINIOptionalInt(kv["default_rows"], &s.settings.Terminal.DefaultRows); err != nil {
+		return fmt.Errorf("terminal.default_rows: %w", err)
+	}
+	if err := parseINIOptionalBool(kv["record_transcripts"], &s.settings.Terminal.RecordTranscripts); err != nil {
+		return fmt.Errorf("terminal.record_transcripts: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) applyINILogging(kv map[string]string) error {
+	if len(kv) == 0 {
+		return nil
+	}
+	if lvl := strings.TrimSpace(kv["level"]); lvl != "" {
+		if !ValidLogLevel(lvl) {
+			return fmt.Errorf("logging.level: invalid %q", lvl)
+		}
+		s.settings.LogLevel = strings.ToLower(lvl)
+	}
+	if err := parseINIOptionalBoolPtr(kv["json"], &s.iniRuntime.LogJSON); err != nil {
+		return fmt.Errorf("logging.json: %w", err)
+	}
+	if f := strings.TrimSpace(kv["file"]); f != "" {
+		s.iniRuntime.LogFile = expandHome(f)
 	}
 	return nil
 }
@@ -252,6 +410,7 @@ func (s *Store) applyINITunnel(kv map[string]string) {
 	if bin := kv["cf_bin"]; bin != "" {
 		s.settings.CFBin = bin
 	}
+	_ = parseINIOptionalBoolPtr(kv["no_tunnel"], &s.iniRuntime.NoTunnel)
 }
 
 func (s *Store) applyINIInstructions(kv map[string]string) {
@@ -264,6 +423,12 @@ func (s *Store) applyINIInstructions(kv map[string]string) {
 	if t, ok := kv["text"]; ok {
 		s.settings.SystemInstructionsText = t
 	}
+	_ = parseINIOptionalBool(kv["auto_discover_files"], &s.settings.MCP.AutoDiscoverFiles)
+	if names := splitCSV(kv["auto_discover_names"]); len(names) > 0 {
+		s.settings.MCP.AutoDiscoverNames = names
+	}
+	_ = parseINIOptionalBool(kv["include_system_info"], &s.settings.MCP.IncludeSystemInfo)
+	_ = parseINIOptionalBool(kv["include_ssh_roster"], &s.settings.MCP.IncludeSSHRoster)
 }
 
 func (s *Store) applyINISafety(kv map[string]string) error {
@@ -309,20 +474,31 @@ func buildINIProfile(name string, kv map[string]string) (SSHProfile, error) {
 	if err := parseINIOptionalInt(kv["port"], &port); err != nil {
 		return SSHProfile{}, fmt.Errorf("ssh.%s.port: %w", name, err)
 	}
-	var insecure bool
+	timeoutSec := 0
+	if err := parseINIOptionalInt(kv["connect_timeout_sec"], &timeoutSec); err != nil {
+		return SSHProfile{}, fmt.Errorf("ssh.%s.connect_timeout_sec: %w", name, err)
+	}
+	var insecure, allowSudo bool
 	if err := parseINIOptionalBool(kv["insecure_host_key"], &insecure); err != nil {
 		return SSHProfile{}, fmt.Errorf("ssh.%s.insecure_host_key: %w", name, err)
 	}
+	if err := parseINIOptionalBool(kv["allow_sudo"], &allowSudo); err != nil {
+		return SSHProfile{}, fmt.Errorf("ssh.%s.allow_sudo: %w", name, err)
+	}
 	return validateProfileInput(SSHProfile{
-		Name:            name,
-		Host:            kv["host"],
-		Port:            port,
-		User:            kv["user"],
-		KeyPath:         kv["key_path"],
-		Passphrase:      resolveINIEnv(kv["passphrase"], kv["passphrase_env"]),
-		Password:        resolveINIEnv(kv["password"], kv["password_env"]),
-		InsecureHostKey: insecure,
-		Description:     kv["description"],
+		Name:              name,
+		Host:              kv["host"],
+		Port:              port,
+		User:              kv["user"],
+		KeyPath:           kv["key_path"],
+		Passphrase:        resolveINIEnv(kv["passphrase"], kv["passphrase_env"]),
+		Password:          resolveINIEnv(kv["password"], kv["password_env"]),
+		DefaultCWD:        kv["default_cwd"],
+		Tags:              kv["tags"],
+		AllowSudo:         allowSudo,
+		ConnectTimeoutSec: timeoutSec,
+		InsecureHostKey:   insecure,
+		Description:       kv["description"],
 	})
 }
 
@@ -339,6 +515,49 @@ func (s *Store) mergeINIProfile(prof SSHProfile) {
 		}
 	}
 	s.settings.SSHProfiles = append(s.settings.SSHProfiles, prof)
+}
+
+// DumpINI renders the active configuration as a redacted INI document.
+func (s *Store) DumpINI() string {
+	st := s.Redacted()
+	rt := s.INIRuntime()
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[server]\nport = %d\nbind = %s\nlan = %v\nhostname = %s\npublic_url = %s\nproject_root = %s\ndata_dir = %s\nmode = %s\ncache_mb = %d\n\n",
+		rt.Port, rt.Bind, boolPtrVal(rt.LAN), rt.Hostname, rt.PublicURL, st.ProjectRoot, s.homeDir, st.Mode, st.CacheMB)
+	fmt.Fprintf(&sb, "[limits]\nmax_concurrency = %d\nmax_file_size_bytes = %d\nmax_output_chars = %d\nmax_batch_steps = %d\napproval_timeout_sec = %d\ndefault_cmd_timeout_sec = %d\nmax_cmd_timeout_sec = %d\nterminal_ring_bytes = %d\nmax_terminals = %d\n\n",
+		st.MaxConcurrency, st.MaxFileSizeBytes, st.MaxOutputChars, st.MaxBatchSteps, st.ApprovalTimeoutSec, st.DefaultCmdTimeoutSec, st.MaxCmdTimeoutSec, st.Terminal.RingBytes, st.Terminal.MaxTerminals)
+	fmt.Fprintf(&sb, "[security]\nfolder_jail = %v\nprotect_data_dir = %v\nblock_admin_on_tunnels = %v\nallow_sudo = %v\nsudo_command = %s\nextra_allowed_hosts = %s\n\n",
+		st.FolderJail, st.ProtectDataDir, st.BlockAdminOnTunnels, st.AllowSudo, st.SudoCommand, strings.Join(st.ExtraAllowedHosts, ","))
+	fmt.Fprintf(&sb, "[mcp]\ninclude_timestamp_ack = %v\nauto_inject_bootstrap = %v\ninclude_system_info = %v\ninclude_ssh_roster = %v\n\n",
+		st.MCP.IncludeTimestampAck, st.MCP.AutoInjectBootstrap, st.MCP.IncludeSystemInfo, st.MCP.IncludeSSHRoster)
+	fmt.Fprintf(&sb, "[history]\nenabled = %v\ndb_path = %s\nmax_entries = %d\nretention_days = %d\nmax_output_store_bytes = %d\nredact_secrets = %v\n\n",
+		st.History.Enabled, st.History.DBPath, st.History.MaxEntries, st.History.RetentionDays, st.History.MaxOutputStoreBytes, st.History.RedactSecrets)
+	fmt.Fprintf(&sb, "[logging]\nlevel = %s\njson = %v\nfile = %s\n\n", st.LogLevel, boolPtrVal(rt.LogJSON), rt.LogFile)
+	fmt.Fprintf(&sb, "[safety]\nenabled = %v\nblock_destructive = %v\nblock_system_paths = %v\nblock_credentials = %v\nescalate_high_risk = %v\nstrict_git = %v\n",
+		st.Safety.Enabled, st.Safety.BlockDestructive, st.Safety.BlockSystemPaths, st.Safety.BlockCredentials, st.Safety.EscalateHighRisk, st.Safety.StrictGit)
+	for _, p := range st.SSHProfiles {
+		fmt.Fprintf(&sb, "\n[ssh.%s]\nhost = %s\nport = %d\nuser = %s\nkey_path = %s\ndefault_cwd = %s\nallow_sudo = %v\ninsecure_host_key = %v\ndescription = %s\n",
+			p.Name, p.Host, p.Port, p.User, p.KeyPath, p.DefaultCWD, p.AllowSudo, p.InsecureHostKey, p.Description)
+	}
+	return sb.String()
+}
+
+func boolPtrVal(b *bool) bool {
+	return b != nil && *b
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func resolveINIEnv(direct, envName string) string {
@@ -401,7 +620,7 @@ func parseINIOptionalBoolPtr(raw string, dst **bool) error {
 
 // EnsureConfigINI resolves the target config.ini path and creates it from template if missing.
 func EnsureConfigINI(explicit string) (string, error) {
-	homeDir, err := defaultHomeDir()
+	homeDir, err := defaultHomeDir("")
 	if err != nil {
 		return "", err
 	}
@@ -429,32 +648,46 @@ func EnsureConfigINI(explicit string) (string, error) {
 	return target, nil
 }
 
-// DefaultConfigINITemplate is the starter config.ini written by `web2pc conf`.
-const DefaultConfigINITemplate = `# Web2PC Configuration
-# Precedence: CLI flags > config.ini > ~/.web2pc/config.json > defaults
+// DefaultConfigINITemplate is the starter config.ini written by `cleanrelay conf`.
+const DefaultConfigINITemplate = `# cleanRelay_Go Configuration
+# Precedence: CLI flags > CLEANRELAY_* env > config.ini > ~/.cleanrelay/config.json > defaults
 
 [server]
-port = 0                      # 0 = pick random unused port (e.g. set 9494 to pin)
+port = 9494                   # 0 = pick random unused port
 lan = false                   # true = expose WebUI on whole LAN (IPv4 + IPv6 + QR)
-# hostname =                  # optional hostname override (auto-detected if empty)
-# bind =                      # optional explicit bind IP (empty = dual-stack IPv4 + IPv6)
-# mode = yolo                 # yolo | permission | readonly
+mode = yolo                   # yolo | permission | readonly
 cache_mb = 64
-max_concurrency = 8
-log_level = info              # trace | debug | info | warn | error
-log_json = false
 no_tunnel = false
 no_qr = false
 quiet = false
 no_open = false
 stdio = false
 
+[limits]
+max_concurrency = 8
+max_batch_steps = 32
+max_output_chars = 40000
+approval_timeout_sec = 120
+
 [security]
 folder_jail = false
-# token_env = WEB2PC_TOKEN
+protect_data_dir = true
+block_admin_on_tunnels = true
+allow_sudo = false
+# token_env = CLEANRELAY_TOKEN
+
+[history]
+enabled = true
+max_entries = 50000
+retention_days = 90
+redact_secrets = true
+
+[logging]
+level = info                  # trace | debug | info | warn | error
+json = false
 
 [tunnel]
-# cf_token_env = WEB2PC_CF_TOKEN
+# cf_token_env = CLEANRELAY_CF_TOKEN
 # cf_bin = /usr/local/bin/cloudflared
 
 [instructions]
@@ -474,5 +707,6 @@ strict_git = true
 # port = 22
 # user = root
 # key_path = ~/.ssh/id_ed25519
+# default_cwd = /root
 # description = OpenWrt router
 `

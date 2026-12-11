@@ -25,6 +25,7 @@ import (
 	"cleanrelay/internal/mcpserver"
 	"cleanrelay/internal/netinfo"
 	"cleanrelay/internal/safety"
+	"cleanrelay/internal/security"
 	"cleanrelay/internal/sysinfo"
 	"cleanrelay/internal/telemetry"
 	"cleanrelay/internal/termui"
@@ -34,6 +35,7 @@ import (
 
 type cliFlags struct {
 	configPath             string
+	dataDir                string
 	port                   int
 	randomPort             bool
 	bind                   string
@@ -46,8 +48,11 @@ type cliFlags struct {
 	noQR                   bool
 	qrURL                  string
 	showVersion            bool
+	dumpConfig             bool
+	checkConfig            bool
 	mode                   string
 	jail                   bool
+	allowSudo              bool
 	cfToken                string
 	cfBin                  string
 	cacheMB                int
@@ -65,31 +70,44 @@ type cliFlags struct {
 	set                    map[string]bool
 }
 
+func envFirst(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func parseFlags() (cliFlags, string) {
 	var f cliFlags
-	flag.StringVar(&f.configPath, "config", os.Getenv("WEB2PC_CONFIG"), "optional path to config.ini")
+	flag.StringVar(&f.configPath, "config", envFirst("CLEANRELAY_CONFIG", "WEB2PC_CONFIG"), "optional path to config.ini")
+	flag.StringVar(&f.dataDir, "data-dir", envFirst("CLEANRELAY_DATA_DIR", "CLEANRELAY_HOME", "WEB2PC_HOME"), "data directory (default ~/.cleanrelay)")
 	flag.IntVar(&f.port, "port", 0, "listen port (0 = pick random unused port)")
 	flag.BoolVar(&f.randomPort, "random-port", false, "always pick a random unused port (overrides config.ini)")
 	flag.StringVar(&f.bind, "bind", "", "explicit bind IP/host (default: dual-stack IPv4+IPv6)")
 	flag.BoolVar(&f.lan, "lan", false, "expose WebUI on whole LAN over IPv4+IPv6 (tunnel still blocks WebUI)")
 	flag.StringVar(&f.hostname, "hostname", "", "override auto-detected LAN hostname")
-	flag.StringVar(&f.publicURL, "public-url", os.Getenv("WEB2PC_PUBLIC_URL"), "explicit public HTTPS base URL for Tailscale Funnel or reverse proxy")
+	flag.StringVar(&f.publicURL, "public-url", envFirst("CLEANRELAY_PUBLIC_URL", "WEB2PC_PUBLIC_URL"), "explicit public HTTPS base URL for Tailscale Funnel or reverse proxy")
 	flag.BoolVar(&f.ipv4Only, "ipv4-only", false, "bind IPv4 only (default: IPv4+IPv6 dual-stack)")
 	flag.BoolVar(&f.ipv6Only, "ipv6-only", false, "bind IPv6 only (default: IPv4+IPv6 dual-stack)")
 	flag.BoolVar(&f.noTunnel, "no-tunnel", false, "disable Cloudflare tunnel (local/LAN only)")
 	flag.BoolVar(&f.noQR, "no-qr", false, "do not print startup QR code box in terminal")
 	flag.StringVar(&f.qrURL, "qr-url", "auto", "QR code target: auto, hostname, ipv4, ipv6, or local")
-	flag.BoolVar(&f.showVersion, "version", false, "print web2pc version and exit")
+	flag.BoolVar(&f.showVersion, "version", false, "print cleanrelay version and exit")
+	flag.BoolVar(&f.dumpConfig, "dump-config", false, "print effective active configuration as INI and exit")
+	flag.BoolVar(&f.checkConfig, "check-config", false, "validate config.ini and exit")
 	flag.StringVar(&f.mode, "mode", "", "execution mode: yolo (default), permission, or readonly")
 	flag.BoolVar(&f.jail, "jail", false, "restrict file tools inside project folder")
-	flag.StringVar(&f.cfToken, "cf-token", os.Getenv("WEB2PC_CF_TOKEN"), "optional Cloudflare Named Tunnel token")
-	flag.StringVar(&f.cfBin, "cf-bin", os.Getenv("WEB2PC_CF_BIN"), "optional custom path to cloudflared binary")
+	flag.BoolVar(&f.allowSudo, "allow-sudo", false, "explicit opt-in: allow non-interactive sudo execution")
+	flag.StringVar(&f.cfToken, "cf-token", envFirst("CLEANRELAY_CF_TOKEN", "WEB2PC_CF_TOKEN"), "optional Cloudflare Named Tunnel token")
+	flag.StringVar(&f.cfBin, "cf-bin", envFirst("CLEANRELAY_CF_BIN", "WEB2PC_CF_BIN"), "optional custom path to cloudflared binary")
 	flag.IntVar(&f.cacheMB, "cache-mb", 0, "workspace cache memory cap in MB (default 64)")
-	flag.IntVar(&f.maxConcurrency, "max-concurrency", 0, "max concurrent parallel tasks (default 8, range 1-32)")
+	flag.IntVar(&f.maxConcurrency, "max-concurrency", 0, "max concurrent parallel tasks (default 8, range 1-64)")
 	flag.StringVar(&f.logLevel, "log-level", "", "log level: trace, debug, info, warn, error")
 	flag.BoolVar(&f.logJSON, "log-json", false, "emit JSON log lines")
 	flag.StringVar(&f.logFile, "log-file", "", "optional log file path")
-	flag.StringVar(&f.token, "token", os.Getenv("WEB2PC_TOKEN"), "override MCP bearer token")
+	flag.StringVar(&f.token, "token", envFirst("CLEANRELAY_TOKEN", "WEB2PC_TOKEN"), "override MCP bearer token")
 	flag.BoolVar(&f.rotateToken, "rotate-token", false, "generate and persist a new MCP token")
 	flag.BoolVar(&f.stdio, "stdio", false, "also serve MCP over stdin/stdout")
 	flag.BoolVar(&f.noOpen, "no-open", false, "do not open dashboard in browser on startup")
@@ -103,32 +121,28 @@ func parseFlags() (cliFlags, string) {
 
 	proj := flag.Arg(0)
 	if proj == "" {
-		proj = os.Getenv("WEB2PC_PROJECT")
+		proj = envFirst("CLEANRELAY_PROJECT", "WEB2PC_PROJECT")
 	}
 	return f, proj
 }
 
 func main() {
 	f, proj := parseFlags()
-	if f.showVersion || proj == "version" {
-		fmt.Printf("web2pc v%s (%s/%s)\n", mcpserver.ServerVersion, runtime.GOOS, runtime.GOARCH)
-		return
-	}
-	if proj == "help" {
-		printHelp()
-		return
-	}
-	if proj == "conf" {
-		if err := runConfCommand(f.configPath); err != nil {
-			fmt.Fprintf(os.Stderr, "conf: %v\n", err)
-			os.Exit(1)
-		}
+	if handleEarlyCommands(f, proj) {
 		return
 	}
 	store, err := loadStore(f, proj)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init config: %v\n", err)
 		os.Exit(1)
+	}
+	if f.checkConfig {
+		fmt.Fprintf(os.Stdout, "config OK (data_dir=%s project=%s)\n", store.HomeDir(), store.ProjectRoot())
+		return
+	}
+	if f.dumpConfig {
+		fmt.Print(store.DumpINI())
+		return
 	}
 	applyINIRuntimeFlags(&f, store.INIRuntime())
 
@@ -151,19 +165,44 @@ func main() {
 	runServer(f, store, hub, ln, actualPort, dual)
 }
 
+func handleEarlyCommands(f cliFlags, proj string) bool {
+	if f.showVersion || proj == "version" {
+		fmt.Printf("cleanrelay v%s (%s/%s)\n", mcpserver.ServerVersion, runtime.GOOS, runtime.GOARCH)
+		return true
+	}
+	if proj == "help" {
+		printHelp()
+		return true
+	}
+	if proj == "conf" {
+		if err := runConfCommand(f.configPath); err != nil {
+			fmt.Fprintf(os.Stderr, "conf: %v\n", err)
+			os.Exit(1)
+		}
+		return true
+	}
+	return false
+}
+
 func loadStore(f cliFlags, proj string) (*config.Store, error) {
-	var jailPtr *bool
+	var jailPtr, sudoPtr *bool
 	if f.jail {
 		v := true
 		jailPtr = &v
 	}
+	if f.allowSudo {
+		v := true
+		sudoPtr = &v
+	}
 	return config.Load(config.LoadOptions{
 		ConfigPath:             f.configPath,
+		DataDir:                f.dataDir,
 		ProjectDir:             proj,
 		ModeOverride:           f.mode,
 		TokenOverride:          f.token,
 		RotateToken:            f.rotateToken,
 		FolderJail:             jailPtr,
+		AllowSudo:              sudoPtr,
 		CacheMB:                f.cacheMB,
 		MaxConcurrency:         f.maxConcurrency,
 		LogLevel:               f.logLevel,
@@ -176,6 +215,9 @@ func loadStore(f cliFlags, proj string) (*config.Store, error) {
 
 func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Listener, port int, dual bool) {
 	st := store.Get()
+	redactor := security.NewRedactor(store.Secrets()...)
+	hub.SetRedactor(redactor.Scrub)
+
 	var wsCache *cache.WorkspaceCache
 	wsCache = cache.New(st.CacheMB, func(n int) {
 		hub.Log(telemetry.LevelDebug, "CACH", "fsnotify auto-invalidated %d item(s)", n)
@@ -186,6 +228,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	go wsCache.RefreshAll(st.ProjectRoot, true)
 
 	store.SetOnChange(func(_ config.Settings) {
+		redactor.Update(store.Secrets())
 		hub.Broadcast(telemetry.Event{Type: "state", Data: map[string]bool{"ok": true}})
 	})
 
@@ -196,7 +239,10 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	execMgr.ConfigureSSH(hub, filepath.Join(store.HomeDir(), "known_hosts"), store.LookupSSHProfile)
 	tunMgr := tunnel.NewManager(store.HomeDir(), port, st.CFToken, st.CFBin, func(ts tunnel.State) {
 		if ts.PublicURL != "" {
-			hub.Log(telemetry.LevelInfo, "TUN", "MCP URL: %s/mcp/%s", ts.PublicURL, store.Token())
+			if !f.quiet && !f.stdio {
+				fmt.Fprintf(os.Stderr, "MCP URL: %s/mcp/%s\n", ts.PublicURL, store.Token())
+			}
+			hub.Log(telemetry.LevelInfo, "TUN", "Cloudflare tunnel ready: %s", ts.PublicURL)
 		} else if ts.Error != "" {
 			hub.Log(telemetry.LevelWarn, "TUN", "Cloudflare tunnel %s: %s", ts.Status, ts.Error)
 		}
@@ -216,6 +262,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	sysCol := sysinfo.NewCollector()
 	mcpSrv := mcpserver.New(store, hub, wsCache, fsSvc, execMgr, gateMgr, authMgr, safetyEval, sysCol)
 	uiSrv = webui.NewServer(port, store, hub, wsCache, gateMgr, execMgr, tunMgr, authMgr, mcpSrv, safetyEval, sysCol)
+	uiSrv.SetRedactor(redactor)
 	uiSrv.SetLAN(f.lan)
 	uiSrv.SetPublicURL(f.publicURL)
 	uiSrv.SetStdio(f.stdio)
@@ -274,17 +321,20 @@ func logStartup(f cliFlags, st config.Settings, store *config.Store, fsSvc *fsop
 			Access:     access,
 		})
 	}
-	hub.Log(telemetry.LevelInfo, "SYS", "web2pc v%s (%s/%s) mode=%s port=%d lan=%v dual_stack=%v cache=%dMB",
+	hub.Log(telemetry.LevelInfo, "SYS", "cleanRelay_Go v%s (%s/%s) mode=%s port=%d lan=%v dual_stack=%v cache=%dMB",
 		mcpserver.ServerVersion, runtime.GOOS, runtime.GOARCH, st.Mode, access.Port, f.lan, access.DualStack, st.CacheMB)
 	hub.Log(telemetry.LevelInfo, "SYS", "Project:   %s (rules=%v)", st.ProjectRoot, fsSvc.DetectInstructionFiles())
 	hub.Log(telemetry.LevelInfo, "SYS", "Dashboard: %s", access.PrimaryURL)
 	if pub := strings.TrimRight(strings.TrimSpace(f.publicURL), "/"); pub != "" {
-		hub.Log(telemetry.LevelInfo, "TUN", "Public MCP URL: %s/mcp/%s", pub, store.Token())
+		if !f.quiet && !f.stdio {
+			fmt.Fprintf(os.Stderr, "Public MCP URL: %s/mcp/%s\n", pub, store.Token())
+		}
+		hub.Log(telemetry.LevelInfo, "TUN", "Public MCP base: %s", pub)
 	}
 }
 
 func printHelp() {
-	fmt.Fprintf(os.Stderr, "Usage:\n  web2pc [flags] [project_dir]\n  web2pc conf                 Open config.ini in $VISUAL / $EDITOR\n  web2pc version              Print version\n  web2pc help                 Show this help message\n\nExamples:\n  web2pc .                    Random free port, dual-stack IPv4+IPv6 loopback\n  web2pc -lan .               Expose WebUI on whole LAN (IPv4+IPv6+hostname+QR)\n  web2pc -lan -port 9494 .    Pin port 9494 on whole LAN\n  web2pc -lan -no-tunnel .    LAN-only without Cloudflare Tunnel\n\nFlags:\n")
+	fmt.Fprintf(os.Stderr, "Usage:\n  cleanrelay [flags] [project_dir]\n  cleanrelay conf                 Open config.ini in $VISUAL / $EDITOR\n  cleanrelay version              Print version\n  cleanrelay help                 Show this help message\n\nExamples:\n  cleanrelay .                    Random free port, dual-stack IPv4+IPv6 loopback\n  cleanrelay -lan .               Expose WebUI on whole LAN (IPv4+IPv6+hostname+QR)\n  cleanrelay -lan -port 9494 .    Pin port 9494 on whole LAN\n  cleanrelay -dump-config         Print active INI configuration\n\nFlags:\n")
 	flag.PrintDefaults()
 }
 
@@ -370,4 +420,3 @@ func openBrowser(u string) {
 		_ = exec.Command("xdg-open", u).Start()
 	}
 }
-

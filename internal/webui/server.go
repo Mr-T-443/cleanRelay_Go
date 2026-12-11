@@ -27,6 +27,7 @@ import (
 	"cleanrelay/internal/mcpserver"
 	"cleanrelay/internal/netinfo"
 	"cleanrelay/internal/safety"
+	"cleanrelay/internal/security"
 	"cleanrelay/internal/sysinfo"
 	"cleanrelay/internal/telemetry"
 	"cleanrelay/internal/tunnel"
@@ -45,8 +46,9 @@ type Server struct {
 	tunnel  *tunnel.Manager
 	auth    *auth.Manager
 	mcp     *mcpserver.Server
-	safety  *safety.Evaluator
-	sys     *sysinfo.Collector
+	safety    *safety.Evaluator
+	sys       *sysinfo.Collector
+	redactor  *security.Redactor
 	lan       bool
 	stdio     bool
 	publicURL string
@@ -58,6 +60,9 @@ type Server struct {
 	lanNetsExp time.Time
 	lanNets    []*net.IPNet
 }
+
+// SetRedactor attaches the shared secret redactor synced on token rotation.
+func (s *Server) SetRedactor(r *security.Redactor) { s.redactor = r }
 
 // SetLAN enables dual-stack private-LAN access to the WebUI dashboard.
 func (s *Server) SetLAN(enabled bool) { s.lan = enabled }
@@ -129,33 +134,41 @@ func (s *Server) BaseURL(r *http.Request) string {
 }
 
 func (s *Server) requestPublicBaseURL(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	host := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0])
-	if host == "" {
-		host = strings.TrimSpace(r.Host)
-	}
+	host := extractRequestHost(r)
 	if host == "" || s.isLoopbackHost(host) {
 		return ""
 	}
-	if s.publicURL != "" {
-		if u, err := url.Parse(s.publicURL); err == nil && strings.EqualFold(host, u.Host) {
-			return s.publicURL
-		}
+	if matchesURLHost(s.publicURL, host) {
+		return s.publicURL
 	}
 	if isTailscaleHost(host) {
 		return "https://" + host
 	}
-	if pub := s.tunnel.State().PublicURL; pub != "" {
-		if u, err := url.Parse(pub); err == nil && strings.EqualFold(host, u.Host) {
-			return pub
-		}
+	if pub := s.tunnel.State().PublicURL; matchesURLHost(pub, host) {
+		return pub
 	}
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
 		return "https://" + host
 	}
 	return ""
+}
+
+func extractRequestHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if h := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); h != "" {
+		return h
+	}
+	return strings.TrimSpace(r.Host)
+}
+
+func matchesURLHost(rawURL, host string) bool {
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	return err == nil && strings.EqualFold(host, u.Host)
 }
 
 func isTailscaleHost(host string) bool {
@@ -186,6 +199,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/events", s.handleSSE)
 	mux.HandleFunc("POST /api/mode", s.handleSetMode)
 	mux.HandleFunc("POST /api/settings", s.handleSettings)
+	mux.HandleFunc("POST /api/token/rotate", s.handleRotateToken)
+	mux.HandleFunc("GET /api/config/ini", s.handleConfigINI)
 	mux.HandleFunc("POST /api/instructions", s.handleSetInstructions)
 	mux.HandleFunc("POST /api/ssh/profiles", s.handleUpsertSSHProfile)
 	mux.HandleFunc("DELETE /api/ssh/profiles/{name}", s.handleDeleteSSHProfile)
@@ -260,7 +275,7 @@ func applyCORS(w http.ResponseWriter, p string) {
 	if p == "/mcp" || p == "/sse" || p == "/messages" || strings.HasPrefix(p, "/.well-known/") {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS, DELETE, HEAD")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, x-web2pc-token, MCP-Protocol-Version")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, x-cleanrelay-token, x-web2pc-token, MCP-Protocol-Version")
 		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
 		w.Header().Set("Access-Control-Max-Age", "86400")
 	}
@@ -488,6 +503,8 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		FolderJail         *bool          `json:"folder_jail"`
+		AllowSudo          *bool          `json:"allow_sudo"`
+		ProtectDataDir     *bool          `json:"protect_data_dir"`
 		LogLevel           string         `json:"log_level"`
 		Safety             *safety.Policy `json:"safety"`
 		ApprovalTimeoutSec *int           `json:"approval_timeout_sec"`
@@ -500,6 +517,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.FolderJail != nil {
 		s.store.SetFolderJail(*body.FolderJail)
+	}
+	if body.AllowSudo != nil {
+		s.store.SetAllowSudo(*body.AllowSudo)
+		s.hub.Log(telemetry.LevelWarn, "SEC", "allow_sudo switched -> %v", *body.AllowSudo)
+	}
+	if body.ProtectDataDir != nil {
+		s.store.SetProtectDataDir(*body.ProtectDataDir)
 	}
 	if body.Safety != nil {
 		s.store.SetSafetyPolicy(*body.Safety)
@@ -519,6 +543,43 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": s.store.Redacted()})
+}
+
+func (s *Server) handleRotateToken(w http.ResponseWriter, _ *http.Request) {
+	tok, err := s.store.RotateToken()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.auth.SetMasterToken(tok)
+	if s.redactor != nil {
+		s.redactor.Update(s.store.Secrets())
+	}
+	s.hub.Log(telemetry.LevelWarn, "SEC", "Master MCP token rotated")
+	mcpURL := s.currentMCPURL()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "rotated",
+		"mcp_url":       mcpURL,
+		"local_mcp_url": fmt.Sprintf("http://127.0.0.1:%d/mcp/%s", s.port, tok),
+	})
+}
+
+func (s *Server) handleConfigINI(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path": s.store.ConfigINIPath(),
+		"ini":  s.store.DumpINI(),
+	})
+}
+
+func (s *Server) currentMCPURL() string {
+	tok := s.store.Token()
+	if s.publicURL != "" {
+		return fmt.Sprintf("%s/mcp/%s", s.publicURL, tok)
+	}
+	if pub := s.tunnel.State().PublicURL; pub != "" {
+		return fmt.Sprintf("%s/mcp/%s", pub, tok)
+	}
+	return ""
 }
 
 func (s *Server) handleSetProject(w http.ResponseWriter, r *http.Request) {
@@ -634,9 +695,11 @@ func (s *Server) isLoopbackHost(host string) bool {
 }
 
 func (s *Server) isLocalAdmin(r *http.Request) bool {
-	for _, hdr := range []string{"Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "Tailscale-Funnel-Request"} {
-		if r.Header.Get(hdr) != "" {
-			return false
+	if s.store.Get().BlockAdminOnTunnels {
+		for _, hdr := range []string{"Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "Tailscale-Funnel-Request"} {
+			if r.Header.Get(hdr) != "" {
+				return false
+			}
 		}
 	}
 	if s.lan {
@@ -730,23 +793,33 @@ func (s *Server) cachedLocalNets() []*net.IPNet {
 }
 
 func (s *Server) hostAllowed(r *http.Request) bool {
-	if s.isLoopbackHost(r.Host) {
+	if s.isLoopbackHost(r.Host) || (isTailscaleHost(r.Host) && isLoopbackRemote(r.RemoteAddr)) {
 		return true
 	}
-	if isTailscaleHost(r.Host) && isLoopbackRemote(r.RemoteAddr) {
+	if matchesURLHost(s.publicURL, r.Host) || matchesURLHost(s.tunnel.State().PublicURL, r.Host) {
 		return true
 	}
-	if s.publicURL != "" {
-		if u, err := url.Parse(s.publicURL); err == nil && strings.EqualFold(r.Host, u.Host) {
-			return true
-		}
-	}
-	if pub := s.tunnel.State().PublicURL; pub != "" {
-		if u, err := url.Parse(pub); err == nil && strings.EqualFold(r.Host, u.Host) {
-			return true
-		}
+	if s.isExtraAllowedHost(r.Host) {
+		return true
 	}
 	return s.lan && s.isLANHost(r.Host)
+}
+
+func (s *Server) isExtraAllowedHost(host string) bool {
+	bare := stripHostPort(host)
+	for _, extra := range s.store.Get().ExtraAllowedHosts {
+		if strings.EqualFold(host, extra) || strings.EqualFold(bare, extra) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripHostPort(h string) string {
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return host
+	}
+	return h
 }
 
 func isPublicPath(p string) bool {

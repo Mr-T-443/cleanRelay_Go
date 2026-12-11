@@ -65,3 +65,44 @@ func TestResolvePathJailAndSymlinks(t *testing.T) {
 		}
 	})
 }
+
+func TestProtectDataDirBlocksReadAndSymlink(t *testing.T) {
+	st, proj := setupStore(t, false)
+	tokPath := filepath.Join(st.HomeDir(), "token")
+	if _, _, err := st.ResolvePath(tokPath); err == nil {
+		t.Fatal("expected direct read inside data_dir to be blocked")
+	}
+	sym := filepath.Join(proj, "sneaky-link")
+	if os.Symlink(st.HomeDir(), sym) == nil {
+		if _, _, err := st.ResolvePath("sneaky-link/token"); err == nil {
+			t.Fatal("expected symlink into data_dir to be blocked")
+		}
+	}
+	if err := st.AssertWritable(tokPath); err == nil {
+		t.Fatal("expected write inside data_dir to be blocked")
+	}
+}
+
+func TestRotateTokenAndDumpINI(t *testing.T) {
+	st, _ := setupStore(t, false)
+	oldTok := st.Token()
+	newTok, err := st.RotateToken()
+	if err != nil || newTok == "" || newTok == oldTok {
+		t.Fatalf("RotateToken failed: old=%q new=%q err=%v", oldTok, newTok, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(st.HomeDir(), "token"))
+	if err != nil || strings.TrimSpace(string(raw)) != newTok {
+		t.Fatalf("persisted token mismatch: got %q err=%v", string(raw), err)
+	}
+	ini := st.DumpINI()
+	if !strings.Contains(ini, "[limits]") || !strings.Contains(ini, "[history]") || strings.Contains(ini, newTok) {
+		t.Fatalf("DumpINI missing sections or leaked token:\n%s", ini)
+	}
+}
+
+func TestRejectReservedLocalSSHProfile(t *testing.T) {
+	st, _ := setupStore(t, false)
+	if err := st.UpsertSSHProfile(SSHProfileUpdate{SSHProfile: SSHProfile{Name: "local", Host: "127.0.0.1"}}); err == nil {
+		t.Fatal("expected reserved profile name 'local' to be rejected")
+	}
+}

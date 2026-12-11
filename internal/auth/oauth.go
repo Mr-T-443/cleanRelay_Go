@@ -109,11 +109,25 @@ func (m *Manager) VerifyToken(_ context.Context, token string, r *http.Request) 
 	}, nil
 }
 
+func (m *Manager) SetMasterToken(tok string) {
+	m.mu.Lock()
+	m.masterToken = tok
+	m.mu.Unlock()
+}
+
+func (m *Manager) masterTokenSnapshot() string {
+	m.mu.RLock()
+	tok := m.masterToken
+	m.mu.RUnlock()
+	return tok
+}
+
 func (m *Manager) ValidToken(r *http.Request, given string) bool {
-	if m.masterToken == "" || given == "" {
+	master := m.masterTokenSnapshot()
+	if master == "" || given == "" {
 		return false
 	}
-	if SafeEqual(given, m.masterToken) || m.validSSEToken(r, given) {
+	if SafeEqual(given, master) || m.validSSEToken(r, given) {
 		return true
 	}
 	hash := sha256Hex(given)
@@ -271,7 +285,7 @@ func (m *Manager) handleToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleRefreshGrant(w http.ResponseWriter, rt, secret string) {
-	if rt != "" && SafeEqual(rt, m.masterToken) {
+	if rt != "" && SafeEqual(rt, m.masterTokenSnapshot()) {
 		writeJSON(w, http.StatusOK, m.mintTokens("legacy", rt))
 		return
 	}
@@ -418,6 +432,9 @@ func ExtractToken(r *http.Request, pathToken string) string {
 	if r != nil {
 		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 			return strings.TrimPrefix(h, "Bearer ")
+		}
+		if h := r.Header.Get("x-cleanrelay-token"); h != "" {
+			return h
 		}
 		if h := r.Header.Get("x-web2pc-token"); h != "" {
 			return h

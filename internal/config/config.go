@@ -24,41 +24,95 @@ const (
 )
 
 const (
-	defaultCacheMB            = 64
-	defaultMaxConcurrency     = 8
-	defaultMaxFileSizeBytes   = int64(10 * 1024 * 1024)
-	defaultMaxOutputChars     = 40_000
-	defaultApprovalTimeoutSec = 120
-	maxRecentProjects         = 10
-	tokenRandomBytes          = 24
+	defaultCacheMB             = 64
+	defaultMaxConcurrency      = 8
+	defaultMaxFileSizeBytes    = int64(10 * 1024 * 1024)
+	defaultMaxOutputChars      = 40_000
+	defaultMaxBatchSteps       = 32
+	defaultApprovalTimeoutSec  = 120
+	defaultCmdTimeoutSec       = 120
+	defaultMaxCmdTimeoutSec    = 600
+	defaultTerminalRingBytes   = 512 * 1024
+	defaultMaxTerminals        = 32
+	defaultHistoryMaxEntries   = 50_000
+	defaultHistoryRetentionDay = 90
+	defaultHistoryMaxOutBytes  = 256 * 1024
+	defaultTermCols            = 120
+	defaultTermRows            = 36
+	maxRecentProjects          = 10
+	tokenRandomBytes           = 24
 )
 
+// HistoryConfig controls persistent SQLite WAL + FTS5 execution history.
+type HistoryConfig struct {
+	Enabled             bool   `json:"enabled"`
+	DBPath              string `json:"db_path,omitempty"`
+	MaxEntries          int    `json:"max_entries"`
+	RetentionDays       int    `json:"retention_days"`
+	MaxOutputStoreBytes int    `json:"max_output_store_bytes"`
+	RedactSecrets       bool   `json:"redact_secrets"`
+}
+
+// TerminalConfig controls interactive PTY defaults and transcript capture.
+type TerminalConfig struct {
+	DefaultShell      string `json:"default_shell,omitempty"`
+	DefaultCols       int    `json:"default_cols"`
+	DefaultRows       int    `json:"default_rows"`
+	RingBytes         int    `json:"ring_bytes"`
+	MaxTerminals      int    `json:"max_terminals"`
+	RecordTranscripts bool   `json:"record_transcripts"`
+}
+
+// MCPBehaviorConfig controls session bootstrap and timestamp ack behavior.
+type MCPBehaviorConfig struct {
+	IncludeTimestampAck bool     `json:"include_timestamp_ack"`
+	AutoInjectBootstrap bool     `json:"auto_inject_bootstrap"`
+	IncludeSystemInfo   bool     `json:"include_system_info"`
+	IncludeSSHRoster    bool     `json:"include_ssh_roster"`
+	AutoDiscoverFiles   bool     `json:"auto_discover_files"`
+	AutoDiscoverNames   []string `json:"auto_discover_names,omitempty"`
+}
+
 type Settings struct {
-	Mode                   PermissionMode `json:"mode"`
-	ProjectRoot            string         `json:"project_root"`
-	RecentProjects         []string       `json:"recent_projects"`
-	FolderJail             bool           `json:"folder_jail"`
-	CacheMB                int            `json:"cache_mb"`
-	MaxConcurrency         int            `json:"max_concurrency"`
-	MaxFileSizeBytes       int64          `json:"max_file_size_bytes"`
-	MaxOutputChars         int            `json:"max_output_chars"`
-	ApprovalTimeoutSec     int            `json:"approval_timeout_sec"`
-	LogLevel               string         `json:"log_level"`
-	CFToken                string         `json:"cf_token,omitempty"`
-	CFBin                  string         `json:"cf_bin,omitempty"`
-	Safety                 safety.Policy  `json:"safety"`
-	SSHProfiles            []SSHProfile   `json:"ssh_profiles,omitempty"`
-	SystemInstructionsFile string         `json:"system_instructions_file,omitempty"`
-	SystemInstructionsText string         `json:"system_instructions_text,omitempty"`
+	Mode                   PermissionMode    `json:"mode"`
+	ProjectRoot            string            `json:"project_root"`
+	RecentProjects         []string          `json:"recent_projects"`
+	FolderJail             bool              `json:"folder_jail"`
+	ProtectDataDir         bool              `json:"protect_data_dir"`
+	BlockAdminOnTunnels    bool              `json:"block_admin_on_tunnels"`
+	AllowSudo              bool              `json:"allow_sudo"`
+	SudoCommand            string            `json:"sudo_command,omitempty"`
+	ExtraAllowedHosts      []string          `json:"extra_allowed_hosts,omitempty"`
+	RedactionPatterns      []string          `json:"redaction_patterns,omitempty"`
+	CacheMB                int               `json:"cache_mb"`
+	MaxConcurrency         int               `json:"max_concurrency"`
+	MaxFileSizeBytes       int64             `json:"max_file_size_bytes"`
+	MaxOutputChars         int               `json:"max_output_chars"`
+	MaxBatchSteps          int               `json:"max_batch_steps"`
+	ApprovalTimeoutSec     int               `json:"approval_timeout_sec"`
+	DefaultCmdTimeoutSec   int               `json:"default_cmd_timeout_sec"`
+	MaxCmdTimeoutSec       int               `json:"max_cmd_timeout_sec"`
+	LogLevel               string            `json:"log_level"`
+	CFToken                string            `json:"cf_token,omitempty"`
+	CFBin                  string            `json:"cf_bin,omitempty"`
+	Safety                 safety.Policy     `json:"safety"`
+	History                HistoryConfig     `json:"history"`
+	Terminal               TerminalConfig    `json:"terminal"`
+	MCP                    MCPBehaviorConfig `json:"mcp"`
+	SSHProfiles            []SSHProfile      `json:"ssh_profiles,omitempty"`
+	SystemInstructionsFile string            `json:"system_instructions_file,omitempty"`
+	SystemInstructionsText string            `json:"system_instructions_text,omitempty"`
 }
 
 type LoadOptions struct {
 	ConfigPath             string
+	DataDir                string
 	ProjectDir             string
 	ModeOverride           string
 	TokenOverride          string
 	RotateToken            bool
 	FolderJail             *bool
+	AllowSudo              *bool
 	CacheMB                int
 	MaxConcurrency         int
 	MaxOutChars            int
@@ -72,6 +126,7 @@ type LoadOptions struct {
 type Store struct {
 	mu         sync.RWMutex
 	homeDir    string
+	realHome   string
 	cfgFile    string
 	tokFile    string
 	iniFile    string
@@ -107,40 +162,83 @@ func ValidLogLevel(lvl string) bool {
 	}
 }
 
-func defaultHomeDir() (string, error) {
-	if env := os.Getenv("WEB2PC_HOME"); env != "" {
-		return filepath.Abs(env)
+func defaultSettings() Settings {
+	return Settings{
+		Mode:                 ModeYOLO,
+		FolderJail:           false,
+		ProtectDataDir:       true,
+		BlockAdminOnTunnels:  true,
+		AllowSudo:            false,
+		SudoCommand:          "sudo -n",
+		CacheMB:              defaultCacheMB,
+		MaxConcurrency:       defaultMaxConcurrency,
+		MaxFileSizeBytes:     defaultMaxFileSizeBytes,
+		MaxOutputChars:       defaultMaxOutputChars,
+		MaxBatchSteps:        defaultMaxBatchSteps,
+		ApprovalTimeoutSec:   defaultApprovalTimeoutSec,
+		DefaultCmdTimeoutSec: defaultCmdTimeoutSec,
+		MaxCmdTimeoutSec:     defaultMaxCmdTimeoutSec,
+		LogLevel:             "info",
+		Safety:               safety.DefaultPolicy(),
+		History: HistoryConfig{
+			Enabled:             true,
+			MaxEntries:          defaultHistoryMaxEntries,
+			RetentionDays:       defaultHistoryRetentionDay,
+			MaxOutputStoreBytes: defaultHistoryMaxOutBytes,
+			RedactSecrets:       true,
+		},
+		Terminal: TerminalConfig{
+			DefaultCols:       defaultTermCols,
+			DefaultRows:       defaultTermRows,
+			RingBytes:         defaultTerminalRingBytes,
+			MaxTerminals:      defaultMaxTerminals,
+			RecordTranscripts: true,
+		},
+		MCP: MCPBehaviorConfig{
+			IncludeTimestampAck: true,
+			AutoInjectBootstrap: true,
+			IncludeSystemInfo:   true,
+			IncludeSSHRoster:    true,
+			AutoDiscoverFiles:   true,
+			AutoDiscoverNames:   []string{"AGENTS.md", "GEMINI.md", "CLAUDE.md", ".cursorrules"},
+		},
+	}
+}
+
+func defaultHomeDir(override string) (string, error) {
+	if d := strings.TrimSpace(override); d != "" {
+		return filepath.Abs(expandHome(d))
+	}
+	for _, env := range []string{"CLEANRELAY_DATA_DIR", "CLEANRELAY_HOME", "WEB2PC_HOME"} {
+		if val := strings.TrimSpace(os.Getenv(env)); val != "" {
+			return filepath.Abs(expandHome(val))
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".web2pc"), nil
+	return filepath.Join(home, ".cleanrelay"), nil
 }
 
 func Load(opts LoadOptions) (*Store, error) {
-	homeDir, err := defaultHomeDir()
+	homeDir, err := defaultHomeDir(opts.DataDir)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return nil, err
 	}
+	realHome := homeDir
+	if resolved, rErr := filepath.EvalSymlinks(homeDir); rErr == nil {
+		realHome = resolved
+	}
 	s := &Store{
-		homeDir: homeDir,
-		cfgFile: filepath.Join(homeDir, "config.json"),
-		tokFile: filepath.Join(homeDir, "token"),
-		settings: Settings{
-			Mode:               ModeYOLO,
-			FolderJail:         false,
-			CacheMB:            defaultCacheMB,
-			MaxConcurrency:     defaultMaxConcurrency,
-			MaxFileSizeBytes:   defaultMaxFileSizeBytes,
-			MaxOutputChars:     defaultMaxOutputChars,
-			ApprovalTimeoutSec: defaultApprovalTimeoutSec,
-			LogLevel:           "info",
-			Safety:             safety.DefaultPolicy(),
-		},
+		homeDir:  homeDir,
+		realHome: realHome,
+		cfgFile:  filepath.Join(homeDir, "config.json"),
+		tokFile:  filepath.Join(homeDir, "token"),
+		settings: defaultSettings(),
 	}
 	s.loadPersisted()
 	if err := s.applyINIAndOverrides(opts, homeDir); err != nil {
@@ -197,30 +295,63 @@ func (s *Store) loadPersisted() {
 		s.settings.RecentProjects = loaded.RecentProjects
 	}
 	s.settings.FolderJail = loaded.FolderJail
-	var keyMap map[string]json.RawMessage
-	if json.Unmarshal(raw, &keyMap) == nil {
-		if _, ok := keyMap["safety"]; ok {
-			s.settings.Safety = loaded.Safety
-		}
-	}
+	s.settings.AllowSudo = loaded.AllowSudo
+	s.applyPersistedSections(raw, loaded)
 	s.applyPersistedLimits(loaded)
 }
 
-func (s *Store) applyPersistedLimits(loaded Settings) {
-	if loaded.CacheMB > 0 {
-		s.settings.CacheMB = loaded.CacheMB
+func (s *Store) applyPersistedSections(raw []byte, loaded Settings) {
+	var keyMap map[string]json.RawMessage
+	if json.Unmarshal(raw, &keyMap) != nil {
+		return
 	}
+	s.applyPersistedSectionFlags(keyMap, loaded)
+	if loaded.SudoCommand != "" {
+		s.settings.SudoCommand = loaded.SudoCommand
+	}
+	if len(loaded.ExtraAllowedHosts) > 0 {
+		s.settings.ExtraAllowedHosts = loaded.ExtraAllowedHosts
+	}
+	if len(loaded.RedactionPatterns) > 0 {
+		s.settings.RedactionPatterns = loaded.RedactionPatterns
+	}
+}
+
+func (s *Store) applyPersistedSectionFlags(keyMap map[string]json.RawMessage, loaded Settings) {
+	if _, ok := keyMap["safety"]; ok {
+		s.settings.Safety = loaded.Safety
+	}
+	if _, ok := keyMap["protect_data_dir"]; ok {
+		s.settings.ProtectDataDir = loaded.ProtectDataDir
+	}
+	if _, ok := keyMap["block_admin_on_tunnels"]; ok {
+		s.settings.BlockAdminOnTunnels = loaded.BlockAdminOnTunnels
+	}
+	if _, ok := keyMap["history"]; ok {
+		s.settings.History = loaded.History
+	}
+	if _, ok := keyMap["terminal"]; ok {
+		s.settings.Terminal = loaded.Terminal
+	}
+	if _, ok := keyMap["mcp"]; ok {
+		s.settings.MCP = loaded.MCP
+	}
+}
+
+func (s *Store) applyPersistedLimits(loaded Settings) {
+	applyPositiveInt(&s.settings.CacheMB, loaded.CacheMB)
+	applyPositiveInt(&s.settings.MaxOutputChars, loaded.MaxOutputChars)
+	applyPositiveInt(&s.settings.ApprovalTimeoutSec, loaded.ApprovalTimeoutSec)
+	applyPositiveInt(&s.settings.DefaultCmdTimeoutSec, loaded.DefaultCmdTimeoutSec)
+	applyPositiveInt(&s.settings.MaxCmdTimeoutSec, loaded.MaxCmdTimeoutSec)
 	if loaded.MaxConcurrency > 0 {
-		s.settings.MaxConcurrency = max(1, min(loaded.MaxConcurrency, 32))
+		s.settings.MaxConcurrency = max(1, min(loaded.MaxConcurrency, 64))
 	}
 	if loaded.MaxFileSizeBytes > 0 {
 		s.settings.MaxFileSizeBytes = loaded.MaxFileSizeBytes
 	}
-	if loaded.MaxOutputChars > 0 {
-		s.settings.MaxOutputChars = loaded.MaxOutputChars
-	}
-	if loaded.ApprovalTimeoutSec > 0 {
-		s.settings.ApprovalTimeoutSec = loaded.ApprovalTimeoutSec
+	if loaded.MaxBatchSteps > 0 {
+		s.settings.MaxBatchSteps = max(1, min(loaded.MaxBatchSteps, 256))
 	}
 	if ValidLogLevel(loaded.LogLevel) {
 		s.settings.LogLevel = strings.ToLower(loaded.LogLevel)
@@ -234,6 +365,12 @@ func (s *Store) applyPersistedLimits(loaded Settings) {
 	s.settings.SystemInstructionsText = loaded.SystemInstructionsText
 }
 
+func applyPositiveInt(dst *int, val int) {
+	if val > 0 {
+		*dst = val
+	}
+}
+
 func (s *Store) applyOverrides(opts LoadOptions) error {
 	if opts.ModeOverride != "" {
 		m, err := ParseMode(opts.ModeOverride)
@@ -245,11 +382,14 @@ func (s *Store) applyOverrides(opts LoadOptions) error {
 	if opts.FolderJail != nil {
 		s.settings.FolderJail = *opts.FolderJail
 	}
+	if opts.AllowSudo != nil {
+		s.settings.AllowSudo = *opts.AllowSudo
+	}
 	if opts.CacheMB > 0 {
 		s.settings.CacheMB = opts.CacheMB
 	}
 	if opts.MaxConcurrency > 0 {
-		s.settings.MaxConcurrency = max(1, min(opts.MaxConcurrency, 32))
+		s.settings.MaxConcurrency = max(1, min(opts.MaxConcurrency, 64))
 	}
 	if opts.MaxOutChars > 0 {
 		s.settings.MaxOutputChars = opts.MaxOutChars
@@ -292,18 +432,77 @@ func (s *Store) initToken(rotate bool, override string) error {
 			}
 		}
 	}
-	b := make([]byte, tokenRandomBytes)
-	if _, err := rand.Read(b); err != nil {
-		return err
-	}
-	s.token = hex.EncodeToString(b)
-	return os.WriteFile(s.tokFile, []byte(s.token+"\n"), 0o600)
+	_, err := s.generateAndSaveTokenLocked()
+	return err
 }
 
-func (s *Store) HomeDir() string          { return s.homeDir }
-func (s *Store) Token() string            { return s.token }
-func (s *Store) ConfigINIPath() string    { return s.iniFile }
-func (s *Store) INIRuntime() RuntimeFlags { return s.iniRuntime }
+func (s *Store) generateAndSaveTokenLocked() (string, error) {
+	b := make([]byte, tokenRandomBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(b)
+	if err := writeAtomicFile(s.tokFile, []byte(tok+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	s.token = tok
+	return tok, nil
+}
+
+// RotateToken atomically generates and persists a new master bearer token.
+func (s *Store) RotateToken() (string, error) {
+	s.mu.Lock()
+	tok, err := s.generateAndSaveTokenLocked()
+	snap := s.snapshotLocked()
+	fn := s.onChange
+	s.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	if fn != nil {
+		fn(snap)
+	}
+	return tok, nil
+}
+
+func (s *Store) HomeDir() string       { return s.homeDir }
+func (s *Store) ConfigINIPath() string { return s.iniFile }
+func (s *Store) INIRuntime() RuntimeFlags {
+	s.mu.RLock()
+	rt := s.iniRuntime
+	s.mu.RUnlock()
+	return rt
+}
+
+func (s *Store) Token() string {
+	s.mu.RLock()
+	tok := s.token
+	s.mu.RUnlock()
+	return tok
+}
+
+// Secrets returns all active secret literals to feed into security.Redactor.
+func (s *Store) Secrets() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]string, 0, 4+len(s.settings.RedactionPatterns)+len(s.settings.SSHProfiles)*2)
+	if s.token != "" {
+		out = append(out, s.token)
+	}
+	if s.settings.CFToken != "" {
+		out = append(out, s.settings.CFToken)
+	}
+	for _, p := range s.settings.SSHProfiles {
+		if p.Password != "" {
+			out = append(out, p.Password)
+		}
+		if p.Passphrase != "" {
+			out = append(out, p.Passphrase)
+		}
+	}
+	out = append(out, s.settings.RedactionPatterns...)
+	return out
+}
 
 func (s *Store) Get() Settings {
 	s.mu.RLock()
@@ -346,12 +545,13 @@ func (s *Store) MaxFileSizeBytes() int64 {
 	return n
 }
 
-func (s *Store) pathSettings() (string, bool) {
+func (s *Store) pathSettings() (string, bool, bool) {
 	s.mu.RLock()
 	root := s.settings.ProjectRoot
 	jail := s.settings.FolderJail
+	protect := s.settings.ProtectDataDir
 	s.mu.RUnlock()
-	return root, jail
+	return root, jail, protect
 }
 
 // Redacted returns a UI-safe Settings copy without exposing CFToken or SSH secrets.
@@ -391,6 +591,22 @@ func (s *Store) SetFolderJail(enabled bool) {
 	s.persistAndNotify(snap)
 }
 
+func (s *Store) SetAllowSudo(enabled bool) {
+	s.mu.Lock()
+	s.settings.AllowSudo = enabled
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	s.persistAndNotify(snap)
+}
+
+func (s *Store) SetProtectDataDir(enabled bool) {
+	s.mu.Lock()
+	s.settings.ProtectDataDir = enabled
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	s.persistAndNotify(snap)
+}
+
 func (s *Store) SetSafetyPolicy(p safety.Policy) {
 	s.mu.Lock()
 	s.settings.Safety = p
@@ -416,7 +632,7 @@ func (s *Store) UpdateRuntimeLimits(approvalSec, maxConc, maxOut *int) error {
 	if err := validateOptionalRange("approval_timeout_sec", approvalSec, 10, 3600); err != nil {
 		return err
 	}
-	if err := validateOptionalRange("max_concurrency", maxConc, 1, 32); err != nil {
+	if err := validateOptionalRange("max_concurrency", maxConc, 1, 64); err != nil {
 		return err
 	}
 	if err := validateOptionalRange("max_output_chars", maxOut, 4000, 500000); err != nil {
@@ -481,15 +697,26 @@ func (s *Store) SetProject(path string) error {
 	return nil
 }
 
+// ResolvePath resolves raw against ProjectRoot, enforcing FolderJail and ProtectDataDir.
 func (s *Store) ResolvePath(raw string) (string, bool, error) {
-	root, jail := s.pathSettings()
+	return s.ResolvePathFrom("", raw)
+}
+
+// ResolvePathFrom resolves raw against baseDir (or ProjectRoot if blank),
+// canonicalizing symlinks and enforcing FolderJail and ProtectDataDir.
+func (s *Store) ResolvePathFrom(baseDir, raw string) (string, bool, error) {
+	root, jail, protect := s.pathSettings()
+	base := root
+	if strings.TrimSpace(baseDir) != "" {
+		base = baseDir
+	}
 	p := strings.TrimSpace(raw)
 	if p == "" {
 		p = "."
 	}
 	p = expandHome(p)
 	if !filepath.IsAbs(p) {
-		p = filepath.Join(root, p)
+		p = filepath.Join(base, p)
 	}
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -499,6 +726,9 @@ func (s *Store) ResolvePath(raw string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
+	if protect && s.isProtectedDataPath(resolved) {
+		return "", true, fmt.Errorf("access denied: %s is inside protected data directory", raw)
+	}
 	outside := !isWithinRoot(root, resolved)
 	if jail && outside {
 		return "", true, fmt.Errorf("access denied: %s escapes project jail %s", raw, root)
@@ -506,13 +736,17 @@ func (s *Store) ResolvePath(raw string) (string, bool, error) {
 	return resolved, outside, nil
 }
 
+func (s *Store) isProtectedDataPath(resolved string) bool {
+	return isWithinRoot(s.homeDir, resolved) || (s.realHome != "" && isWithinRoot(s.realHome, resolved))
+}
+
 func (s *Store) AssertWritable(resolved string) error {
-	root, jail := s.pathSettings()
+	root, jail, protect := s.pathSettings()
 	if jail && !isWithinRoot(root, resolved) {
 		return fmt.Errorf("write denied: %s escapes project jail", resolved)
 	}
-	if isWithinRoot(s.homeDir, resolved) {
-		return errors.New("write denied: cannot modify web2pc config directory")
+	if protect && s.isProtectedDataPath(resolved) {
+		return errors.New("write denied: cannot modify protected cleanRelay data directory")
 	}
 	return nil
 }
@@ -530,6 +764,9 @@ func (s *Store) snapshotLocked() Settings {
 	cp := s.settings
 	cp.RecentProjects = slices.Clone(s.settings.RecentProjects)
 	cp.SSHProfiles = slices.Clone(s.settings.SSHProfiles)
+	cp.ExtraAllowedHosts = slices.Clone(s.settings.ExtraAllowedHosts)
+	cp.RedactionPatterns = slices.Clone(s.settings.RedactionPatterns)
+	cp.MCP.AutoDiscoverNames = slices.Clone(s.settings.MCP.AutoDiscoverNames)
 	return cp
 }
 
@@ -583,6 +820,9 @@ func resolveWithMissingTail(abs string) (string, error) {
 }
 
 func isWithinRoot(root, target string) bool {
+	if root == "" {
+		return false
+	}
 	rel, err := filepath.Rel(root, target)
 	if err != nil {
 		return false
@@ -604,9 +844,24 @@ func pushRecent(list []string, item string) []string {
 }
 
 func writeAtomicFile(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".cleanrelay-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	name := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return os.Rename(name, path)
 }
