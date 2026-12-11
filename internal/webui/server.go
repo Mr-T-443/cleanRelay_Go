@@ -46,11 +46,25 @@ var (
 	hdrNoSniff       = []string{"nosniff"}
 	hdrNoReferrer    = []string{"no-referrer"}
 	hdrAdminCSP      = []string{"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:"}
+	hdrKeyPNA        = http.CanonicalHeaderKey("Access-Control-Request-Private-Network")
+	hdrKeySecFetch   = http.CanonicalHeaderKey("Sec-Fetch-Site")
+	hdrKeyAdmin      = http.CanonicalHeaderKey("X-Web2Pc-Admin")
+	hdrTunnelKeys    = []string{
+		http.CanonicalHeaderKey("Cf-Connecting-Ip"),
+		http.CanonicalHeaderKey("Cf-Ray"),
+		http.CanonicalHeaderKey("X-Forwarded-For"),
+		http.CanonicalHeaderKey("X-Forwarded-Host"),
+		http.CanonicalHeaderKey("Forwarded"),
+		http.CanonicalHeaderKey("Tailscale-Funnel-Request"),
+	}
 )
 
 type Server struct {
-	port    int
-	store   *config.Store
+	port         int
+	loopV4Port   string
+	loopHostPort string
+	loopV6Port   string
+	store        *config.Store
 	hub     *telemetry.Hub
 	cache   *cache.WorkspaceCache
 	gate    *gate.Manager
@@ -80,6 +94,7 @@ type Server struct {
 	stateBuildMu sync.Mutex
 	stateCacheMu sync.RWMutex
 	stateKey     stateCacheKey
+	stateVerStr  string
 	stateAt      time.Time
 	stateBody    []byte
 	stateGzip    []byte
@@ -137,8 +152,10 @@ func NewServer(
 	eval *safety.Evaluator,
 	sysCol *sysinfo.Collector,
 ) *Server {
+	p := strconv.Itoa(port)
 	return &Server{
-		port: port, store: store, hub: hub, cache: c,
+		port: port, loopV4Port: "127.0.0.1:" + p, loopHostPort: "localhost:" + p, loopV6Port: "[::1]:" + p,
+		store: store, hub: hub, cache: c,
 		gate: gm, exec: em, tunnel: tm, auth: am, mcp: ms, safety: eval, sys: sysCol,
 	}
 }
@@ -352,8 +369,15 @@ func rewritePathToken(r *http.Request) string {
 	return decoded
 }
 
+func firstHeaderVal(h http.Header, key string) string {
+	if v := h[key]; len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
 func (s *Server) securityPreflight(w http.ResponseWriter, r *http.Request) bool {
-	if r.Header.Get("Access-Control-Request-Private-Network") == "true" {
+	if firstHeaderVal(r.Header, hdrKeyPNA) == "true" {
 		w.WriteHeader(http.StatusForbidden)
 		return false
 	}
@@ -361,7 +385,7 @@ func (s *Server) securityPreflight(w http.ResponseWriter, r *http.Request) bool 
 		w.WriteHeader(http.StatusForbidden)
 		return false
 	}
-	if s.isLoopbackHost(r.Host) && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+	if s.isLoopbackHost(r.Host) && r.Method != http.MethodGet && r.Method != http.MethodHead && firstHeaderVal(r.Header, hdrKeySecFetch) == "cross-site" {
 		w.WriteHeader(http.StatusForbidden)
 		return false
 	}
@@ -411,7 +435,7 @@ func (s *Server) authorizeAdminAPI(w http.ResponseWriter, r *http.Request, p str
 	if !strings.HasPrefix(p, "/api/") && !strings.HasPrefix(p, "/ws/") {
 		return true
 	}
-	sec := r.Header.Get("X-Web2Pc-Admin")
+	sec := firstHeaderVal(r.Header, hdrKeyAdmin)
 	if sec == "" && (p == "/api/events" || p == "/api/ws/terminal" || strings.HasPrefix(p, "/ws/terminals/")) {
 		sec = r.URL.Query().Get("admin")
 	}
@@ -536,7 +560,19 @@ func (s *Server) connectionModes() connectionModesResponse {
 }
 
 func (k stateCacheKey) tag() string {
-	return fmt.Sprintf("%d-%d-%d-%d-%d-%s", k.hubVer, k.storeVer, k.inboxVer, k.uiVer, k.histEntries, k.tunnelStat)
+	var buf [96]byte
+	b := strconv.AppendUint(buf[:0], k.hubVer, 10)
+	b = append(b, '-')
+	b = strconv.AppendUint(b, k.storeVer, 10)
+	b = append(b, '-')
+	b = strconv.AppendUint(b, k.inboxVer, 10)
+	b = append(b, '-')
+	b = strconv.AppendUint(b, k.uiVer, 10)
+	b = append(b, '-')
+	b = strconv.AppendInt(b, k.histEntries, 10)
+	b = append(b, '-')
+	b = append(b, k.tunnelStat...)
+	return string(b)
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
@@ -554,15 +590,20 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		tunnelStat:  tun.Status,
 		tunnelURL:   tun.PublicURL,
 	}
+	wantsGzip := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+	if raw, gz, ver, ok := s.getCachedState(key); ok {
+		w.Header().Set("X-State-Ver", ver)
+		if since := r.URL.Query().Get("since_ver"); since != "" && since == ver {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		writeStateJSON(w, raw, gz, wantsGzip)
+		return
+	}
 	ver := key.tag()
 	w.Header().Set("X-State-Ver", ver)
 	if since := strings.TrimSpace(r.URL.Query().Get("since_ver")); since != "" && since == ver {
 		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	wantsGzip := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
-	if raw, gz, ok := s.getCachedState(key); ok {
-		writeStateJSON(w, raw, gz, wantsGzip)
 		return
 	}
 	raw, gz, err := s.rebuildStateSingleflight(key, ver, tun, histStats)
@@ -576,7 +617,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) ([]byte, []byte, error) {
 	s.stateBuildMu.Lock()
 	defer s.stateBuildMu.Unlock()
-	if raw, gz, ok := s.getCachedState(key); ok {
+	if raw, gz, _, ok := s.getCachedState(key); ok {
 		return raw, gz, nil
 	}
 	b, err := json.Marshal(s.buildStateResponse(ver, tun, histStats))
@@ -584,22 +625,23 @@ func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tun
 		return nil, nil, err
 	}
 	gz := compressGzipFast(b)
-	s.putCachedState(key, b, gz)
+	s.putCachedState(key, ver, b, gz)
 	return b, gz, nil
 }
 
-func (s *Server) getCachedState(key stateCacheKey) ([]byte, []byte, bool) {
+func (s *Server) getCachedState(key stateCacheKey) ([]byte, []byte, string, bool) {
 	s.stateCacheMu.RLock()
 	defer s.stateCacheMu.RUnlock()
 	if s.stateBody != nil && s.stateKey == key && time.Since(s.stateAt) < stateCacheTTL {
-		return s.stateBody, s.stateGzip, true
+		return s.stateBody, s.stateGzip, s.stateVerStr, true
 	}
-	return nil, nil, false
+	return nil, nil, "", false
 }
 
-func (s *Server) putCachedState(key stateCacheKey, body, gz []byte) {
+func (s *Server) putCachedState(key stateCacheKey, ver string, body, gz []byte) {
 	s.stateCacheMu.Lock()
 	s.stateKey = key
+	s.stateVerStr = ver
 	s.stateAt = time.Now()
 	s.stateBody = body
 	s.stateGzip = gz
@@ -978,14 +1020,20 @@ func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entry": entry})
 }
 
+type logsResponse struct {
+	Logs       []telemetry.LogEntry `json:"logs"`
+	Level      string               `json:"level"`
+	MaxEntries int                  `json:"max_entries"`
+}
+
 func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit := parseQueryInt(r, "limit", 500)
 	entries := s.hub.FilterLogs(q.Get("level"), q.Get("component"), q.Get("device"), q.Get("session_id"), q.Get("tool"), q.Get("q"), limit)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"logs":        entries,
-		"level":       s.hub.Level(),
-		"max_entries": s.hub.MaxLogs(),
+	writeJSON(w, http.StatusOK, logsResponse{
+		Logs:       entries,
+		Level:      s.hub.Level(),
+		MaxEntries: s.hub.MaxLogs(),
 	})
 }
 
@@ -1000,16 +1048,15 @@ func (s *Server) handleClearLogs(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) isLoopbackHost(host string) bool {
-	h := strings.ToLower(host)
-	p := strconv.Itoa(s.port)
-	return h == "127.0.0.1:"+p || h == "localhost:"+p || h == "[::1]:"+p ||
-		h == "127.0.0.1" || h == "localhost" || h == "[::1]"
+	return host == s.loopV4Port || host == s.loopHostPort || host == s.loopV6Port ||
+		host == "127.0.0.1" || host == "localhost" || host == "[::1]" ||
+		strings.EqualFold(host, s.loopHostPort) || strings.EqualFold(host, "localhost")
 }
 
 func (s *Server) isLocalAdmin(r *http.Request) bool {
 	if s.store.BlockAdminOnTunnels() {
-		for _, hdr := range []string{"Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "Tailscale-Funnel-Request"} {
-			if r.Header.Get(hdr) != "" {
+		for _, hdr := range hdrTunnelKeys {
+			if firstHeaderVal(r.Header, hdr) != "" {
 				return false
 			}
 		}
@@ -1209,9 +1256,13 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	b := buf.Bytes()
 	h := w.Header()
 	h["Content-Type"] = hdrJSONContent
-	h["Content-Length"] = []string{strconv.Itoa(len(b))}
-	w.WriteHeader(code)
-	_, _ = w.Write(b)
+	if code == http.StatusOK && len(b) <= 2048 {
+		_, _ = w.Write(b)
+	} else {
+		h["Content-Length"] = []string{strconv.Itoa(len(b))}
+		w.WriteHeader(code)
+		_, _ = w.Write(b)
+	}
 	if buf.Cap() <= 1024*1024 {
 		jsonBufPool.Put(buf)
 	}

@@ -120,20 +120,30 @@ func (h *Hub) ClientNameForSession(sessionID string) string {
 	return name
 }
 
-// FilterLogs returns newest-first logs matching optional filters.
+// FilterLogs returns newest-first logs matching optional filters without cloning the full ring.
 func (h *Hub) FilterLogs(level, component, device, sessionID, tool, query string, limit int) []LogEntry {
-	all := h.ListLogs()
 	lvl := strings.ToLower(strings.TrimSpace(level))
 	comp := strings.ToUpper(strings.TrimSpace(component))
 	dev := strings.ToLower(strings.TrimSpace(device))
 	sess := strings.TrimSpace(sessionID)
 	tl := strings.ToLower(strings.TrimSpace(tool))
 	q := strings.ToLower(strings.TrimSpace(query))
-	if limit <= 0 || limit > len(all) {
-		limit = len(all)
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.logCount == 0 {
+		return []LogEntry{}
 	}
-	out := make([]LogEntry, 0, min(limit, len(all)))
-	for _, e := range all {
+	if limit <= 0 || limit > h.logCount {
+		limit = h.logCount
+	}
+	capN := h.logCap
+	if capN <= 0 {
+		capN = len(h.logs)
+	}
+	out := make([]LogEntry, 0, min(limit, 64))
+	for i := h.logCount - 1; i >= 0; i-- {
+		e := h.logs[(h.logHead+i)%capN]
 		if !matchLogEntry(e, lvl, comp, dev, sess, tl, q) {
 			continue
 		}
