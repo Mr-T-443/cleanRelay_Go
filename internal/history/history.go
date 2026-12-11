@@ -131,18 +131,18 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 		cfg.MaxOutputStoreBytes = defaultMaxOutBytes
 	}
 	s := &Store{
-		db:         db,
-		dbPath:     dbPath,
-		cfg:        cfg,
-		scrubFn:    scrubFn,
-		writeCh:    make(chan asyncWriteItem, asyncQueueCap),
-		writerDone: make(chan struct{}),
+		db:      db,
+		dbPath:  dbPath,
+		cfg:     cfg,
+		scrubFn: scrubFn,
 	}
 	if err := s.prepareStatements(); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
 	s.refreshCountersLocked()
+	s.writeCh = make(chan asyncWriteItem, asyncQueueCap)
+	s.writerDone = make(chan struct{})
 	go s.writerLoop()
 	return s, nil
 }
@@ -216,7 +216,7 @@ func (s *Store) Close() error {
 	}
 	s.closeMu.Unlock()
 
-	if ch != nil {
+	if ch != nil && done != nil {
 		<-done
 	}
 
@@ -429,7 +429,47 @@ func initSchema(db *sql.DB) error {
 			return fmt.Errorf("init history schema: %w", err)
 		}
 	}
+	return migrateSessionsSchema(db)
+}
+
+func migrateSessionsSchema(db *sql.DB) error {
+	cols, err := tableColumns(db, "sessions")
+	if err != nil {
+		return err
+	}
+	renames := [][2]string{
+		{"started_at_utc", "created_at"},
+		{"last_seen_at_utc", "last_seen_at"},
+	}
+	for _, r := range renames {
+		if cols[r[0]] && !cols[r[1]] {
+			q := fmt.Sprintf("ALTER TABLE sessions RENAME COLUMN %s TO %s", r[0], r[1])
+			if _, err := db.Exec(q); err != nil {
+				return fmt.Errorf("migrate sessions column %s: %w", r[0], err)
+			}
+		}
+	}
 	return nil
+}
+
+func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, fmt.Errorf("inspect %s schema: %w", table, err)
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return nil, fmt.Errorf("scan %s schema: %w", table, err)
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
 }
 
 // UpsertSession creates or refreshes a session record.

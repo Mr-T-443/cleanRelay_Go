@@ -1,8 +1,11 @@
 package history
 
 import (
+	"database/sql"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/security"
@@ -96,4 +99,70 @@ func TestSanitizeFTSProperty(t *testing.T) {
 			rt.Fatalf("Search(%q) failed: %v", q, err)
 		}
 	})
+}
+
+func TestOpenMigratesLegacySessionsSchema(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "history.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(`
+		CREATE TABLE sessions (
+			session_id TEXT PRIMARY KEY,
+			client_name TEXT NOT NULL DEFAULT '',
+			client_version TEXT NOT NULL DEFAULT '',
+			hostname TEXT NOT NULL DEFAULT '',
+			initial_cwd TEXT NOT NULL DEFAULT '',
+			started_at_utc TEXT NOT NULL,
+			last_seen_at_utc TEXT NOT NULL,
+			call_count INTEGER NOT NULL DEFAULT 0
+		);
+		INSERT INTO sessions VALUES ('old-1', 'claude', '1.0', 'host', '/tmp', '2026-01-01T00:00:00Z', '2026-01-01T00:05:00Z', 3);
+	`)
+	_ = raw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(dir, config.HistoryConfig{Enabled: true, MaxEntries: 100, RetentionDays: 30}, nil)
+	if err != nil {
+		t.Fatalf("Open on legacy schema failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sessions, err := st.Sessions(10)
+	if err != nil || len(sessions) != 1 || sessions[0].SessionID != "old-1" || sessions[0].CreatedAt != "2026-01-01T00:00:00Z" {
+		t.Fatalf("unexpected migrated sessions: %+v err=%v", sessions, err)
+	}
+}
+
+func TestOpenPrepareFailureDoesNotDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "history.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(`CREATE TABLE entries (id INTEGER PRIMARY KEY);`)
+	_ = raw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, openErr := Open(dir, config.HistoryConfig{Enabled: true}, nil)
+		done <- openErr
+	}()
+
+	select {
+	case openErr := <-done:
+		if openErr == nil {
+			t.Fatal("expected Open error for incompatible entries schema")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Open deadlocked when prepareStatements failed")
+	}
 }
