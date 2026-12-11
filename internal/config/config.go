@@ -626,6 +626,16 @@ func (s *Store) TerminalConfig() TerminalConfig {
 	return tc
 }
 
+// MCPFlags returns hot-path MCP response flags without cloning slices.
+func (s *Store) MCPFlags() (includeTS, autoBootstrap, includeSys bool) {
+	s.mu.RLock()
+	includeTS = s.settings.MCP.IncludeTimestampAck
+	autoBootstrap = s.settings.MCP.AutoInjectBootstrap
+	includeSys = s.settings.MCP.IncludeSystemInfo
+	s.mu.RUnlock()
+	return includeTS, autoBootstrap, includeSys
+}
+
 // MCPConfig returns the active MCP bootstrap/context behavior settings.
 func (s *Store) MCPConfig() MCPBehaviorConfig {
 	s.mu.RLock()
@@ -1017,17 +1027,25 @@ func isWithinRoot(root, target string) bool {
 	if root == "" {
 		return false
 	}
-	if target == root {
+	if target == root || hasDirPrefix(root, target) {
 		return true
 	}
-	if len(target) > len(root) && strings.HasPrefix(target, root) && target[len(root)] == filepath.Separator {
-		return true
+	if isUnixAbsPair(root, target) {
+		return root == "/"
 	}
 	rel, err := filepath.Rel(root, target)
 	if err != nil {
 		return false
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func hasDirPrefix(root, target string) bool {
+	return len(target) > len(root) && target[len(root)] == filepath.Separator && strings.HasPrefix(target, root)
+}
+
+func isUnixAbsPair(a, b string) bool {
+	return filepath.Separator == '/' && len(a) > 0 && a[0] == '/' && len(b) > 0 && b[0] == '/'
 }
 
 func pushRecent(list []string, item string) []string {

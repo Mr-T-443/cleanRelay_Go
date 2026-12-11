@@ -24,7 +24,7 @@ const (
 	maxTreeFiles       = 8000
 	maxWarmFiles       = 500
 	maxWatchedDirs     = 2048
-	sweepInterval      = 5 * time.Second
+	sweepInterval      = 15 * time.Second
 	debounceInterval   = 60 * time.Millisecond
 )
 
@@ -182,11 +182,7 @@ func (c *WorkspaceCache) StopWatcher() {
 }
 
 func (c *WorkspaceCache) GetFile(path string, forceRefresh bool, maxBytes int64) (FileSnapshot, bool, error) {
-	st, err := os.Stat(path)
-	if err != nil {
-		return FileSnapshot{}, false, err
-	}
-	return c.GetFileWithStat(path, st, forceRefresh, maxBytes)
+	return c.getFileInternal(path, nil, forceRefresh, maxBytes, true)
 }
 
 // GetFileWithStat retrieves a cached or fresh FileSnapshot reusing an existing os.FileInfo.
@@ -223,20 +219,7 @@ func (c *WorkspaceCache) PeekRaw(path string, forceRefresh bool, maxBytes int64)
 }
 
 func statRegularFile(path string, st os.FileInfo, maxBytes int64) (fileStamp, error) {
-	if st == nil {
-		var err error
-		st, err = os.Stat(path)
-		if err != nil {
-			return fileStamp{}, err
-		}
-	}
-	if st.IsDir() {
-		return fileStamp{}, fmt.Errorf("%s is a directory", path)
-	}
-	if maxBytes > 0 && st.Size() > maxBytes {
-		return fileStamp{}, fmt.Errorf("file too large (%d bytes, limit %d)", st.Size(), maxBytes)
-	}
-	return extractFileStamp(st), nil
+	return statRegularStamp(path, st, maxBytes)
 }
 
 func (c *WorkspaceCache) hasHeadroom(size int64) bool {
@@ -325,8 +308,8 @@ func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
 }
 
 func verifyUnchanged(path string, want fileStamp) bool {
-	post, err := os.Stat(path)
-	return err == nil && extractFileStamp(post) == want
+	post, _, err := statFileStamp(path)
+	return err == nil && post == want
 }
 
 func (c *WorkspaceCache) bumpStaleBypass() {
@@ -586,6 +569,12 @@ func (c *WorkspaceCache) warmWorkspace(root string) {
 }
 
 func (c *WorkspaceCache) SweepStale() int {
+	c.mu.RLock()
+	empty := len(c.files) == 0 && len(c.dirs) == 0 && len(c.trees) == 0
+	c.mu.RUnlock()
+	if empty {
+		return 0
+	}
 	fKeys, fMeta, dMeta, tMeta := c.snapshotMeta()
 	staleFiles := findStaleFiles(fKeys, fMeta)
 	staleDirs := findStaleDirs(dMeta)
@@ -840,8 +829,8 @@ func findStaleFiles(keys []string, meta map[string]fileStamp) []string {
 	var stale []string
 	for _, k := range keys {
 		want := meta[k]
-		st, err := os.Stat(k)
-		if err != nil || extractFileStamp(st) != want {
+		got, _, err := statFileStamp(k)
+		if err != nil || got != want {
 			stale = append(stale, k)
 		}
 	}
@@ -851,8 +840,8 @@ func findStaleFiles(keys []string, meta map[string]fileStamp) []string {
 func findStaleDirs(meta map[string]fileStamp) []string {
 	var stale []string
 	for k, want := range meta {
-		st, err := os.Stat(k)
-		if err != nil || extractFileStamp(st) != want {
+		got, _, err := statFileStamp(k)
+		if err != nil || got != want {
 			stale = append(stale, k)
 		}
 	}

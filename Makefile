@@ -23,7 +23,7 @@ ifeq ($(GO),)
 $(error "go toolchain not found in PATH — install Go 1.24+ before building")
 endif
 
-.PHONY: run debug release native cross-build kill download install uninstall test fuzz bench stress profile pgo pgo-release pgo-native perf-check clean clean-all audit web web-install web-check web-dev
+.PHONY: run debug release native cross-build kill download install uninstall test fuzz bench bench-save stress stress-lowmem profile perf-stat pgo pgo-release pgo-native perf-check clean clean-all audit web web-install web-check web-dev
 
 web-install:
 ifeq ($(NPM),)
@@ -123,8 +123,21 @@ fuzz:
 bench:
 	$(GO) test -run=^$$ -bench=. -benchmem -benchtime=500ms ./internal/...
 
+bench-save:
+	@mkdir -p profiles
+	$(GO) test -run=^$$ -bench=. -benchmem -count=3 -benchtime=300ms ./internal/... | tee profiles/bench-latest.txt
+
 stress:
 	$(GO) run ./cmd/cr-bench -workers=8 -duration=1500ms
+
+stress-lowmem:
+	GOMAXPROCS=2 GOMEMLIMIT=96MiB $(GO) run ./cmd/cr-bench -workers=4 -duration=1500ms
+
+perf-stat:
+	@mkdir -p profiles
+	$(GO) build -o profiles/cr-bench ./cmd/cr-bench
+	perf stat -e cycles,instructions,branches,branch-misses,cache-references,cache-misses,L1-dcache-loads,L1-dcache-load-misses,context-switches,page-faults ./profiles/cr-bench -workers=8 -duration=1500ms
+	@rm -f profiles/cr-bench
 
 profile:
 	@mkdir -p profiles

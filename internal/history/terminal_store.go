@@ -182,12 +182,12 @@ func (s *Store) ReadTerminalTranscript(sessionID string, limit int) (TerminalSes
 	if !ok {
 		return TerminalSessionRecord{}, nil, fmt.Errorf("terminal session %q not found in history", sessionID)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return rec, nil, nil
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.queryReadCached(`
 		SELECT id, session_id, timestamp_utc, text
 		FROM terminal_chunks WHERE session_id = ?
 		ORDER BY id DESC LIMIT ?
@@ -214,12 +214,12 @@ func (s *Store) ListTerminalSessions(limit int) ([]TerminalSessionRecord, error)
 		return []TerminalSessionRecord{}, nil
 	}
 	limit = clampLimit(limit)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return []TerminalSessionRecord{}, nil
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.queryReadCached(`
 		SELECT id, name, kind, profile, host, command, cwd, status, exit_code, cols, rows, started_at, updated_at
 		FROM terminal_sessions ORDER BY updated_at DESC LIMIT ?
 	`, limit)
@@ -243,12 +243,12 @@ func (s *Store) GetTerminalSession(id string) (TerminalSessionRecord, bool, erro
 	if s == nil {
 		return TerminalSessionRecord{}, false, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return TerminalSessionRecord{}, false, nil
 	}
-	row := s.db.QueryRow(`
+	row := s.readDB.QueryRow(`
 		SELECT id, name, kind, profile, host, command, cwd, status, exit_code, cols, rows, started_at, updated_at
 		FROM terminal_sessions WHERE id = ?
 	`, id)
@@ -277,12 +277,12 @@ func (s *Store) SearchTerminalHistory(rawQuery string, limit int) ([]TerminalChu
 		return []TerminalChunkHit{}, nil
 	}
 	limit = clampLimit(limit)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return []TerminalChunkHit{}, nil
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.queryReadCached(`
 		SELECT c.session_id, COALESCE(ts.name, ''), COALESCE(ts.kind, ''), COALESCE(ts.profile, ''), COALESCE(ts.command, ''),
 		       c.timestamp_utc, snippet(terminal_chunks_fts, 1, '[', ']', '...', 24)
 		FROM terminal_chunks_fts

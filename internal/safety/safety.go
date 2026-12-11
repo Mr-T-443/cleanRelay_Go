@@ -66,8 +66,9 @@ type rule struct {
 }
 
 type Evaluator struct {
-	homeDir string
-	policy  Policy
+	homeDir    string
+	homeLower  string
+	policy     Policy
 }
 
 var destructiveCmdRules = []rule{
@@ -147,7 +148,12 @@ var highRiskCmdRules = []rule{
 }
 
 func NewEvaluator(homeDir string, p Policy) *Evaluator {
-	return &Evaluator{homeDir: filepath.Clean(homeDir), policy: p}
+	clean := filepath.Clean(homeDir)
+	low := ""
+	if clean != "" && clean != "." {
+		low = strings.TrimRight(strings.ToLower(filepath.ToSlash(clean)), "/")
+	}
+	return &Evaluator{homeDir: clean, homeLower: low, policy: p}
 }
 
 func (e *Evaluator) SetPolicy(p Policy) { e.policy = p }
@@ -278,7 +284,7 @@ func (e *Evaluator) evalPaths(in Input, mutating bool) Verdict {
 
 func (e *Evaluator) checkOnePath(resolved string, mutating bool) Verdict {
 	clean := filepath.Clean(resolved)
-	slash := strings.ToLower(filepath.ToSlash(clean))
+	slash := toLowerSlash(clean)
 
 	if e.policy.BlockCredentials {
 		if v := e.checkCredentialPath(clean, slash, mutating); v.Action != ActionAllow {
@@ -295,7 +301,7 @@ func (e *Evaluator) checkOnePath(resolved string, mutating bool) Verdict {
 }
 
 func (e *Evaluator) checkCredentialPath(clean, slash string, mutating bool) Verdict {
-	if e.homeDir != "" && isPrefixPath(filepath.ToSlash(e.homeDir), filepath.ToSlash(clean)) {
+	if e.homeLower != "" && hasPathPrefixLower(e.homeLower, slash) {
 		return Verdict{
 			Action: ActionBlock, RuleID: "cred-cleanrelay-home", Category: "credential_access",
 			Reason: "access to cleanRelay config/token directory is blocked",
@@ -307,7 +313,7 @@ func (e *Evaluator) checkCredentialPath(clean, slash string, mutating bool) Verd
 			Reason: "access to private key or credential store is blocked: " + filepath.Base(clean),
 		}
 	}
-	if !mutating && isEnvOrKeyFile(filepath.Base(slash)) {
+	if !mutating && isEnvOrKeyFile(pathBaseSlash(slash)) {
 		act := ActionWarn
 		if e.policy.EscalateHighRisk {
 			act = ActionConfirm
@@ -322,27 +328,67 @@ func (e *Evaluator) checkCredentialPath(clean, slash string, mutating bool) Verd
 
 func normalizeCmd(raw string) string {
 	// Collapse backslash line continuations and single-char escapes (e.g. r\m -> rm)
-	s := strings.ReplaceAll(raw, "\\\n", " ")
-	s = strings.ReplaceAll(s, "\\", "")
-	s = strings.ReplaceAll(s, "'", "")
-	s = strings.ReplaceAll(s, "\"", "")
+	s := raw
+	if strings.IndexByte(s, '\\') >= 0 {
+		s = strings.ReplaceAll(s, "\\\n", " ")
+		s = strings.ReplaceAll(s, "\\", "")
+	}
+	if strings.IndexByte(s, '\'') >= 0 {
+		s = strings.ReplaceAll(s, "'", "")
+	}
+	if strings.IndexByte(s, '"') >= 0 {
+		s = strings.ReplaceAll(s, "\"", "")
+	}
 	return strings.Join(strings.Fields(s), " ")
 }
 
-func isPrefixPath(prefix, target string) bool {
-	p := strings.TrimRight(strings.ToLower(prefix), "/")
-	t := strings.ToLower(target)
-	return t == p || strings.HasPrefix(t, p+"/")
+func toLowerSlash(clean string) string {
+	s := clean
+	if filepath.Separator != '/' {
+		s = filepath.ToSlash(s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func pathBaseSlash(slash string) string {
+	if idx := strings.LastIndexByte(slash, '/'); idx >= 0 {
+		return slash[idx+1:]
+	}
+	return slash
+}
+
+func hasPathPrefixLower(prefixLower, targetLower string) bool {
+	if !strings.HasPrefix(targetLower, prefixLower) {
+		return false
+	}
+	return len(targetLower) == len(prefixLower) || targetLower[len(prefixLower)] == '/'
+}
+
+var sensitiveCredMarkers = []struct {
+	needle string
+	suffix string
+}{
+	{"/.ssh/id_", "/.ssh/id_"},
+	{"/.ssh/authorized_keys", "/.ssh/authorized_keys"},
+	{"/.aws/credentials", "/.aws/credentials"},
+	{"/.kube/config", "/.kube/config"},
+	{"/.gnupg/", "/.gnupg"},
+	{"/.netrc", "/.netrc"},
+	{"/.docker/config.json", "/.docker/config.json"},
+	{"/.git-credentials", "/.git-credentials"},
+	{"/etc/shadow", "/etc/shadow"},
+	{"/etc/gshadow", "/etc/gshadow"},
+	{"/etc/sudoers", "/etc/sudoers"},
 }
 
 func isSensitiveCredentialPath(slash string) bool {
-	markers := []string{
-		"/.ssh/id_", "/.ssh/authorized_keys", "/.aws/credentials",
-		"/.kube/config", "/.gnupg/", "/.netrc", "/.docker/config.json",
-		"/.git-credentials", "/etc/shadow", "/etc/gshadow", "/etc/sudoers",
-	}
-	for _, m := range markers {
-		if strings.Contains(slash, m) || strings.HasSuffix(slash, strings.TrimSuffix(m, "/")) {
+	for _, m := range sensitiveCredMarkers {
+		if strings.Contains(slash, m.needle) || (m.suffix != m.needle && strings.HasSuffix(slash, m.suffix)) {
 			return true
 		}
 	}
@@ -355,17 +401,18 @@ func isEnvOrKeyFile(base string) bool {
 		strings.HasSuffix(base, ".p12")
 }
 
+var systemPathPrefixes = []string{
+	"/etc", "/boot", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+	"/sys", "/proc", "/dev", "/system", "/library",
+	"c:/windows", "c:/program files", "c:/program files (x86)",
+}
+
 func isSystemPath(slash string) bool {
-	sysPrefixes := []string{
-		"/etc", "/boot", "/usr", "/bin", "/sbin", "/lib", "/lib64",
-		"/sys", "/proc", "/dev", "/system", "/library",
-		"c:/windows", "c:/program files", "c:/program files (x86)",
-	}
 	if slash == "/" {
 		return true
 	}
-	for _, p := range sysPrefixes {
-		if isPrefixPath(p, slash) {
+	for _, p := range systemPathPrefixes {
+		if hasPathPrefixLower(p, slash) {
 			return true
 		}
 	}

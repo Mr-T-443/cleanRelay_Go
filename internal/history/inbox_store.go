@@ -140,12 +140,12 @@ func (s *Store) ListInboxHistory(status, sessionID, query string, limit int) ([]
 	}
 	q += " ORDER BY rowid DESC LIMIT ?"
 	args = append(args, limit)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return []InboxRecord{}, nil
 	}
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.queryReadCached(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -193,12 +193,12 @@ func (s *Store) LoadInboxMessages(limit int) ([]InboxRecord, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return nil, nil
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.queryReadCached(`
 		SELECT id, text, category, priority, status, target_session, created_at, delivered_at, acknowledged_at, session_id, delivered_tool, ack_note
 		FROM inbox_messages ORDER BY rowid ASC LIMIT ?
 	`, limit)
@@ -230,12 +230,12 @@ func (s *Store) SearchFiltered(rawQuery, sessionID, toolName, target string, err
 	}
 	limit = clampLimit(limit)
 	query, args := buildFilteredSearchQuery(ftsExpr, sessionID, toolName, target, errorsOnly, limit)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return []EntrySummary{}, nil
 	}
-	rows, err := s.queryCachedLocked(query, args...)
+	rows, err := s.queryReadCached(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -251,12 +251,12 @@ func (s *Store) RecentFiltered(sessionID, toolName, target string, errorsOnly bo
 	s.Flush()
 	limit = clampLimit(limit)
 	query, args := buildFilteredRecentQuery(sessionID, toolName, target, errorsOnly, limit)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return []EntrySummary{}, nil
 	}
-	rows, err := s.queryCachedLocked(query, args...)
+	rows, err := s.queryReadCached(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -324,12 +324,12 @@ func (s *Store) ExportJSONL(w io.Writer, sessionID, toolName, target string, err
 	q += " ORDER BY id DESC LIMIT ?"
 	args = append(args, limit)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return 0, nil
 	}
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.readDB.Query(q, args...)
 	if err != nil {
 		return 0, err
 	}

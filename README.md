@@ -18,7 +18,10 @@
   - `write` — Atomic full writes, `append`, line patches, snippet `old`/`new` or `edits[]` (with nearest-line fuzzy `ERR_EDIT_MISMATCH` hints), compact JSON `WriteAck` by default (`dry_run`/`diff` for full unified diffs), and concurrent `files[]` with deadlock-free per-path locks locally and atomic SFTP temp+rename remotely.
 - **Structured AI Ergonomics & Multi-Target Cache:**
   - Unified JSON `ToolError` envelope across 12 stable error codes (`ERR_INVALID_ARGS`, `ERR_NOT_FOUND`, `ERR_JAIL_VIOLATION`, `ERR_SAFETY_BLOCKED`, `ERR_READONLY_MODE`, `ERR_PERMISSION_DENIED`, `ERR_APPROVAL_TIMEOUT`, `ERR_EDIT_MISMATCH`, `ERR_CMD_TIMEOUT`, `ERR_SSH_CONNECTION`, `ERR_USER_CONTROL`, `ERR_INTERNAL`) with `retryable`, `hint`, and `details`.
-  - Target-namespaced `WorkspaceCache` with shared global memory cap: stat-validated LRU + multi-root `fsnotify` watcher with custom exclude globs/depth locally, plus opt-in per-SSH-profile TTL caching with instant auto-invalidation on remote mutations.
+  - Target-namespaced `WorkspaceCache` with shared global memory cap: direct `syscall.Stat`-validated LRU + multi-root `fsnotify` watcher with custom exclude globs/depth locally, plus opt-in per-SSH-profile TTL caching with instant auto-invalidation on remote mutations.
+- **High-Throughput & Low-Resource Runtime (PC, Edge & Android):**
+  - Pooled-buffer JSON-RPC 2.0 `tools/call` fast path with transparent `go-sdk` fallback, concurrent SQLite WAL `query_only` read pool + prepared statement cache, true in-place circular terminal ring buffers, lock-free atomic secret redaction, and SIMD-assisted case-insensitive search.
+  - Battery- and mobile-friendly idle behavior: zero background telemetry timer wakeups when no WebUI dashboard tab is connected, and automatic hardware/OS-scaled soft `GOMEMLIMIT` (`64–128 MiB` on Android / ≤2 GiB RAM, `256–512 MiB` on desktop/server; overridable via `GOMEMLIMIT`).
 - **Security & Split-Horizon Networking:**
   - Constant-time token verification (`Authorization: Bearer`, `x-cleanrelay-token`, `x-web2pc-token`, `/mcp/<tok>`), atomic `0600` persistence, and live rotation (`POST /api/token/rotate`).
   - Automatic longest-first secret redaction across logs, audit trails, SSE streams, SQLite history, terminal transcripts, and tool outputs.
@@ -112,7 +115,10 @@ make cross-build  # Parallel build of 12 OS/arch targets into dist/
 make test         # Run go test -race -v ./...
 make fuzz         # Run native Go fuzz tests (INI, path jail, FTS5, shell quoting)
 make bench        # Run all package benchmarks with -benchmem
+make bench-save   # Run 3-iteration package benchmarks and save to profiles/bench-latest.txt
 make stress       # Run end-to-end concurrent HTTP/MCP/WebUI load & leak tester (cmd/cr-bench)
+make stress-lowmem # Run constrained stress test (GOMAXPROCS=2, GOMEMLIMIT=96MiB)
+make perf-stat    # Run cr-bench under Linux perf stat hardware counters
 make profile      # Capture pprof CPU/memory profiles in profiles/ and print top hotspots
 make audit        # Run lizard (CC <= 10), go vet ./..., and tsc --noEmit
 make install      # Install ./cleanrelay into ~/.local/bin

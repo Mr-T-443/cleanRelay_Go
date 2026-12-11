@@ -2,16 +2,21 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"cleanrelay/internal/security"
 	"cleanrelay/internal/telemetry"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const reqCtxKey ctxKey = "call_tool_req"
+const (
+	reqCtxKey        ctxKey = "call_tool_req"
+	directMetaCtxKey ctxKey = "direct_call_meta"
+)
 
 func withToolRequest(ctx context.Context, req *mcp.CallToolRequest) context.Context {
 	if req == nil {
@@ -22,6 +27,13 @@ func withToolRequest(ctx context.Context, req *mcp.CallToolRequest) context.Cont
 
 func extractUsageFromContext(ctx context.Context, reqBytes int) telemetry.UsageMetrics {
 	u := telemetry.UsageMetrics{ReqBytes: reqBytes}
+	if dm, ok := ctx.Value(directMetaCtxKey).(directCallMeta); ok {
+		applyMetaMap(&u, dm.meta)
+		if dm.header != nil {
+			applyUsageHeaders(&u, dm.header)
+		}
+		return u
+	}
 	req, _ := ctx.Value(reqCtxKey).(*mcp.CallToolRequest)
 	if req == nil {
 		return u
@@ -33,6 +45,19 @@ func extractUsageFromContext(ctx context.Context, reqBytes int) telemetry.UsageM
 		applyUsageHeaders(&u, extra.Header)
 	}
 	return u
+}
+
+func marshalArgsForAudit(ctx context.Context, args any) string {
+	if ex, ok := args.(execInput); ok && ex.Password != "" {
+		ex.Password = security.RedactedPlaceholder
+		b, _ := json.Marshal(ex)
+		return string(b)
+	}
+	if dm, ok := ctx.Value(directMetaCtxKey).(directCallMeta); ok && len(dm.rawArgs) > 0 {
+		return string(dm.rawArgs)
+	}
+	b, _ := json.Marshal(args)
+	return string(b)
 }
 
 func applyMetaMap(u *telemetry.UsageMetrics, meta map[string]any) {

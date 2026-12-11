@@ -223,6 +223,9 @@ func loadStore(f cliFlags, proj string) (*config.Store, error) {
 }
 
 func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Listener, port int, dual bool) {
+	if limit := sysinfo.ApplyAdaptiveMemoryLimit(); limit > 0 {
+		hub.Log(telemetry.LevelDebug, "SYS", "Adaptive GOMEMLIMIT=%dMB", limit/(1024*1024))
+	}
 	st := store.Get()
 	redactor := security.NewRedactor(store.Secrets()...)
 	hub.SetRedactor(redactor.Scrub)

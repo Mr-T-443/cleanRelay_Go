@@ -161,17 +161,30 @@ func NewServer(
 }
 
 // StartTelemetryLoop broadcasts a single shared 2s live_tick only while dashboard tabs are connected.
+// Sleeps with zero timer wakeups when no subscribers are active (battery/mobile friendly).
 func (s *Server) StartTelemetryLoop(ctx context.Context) {
+	for {
+		if !s.hub.WaitForSubscribers(ctx) {
+			return
+		}
+		if !s.runActiveTelemetryTicks(ctx) {
+			return
+		}
+	}
+}
+
+func (s *Server) runActiveTelemetryTicks(ctx context.Context) bool {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-ticker.C:
-			if s.hub.HasSubscribers() {
-				s.hub.Broadcast(telemetry.Event{Type: "live_tick", Data: s.liveSnapshot()})
+			if !s.hub.HasSubscribers() {
+				return true
 			}
+			s.hub.Broadcast(telemetry.Event{Type: "live_tick", Data: s.liveSnapshot()})
 		}
 	}
 }
@@ -592,10 +605,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		tunnelStat:  tun.Status,
 		tunnelURL:   tun.PublicURL,
 	}
+	sinceVer := extractSinceVer(r.URL.RawQuery)
 	wantsGzip := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
 	if raw, gz, ver, ok := s.getCachedState(key); ok {
 		w.Header().Set("X-State-Ver", ver)
-		if since := r.URL.Query().Get("since_ver"); since != "" && since == ver {
+		if sinceVer != "" && sinceVer == ver {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -604,7 +618,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 	ver := key.tag()
 	w.Header().Set("X-State-Ver", ver)
-	if since := strings.TrimSpace(r.URL.Query().Get("since_ver")); since != "" && since == ver {
+	if sinceVer != "" && sinceVer == ver {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -614,6 +628,20 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeStateJSON(w, raw, gz, wantsGzip)
+}
+
+func extractSinceVer(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	if strings.HasPrefix(rawQuery, "since_ver=") && strings.IndexByte(rawQuery, '&') < 0 && strings.IndexByte(rawQuery, '%') < 0 {
+		return strings.TrimSpace(rawQuery[len("since_ver="):])
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(q.Get("since_ver"))
 }
 
 func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) ([]byte, []byte, error) {
@@ -1030,7 +1058,7 @@ type logsResponse struct {
 
 func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit := parseQueryInt(r, "limit", 500)
+	limit := parseQueryIntFromValues(q, "limit", 500)
 	entries := s.hub.FilterLogs(q.Get("level"), q.Get("component"), q.Get("device"), q.Get("session_id"), q.Get("tool"), q.Get("q"), limit)
 	writeJSON(w, http.StatusOK, logsResponse{
 		Logs:       entries,

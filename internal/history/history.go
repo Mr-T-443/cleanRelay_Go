@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,6 +104,7 @@ type Store struct {
 	mu              sync.Mutex
 	closeMu         sync.RWMutex
 	db              *sql.DB
+	readDB          *sql.DB
 	dbPath          string
 	cfg             config.HistoryConfig
 	scrubFn         func(string) string
@@ -124,7 +126,8 @@ type Store struct {
 	stmtBumpSession *sql.Stmt
 	stmtSearchFTS   *sql.Stmt
 	stmtReadEntry   *sql.Stmt
-	queryStmts      map[string]*sql.Stmt
+	readStmtMu      sync.RWMutex
+	readStmts       map[string]*sql.Stmt
 	writeCh         chan asyncWriteItem
 	writerDone      chan struct{}
 	pendingWrites   atomic.Int64
@@ -154,16 +157,22 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 		return nil, err
 	}
 	_ = os.Chmod(dbPath, 0o600)
+	readDB, err := openReadPool(dbPath)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if cfg.MaxOutputStoreBytes <= 0 {
 		cfg.MaxOutputStoreBytes = defaultMaxOutBytes
 	}
 	s := &Store{
 		db:            db,
+		readDB:        readDB,
 		dbPath:        dbPath,
 		cfg:           cfg,
 		scrubFn:       scrubFn,
 		knownSessions: make(map[string]struct{}, 16),
-		queryStmts:    make(map[string]*sql.Stmt, 8),
+		readStmts:     make(map[string]*sql.Stmt, 8),
 	}
 	if err := s.prepareStatements(); err != nil {
 		_ = s.Close()
@@ -174,6 +183,18 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 	s.writerDone = make(chan struct{})
 	go s.writerLoop()
 	return s, nil
+}
+
+func openReadPool(dbPath string) (*sql.DB, error) {
+	readDSN := dbPath + "?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)&_pragma=mmap_size(67108864)"
+	rdb, err := sql.Open("sqlite", readDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open history read pool: %w", err)
+	}
+	conns := max(2, min(runtime.NumCPU(), 4))
+	rdb.SetMaxOpenConns(conns)
+	rdb.SetMaxIdleConns(conns)
+	return rdb, nil
 }
 
 // SetErrorCallback registers a non-blocking callback invoked whenever a history write fails.
@@ -255,7 +276,7 @@ func (s *Store) prepareStatements() error {
 	`); err != nil {
 		return fmt.Errorf("prepare bump session: %w", err)
 	}
-	if s.stmtSearchFTS, err = s.db.Prepare(`
+	if s.stmtSearchFTS, err = s.readDB.Prepare(`
 		SELECT e.id, e.session_id, e.timestamp_utc, e.tool_name, e.target, e.arguments_json,
 		       snippet(entries_fts, -1, '[', ']', '...', 24),
 		       e.is_error, e.duration_ms, e.elevated,
@@ -268,7 +289,7 @@ func (s *Store) prepareStatements() error {
 	`); err != nil {
 		return fmt.Errorf("prepare search fts: %w", err)
 	}
-	if s.stmtReadEntry, err = s.db.Prepare(`
+	if s.stmtReadEntry, err = s.readDB.Prepare(`
 		SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated,
 		       status, decision, error_code, working_dir, cache_hit
 		FROM entries WHERE id = ?
@@ -278,7 +299,7 @@ func (s *Store) prepareStatements() error {
 	return nil
 }
 
-// Close flushes pending async writes and releases prepared statements and SQLite connection.
+// Close flushes pending async writes and releases prepared statements and SQLite connections.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -300,9 +321,15 @@ func (s *Store) Close() error {
 		<-done
 	}
 
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closeStatementsLocked()
+	if s.readDB != nil {
+		_ = s.readDB.Close()
+		s.readDB = nil
+	}
 	if s.db == nil {
 		return nil
 	}
@@ -318,12 +345,14 @@ func (s *Store) closeStatementsLocked() {
 			_ = st.Close()
 		}
 	}
-	for k, st := range s.queryStmts {
+	s.readStmtMu.Lock()
+	for k, st := range s.readStmts {
 		if st != nil {
 			_ = st.Close()
 		}
-		delete(s.queryStmts, k)
+		delete(s.readStmts, k)
 	}
+	s.readStmtMu.Unlock()
 	s.stmtInsertEntry, s.stmtBumpSession, s.stmtSearchFTS, s.stmtReadEntry = nil, nil, nil, nil
 }
 
@@ -862,12 +891,12 @@ func (s *Store) Sessions(limit int) ([]SessionRecord, error) {
 	}
 	s.Flush()
 	limit = clampLimit(limit)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return []SessionRecord{}, nil
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.queryReadCached(`
 		SELECT session_id, client_name, client_version, hostname, initial_cwd, created_at, last_seen_at, call_count
 		FROM sessions ORDER BY last_seen_at DESC LIMIT ?
 	`, limit)
@@ -875,13 +904,13 @@ func (s *Store) Sessions(limit int) ([]SessionRecord, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]SessionRecord, 0, limit)
+	out := make([]SessionRecord, 0, min(limit, 32))
 	for rows.Next() {
-		var r SessionRecord
+		out = append(out, SessionRecord{})
+		r := &out[len(out)-1]
 		if err := rows.Scan(&r.SessionID, &r.ClientName, &r.ClientVersion, &r.Hostname, &r.InitialCWD, &r.CreatedAt, &r.LastSeenAt, &r.CallCount); err != nil {
 			return nil, err
 		}
-		out = append(out, r)
 	}
 	return out, rows.Err()
 }
@@ -894,12 +923,12 @@ func (s *Store) Recent(sessionID, toolName, target string, limit int) ([]EntrySu
 	s.Flush()
 	limit = clampLimit(limit)
 	query, args := buildRecentQuery(sessionID, toolName, target, limit)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil {
 		return []EntrySummary{}, nil
 	}
-	rows, err := s.queryCachedLocked(query, args...)
+	rows, err := s.queryReadCached(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -907,17 +936,27 @@ func (s *Store) Recent(sessionID, toolName, target string, limit int) ([]EntrySu
 	return scanEntrySummaries(rows, limit)
 }
 
-func (s *Store) queryCachedLocked(query string, args ...any) (*sql.Rows, error) {
-	if st, ok := s.queryStmts[query]; ok {
+func (s *Store) queryReadCached(query string, args ...any) (*sql.Rows, error) {
+	s.readStmtMu.RLock()
+	st, ok := s.readStmts[query]
+	s.readStmtMu.RUnlock()
+	if ok {
 		return st.Query(args...)
 	}
-	if len(s.queryStmts) < maxCachedStmts {
-		if st, err := s.db.Prepare(query); err == nil {
-			s.queryStmts[query] = st
-			return st.Query(args...)
+	s.readStmtMu.Lock()
+	if st, ok = s.readStmts[query]; ok {
+		s.readStmtMu.Unlock()
+		return st.Query(args...)
+	}
+	if len(s.readStmts) < maxCachedStmts {
+		if prepared, err := s.readDB.Prepare(query); err == nil {
+			s.readStmts[query] = prepared
+			s.readStmtMu.Unlock()
+			return prepared.Query(args...)
 		}
 	}
-	return s.db.Query(query, args...)
+	s.readStmtMu.Unlock()
+	return s.readDB.Query(query, args...)
 }
 
 func buildRecentQuery(sessionID, toolName, target string, limit int) (string, []any) {
@@ -955,9 +994,9 @@ func (s *Store) Search(rawQuery string, limit int) ([]EntrySummary, error) {
 		return s.Recent("", "", "", limit)
 	}
 	limit = clampLimit(limit)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil || s.stmtSearchFTS == nil {
 		return []EntrySummary{}, nil
 	}
 	rows, err := s.stmtSearchFTS.Query(ftsExpr, limit)
@@ -974,9 +1013,9 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 		return EntryRecord{}, errors.New("history store is disabled")
 	}
 	s.Flush()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readDB == nil || s.stmtReadEntry == nil {
 		return EntryRecord{}, errors.New("history store is closed")
 	}
 	var r EntryRecord
@@ -1052,20 +1091,20 @@ func stripFTSUnsafe(tok string) string {
 }
 
 func scanEntrySummaries(rows *sql.Rows, limit int) ([]EntrySummary, error) {
-	out := make([]EntrySummary, 0, min(max(limit, 16), 64))
+	out := make([]EntrySummary, 0, min(max(limit, 8), 64))
+	var flags [3]int
 	for rows.Next() {
-		var r EntrySummary
-		var isErr, elev, cacheHit int
+		out = append(out, EntrySummary{})
+		r := &out[len(out)-1]
 		if err := rows.Scan(
 			&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.Snippet,
-			&isErr, &r.DurationMs, &elev, &r.Status, &r.Decision, &r.ErrorCode, &r.WorkingDir, &cacheHit,
+			&flags[0], &r.DurationMs, &flags[1], &r.Status, &r.Decision, &r.ErrorCode, &r.WorkingDir, &flags[2],
 		); err != nil {
 			return nil, err
 		}
-		r.IsError = isErr != 0
-		r.Elevated = elev != 0
-		r.CacheHit = cacheHit != 0
-		out = append(out, r)
+		r.IsError = flags[0] != 0
+		r.Elevated = flags[1] != 0
+		r.CacheHit = flags[2] != 0
 	}
 	return out, rows.Err()
 }

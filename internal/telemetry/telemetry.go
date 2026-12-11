@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -177,6 +178,11 @@ type clientState struct {
 	requests   atomic.Int64
 }
 
+type secClockCache struct {
+	sec int64
+	hms string
+}
+
 type Hub struct {
 	mu          sync.RWMutex
 	level       atomic.Int32
@@ -189,6 +195,8 @@ type Hub struct {
 	version     atomic.Uint64
 	subSeq      atomic.Uint64
 	subCount    atomic.Int64
+	subNotify   chan struct{}
+	secClock    atomic.Pointer[secClockCache]
 	subs        map[uint64]chan Event
 	logSeq      atomic.Uint64
 	logs        []LogEntry
@@ -226,6 +234,7 @@ func NewHub(levelStr string, jsonLogs, stdioQuiet bool, logPath string) (*Hub, e
 		stdioQuiet:  stdioQuiet,
 		useColor:    isTTY(os.Stderr),
 		startedAt:   time.Now(),
+		subNotify:   make(chan struct{}, 1),
 		subs:        make(map[uint64]chan Event),
 		logs:        make([]LogEntry, maxLogEntries),
 		logCap:      maxLogEntries,
@@ -335,6 +344,10 @@ func (h *Hub) Subscribe() (<-chan Event, func()) {
 	h.subs[id] = ch
 	h.subCount.Store(int64(len(h.subs)))
 	h.mu.Unlock()
+	select {
+	case h.subNotify <- struct{}{}:
+	default:
+	}
 	return ch, func() {
 		h.mu.Lock()
 		if c, ok := h.subs[id]; ok {
@@ -344,6 +357,31 @@ func (h *Hub) Subscribe() (<-chan Event, func()) {
 		}
 		h.mu.Unlock()
 	}
+}
+
+// WaitForSubscribers blocks until at least one SSE subscriber connects or ctx is cancelled.
+// Allows idle background loops to sleep with zero timer wakeups when no WebUI tabs are open.
+func (h *Hub) WaitForSubscribers(ctx context.Context) bool {
+	if h.subCount.Load() > 0 {
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-h.subNotify:
+		return true
+	}
+}
+
+func (h *Hub) cachedHMS(now time.Time) string {
+	sec := now.Unix()
+	if cur := h.secClock.Load(); cur != nil && cur.sec == sec {
+		return cur.hms
+	}
+	var buf [12]byte
+	hms := string(now.AppendFormat(buf[:0], "15:04:05"))
+	h.secClock.Store(&secClockCache{sec: sec, hms: hms})
+	return hms
 }
 
 // HasSubscribers reports whether any live SSE/dashboard client is listening.
@@ -639,7 +677,7 @@ func (h *Hub) normalizeAuditStart(entry *AuditEntry, now time.Time) {
 		entry.ID = string(b)
 	}
 	if entry.Timestamp == "" {
-		entry.Timestamp = now.Format("15:04:05")
+		entry.Timestamp = h.cachedHMS(now)
 	}
 	if entry.Status == "" {
 		entry.Status = "running"
@@ -831,7 +869,7 @@ func (h *Hub) RecordSafety(ev SafetyEvent) {
 	ev.Target = h.scrub(ev.Target)
 	ev.Reason = h.scrub(ev.Reason)
 	if ev.Timestamp == "" {
-		ev.Timestamp = time.Now().Format("15:04:05")
+		ev.Timestamp = h.cachedHMS(time.Now())
 	}
 	if ev.Action == "block" {
 		h.safetyBlocks.Add(1)

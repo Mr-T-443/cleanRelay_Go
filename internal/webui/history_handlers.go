@@ -3,6 +3,7 @@ package webui
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -32,7 +33,7 @@ func (s *Server) handleHistoryRecent(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	errOnly := strings.EqualFold(q.Get("errors_only"), "true") || q.Get("errors_only") == "1"
-	list, err := s.history.RecentFiltered(q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryInt(r, "limit", 50))
+	list, err := s.history.RecentFiltered(q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryIntFromValues(q, "limit", 50))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -48,7 +49,7 @@ func (s *Server) handleHistorySearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	raw := strings.TrimSpace(q.Get("q"))
 	errOnly := strings.EqualFold(q.Get("errors_only"), "true") || q.Get("errors_only") == "1"
-	list, err := s.history.SearchFiltered(raw, q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryInt(r, "limit", 50))
+	list, err := s.history.SearchFiltered(raw, q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryIntFromValues(q, "limit", 50))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -65,7 +66,7 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	errOnly := strings.EqualFold(q.Get("errors_only"), "true") || q.Get("errors_only") == "1"
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Content-Disposition", `attachment; filename="cleanrelay-history.jsonl"`)
-	_, _ = s.history.ExportJSONL(w, q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryInt(r, "limit", 1000))
+	_, _ = s.history.ExportJSONL(w, q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryIntFromValues(q, "limit", 1000))
 }
 
 func (s *Server) handleHistoryEntry(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +101,7 @@ func (s *Server) handleHistoryInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	list, err := s.history.ListInboxHistory(q.Get("status"), q.Get("session_id"), q.Get("q"), parseQueryInt(r, "limit", 100))
+	list, err := s.history.ListInboxHistory(q.Get("status"), q.Get("session_id"), q.Get("q"), parseQueryIntFromValues(q, "limit", 100))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -182,8 +183,9 @@ func (s *Server) handleSessionsHistory(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	limit := parseQueryInt(r, "limit", 50)
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	qv := r.URL.Query()
+	limit := parseQueryIntFromValues(qv, "limit", 50)
+	q := strings.TrimSpace(qv.Get("q"))
 	sessions, err := s.history.ListTerminalSessions(limit)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -246,7 +248,14 @@ func (s *Server) handleTrustNamedSSHProfile(w http.ResponseWriter, r *http.Reque
 }
 
 func parseQueryInt(r *http.Request, key string, def int) int {
-	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if r.URL.RawQuery == "" {
+		return def
+	}
+	return parseQueryIntFromValues(r.URL.Query(), key, def)
+}
+
+func parseQueryIntFromValues(q url.Values, key string, def int) int {
+	raw := strings.TrimSpace(q.Get(key))
 	if raw == "" {
 		return def
 	}

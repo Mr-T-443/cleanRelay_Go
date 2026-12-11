@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cleanrelay/internal/cache"
@@ -459,27 +460,21 @@ func (m searchMatcher) matchLine(line string) bool {
 	return containsASCIIFoldString(line, m.foldLower)
 }
 
-func asciiLower(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b + ('a' - 'A')
-	}
-	return b
-}
-
 func containsASCIIFoldBytes(hay, lowerNeedle []byte) bool {
 	nLen := len(lowerNeedle)
 	if nLen == 0 || len(hay) < nLen {
 		return false
 	}
-	firstLo := lowerNeedle[0]
-	firstHi := firstLo
-	if firstLo >= 'a' && firstLo <= 'z' {
-		firstHi = firstLo - ('a' - 'A')
+	anchor := findNonAlphaByteIndex(lowerNeedle)
+	if anchor >= 0 {
+		return containsASCIIFoldBytesAnchored(hay, lowerNeedle, anchor)
 	}
+	first := lowerNeedle[0]
+	last := lowerNeedle[nLen-1]
 	limit := len(hay) - nLen
+	_ = hay[len(hay)-1]
 	for i := 0; i <= limit; i++ {
-		c := hay[i]
-		if c != firstLo && c != firstHi {
+		if (hay[i]|0x20) != first || (hay[i+nLen-1]|0x20) != last {
 			continue
 		}
 		if matchASCIIFoldBytesAt(hay[i+1:], lowerNeedle[1:]) {
@@ -489,11 +484,43 @@ func containsASCIIFoldBytes(hay, lowerNeedle []byte) bool {
 	return false
 }
 
-func matchASCIIFoldBytesAt(hay, lowerNeedle []byte) bool {
-	for j, want := range lowerNeedle {
-		if asciiLower(hay[j]) != want {
+func containsASCIIFoldBytesAnchored(hay, lowerNeedle []byte, anchor int) bool {
+	nLen := len(lowerNeedle)
+	anchorByte := lowerNeedle[anchor]
+	limit := len(hay) - nLen
+	for pos := 0; pos <= limit; {
+		rel := bytes.IndexByte(hay[pos+anchor:limit+anchor+1], anchorByte)
+		if rel < 0 {
 			return false
 		}
+		i := pos + rel
+		if matchASCIIFoldBytesAt(hay[i:], lowerNeedle) {
+			return true
+		}
+		pos = i + 1
+	}
+	return false
+}
+
+func findNonAlphaByteIndex(lower []byte) int {
+	for i, b := range lower {
+		if b < 'a' || b > 'z' {
+			return i
+		}
+	}
+	return -1
+}
+
+func matchASCIIFoldBytesAt(hay, lowerNeedle []byte) bool {
+	for j, want := range lowerNeedle {
+		b := hay[j]
+		if b == want {
+			continue
+		}
+		if b >= 'A' && b <= 'Z' && b+('a'-'A') == want {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -503,15 +530,14 @@ func containsASCIIFoldString(hay string, lowerNeedle []byte) bool {
 	if nLen == 0 || len(hay) < nLen {
 		return false
 	}
-	firstLo := lowerNeedle[0]
-	firstHi := firstLo
-	if firstLo >= 'a' && firstLo <= 'z' {
-		firstHi = firstLo - ('a' - 'A')
+	if anchor := findNonAlphaByteIndex(lowerNeedle); anchor >= 0 {
+		return containsASCIIFoldStringAnchored(hay, lowerNeedle, anchor)
 	}
+	first := lowerNeedle[0]
+	last := lowerNeedle[nLen-1]
 	limit := len(hay) - nLen
 	for i := 0; i <= limit; i++ {
-		c := hay[i]
-		if c != firstLo && c != firstHi {
+		if (hay[i]|0x20) != first || (hay[i+nLen-1]|0x20) != last {
 			continue
 		}
 		if matchASCIIFoldStringAt(hay[i+1:], lowerNeedle[1:]) {
@@ -521,11 +547,34 @@ func containsASCIIFoldString(hay string, lowerNeedle []byte) bool {
 	return false
 }
 
-func matchASCIIFoldStringAt(hay string, lowerNeedle []byte) bool {
-	for j, want := range lowerNeedle {
-		if asciiLower(hay[j]) != want {
+func containsASCIIFoldStringAnchored(hay string, lowerNeedle []byte, anchor int) bool {
+	nLen := len(lowerNeedle)
+	anchorByte := lowerNeedle[anchor]
+	limit := len(hay) - nLen
+	for pos := 0; pos <= limit; {
+		rel := strings.IndexByte(hay[pos+anchor:limit+anchor+1], anchorByte)
+		if rel < 0 {
 			return false
 		}
+		i := pos + rel
+		if matchASCIIFoldStringAt(hay[i:], lowerNeedle) {
+			return true
+		}
+		pos = i + 1
+	}
+	return false
+}
+
+func matchASCIIFoldStringAt(hay string, lowerNeedle []byte) bool {
+	for j, want := range lowerNeedle {
+		b := hay[j]
+		if b == want {
+			continue
+		}
+		if b >= 'A' && b <= 'Z' && b+('a'-'A') == want {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -552,18 +601,18 @@ func (s *Service) runGrepWorkers(ctx context.Context, files []string, results []
 		conc = 8
 	}
 	workers := min(conc, len(files))
-	jobs := make(chan int, len(files))
-	for i := range files {
-		jobs <- i
-	}
-	close(jobs)
+	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for idx := range jobs {
+			for {
 				if ctx.Err() != nil {
+					return
+				}
+				idx := int(next.Add(1) - 1)
+				if idx >= len(files) {
 					return
 				}
 				results[idx] = s.grepOne(files[idx], m, ctxLines, refresh, maxFile)
@@ -744,14 +793,22 @@ func ssrfSafeDial(ctx context.Context, dialer *net.Dialer, network, addr string)
 	return nil, fmt.Errorf("failed to dial %s", addr)
 }
 
+var blockedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
 func IsBlockedIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
-	for _, cidr := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4"} {
-		if netip.MustParsePrefix(cidr).Contains(ip) {
+	for _, pfx := range blockedIPPrefixes {
+		if pfx.Contains(ip) {
 			return true
 		}
 	}

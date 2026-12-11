@@ -161,9 +161,11 @@ type SessionSnapshot struct {
 type ringBuffer struct {
 	mu         sync.Mutex
 	buf        []byte
+	head       int
+	size       int
 	capBytes   int
 	baseOffset uint64
-	totalBytes uint64
+	totalBytes atomic.Uint64
 }
 
 func (r *ringBuffer) limit() int {
@@ -174,63 +176,129 @@ func (r *ringBuffer) limit() int {
 }
 
 func (r *ringBuffer) Write(p []byte) (int, error) {
-	r.mu.Lock()
-	r.buf = append(r.buf, p...)
-	r.totalBytes += uint64(len(p))
-	lim := r.limit()
-	if len(r.buf) > lim {
-		drop := len(r.buf) - lim
-		r.buf = slices.Clone(r.buf[drop:])
-		r.baseOffset += uint64(drop)
+	if len(p) == 0 {
+		return 0, nil
 	}
+	r.mu.Lock()
+	lim := r.limit()
+	newTotal := r.totalBytes.Add(uint64(len(p)))
+	if len(p) >= lim {
+		if len(r.buf) != lim {
+			r.buf = make([]byte, lim)
+		}
+		copy(r.buf, p[len(p)-lim:])
+		r.head = 0
+		r.size = lim
+		r.baseOffset = newTotal - uint64(lim)
+		r.mu.Unlock()
+		return len(p), nil
+	}
+	r.writeSmallLocked(p, lim)
 	r.mu.Unlock()
 	return len(p), nil
 }
 
+func (r *ringBuffer) writeSmallLocked(p []byte, lim int) {
+	if len(r.buf) < lim && r.head == 0 && r.size+len(p) <= lim {
+		r.buf = append(r.buf, p...)
+		r.size = len(r.buf)
+		return
+	}
+	if len(r.buf) < lim {
+		next := make([]byte, lim)
+		r.copyRangeLocked(next, 0, r.size)
+		r.buf = next
+		r.head = 0
+	}
+	tail := (r.head + r.size) % lim
+	n1 := copy(r.buf[tail:], p)
+	if n1 < len(p) {
+		copy(r.buf, p[n1:])
+	}
+	if r.size+len(p) > lim {
+		drop := r.size + len(p) - lim
+		r.head = (r.head + drop) % lim
+		r.size = lim
+		r.baseOffset += uint64(drop)
+		return
+	}
+	r.size += len(p)
+}
+
+func (r *ringBuffer) copyRangeLocked(dst []byte, start, count int) {
+	if count <= 0 || len(r.buf) == 0 {
+		return
+	}
+	lim := len(r.buf)
+	pos := (r.head + start) % lim
+	n1 := copy(dst[:count], r.buf[pos:])
+	if n1 < count {
+		copy(dst[n1:count], r.buf)
+	}
+}
+
 func (r *ringBuffer) TotalBytes() uint64 {
-	r.mu.Lock()
-	n := r.totalBytes
-	r.mu.Unlock()
-	return n
+	return r.totalBytes.Load()
 }
 
 func (r *ringBuffer) ReadFromSeq(since uint64) (string, uint64, uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	total := r.totalBytes.Load()
 	var dropped uint64
 	start := 0
 	if since < r.baseOffset {
 		dropped = r.baseOffset - since
-	} else if since >= r.totalBytes {
-		return "", r.totalBytes, 0
+	} else if since >= total {
+		return "", total, 0
 	} else {
 		start = int(since - r.baseOffset)
 	}
-	return string(r.buf[start:]), r.totalBytes, dropped
+	count := r.size - start
+	if count <= 0 {
+		return "", total, dropped
+	}
+	out := make([]byte, count)
+	r.copyRangeLocked(out, start, count)
+	return string(out), total, dropped
 }
 
 func (r *ringBuffer) ReadFrom(offset int) (string, int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if offset < 0 || offset > len(r.buf) {
+	if offset < 0 || offset > r.size {
 		offset = 0
 	}
-	return string(r.buf[offset:]), len(r.buf)
+	count := r.size - offset
+	if count <= 0 {
+		return "", r.size
+	}
+	out := make([]byte, count)
+	r.copyRangeLocked(out, offset, count)
+	return string(out), r.size
 }
 
 func (r *ringBuffer) Tail(n int) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.buf) <= n {
-		return string(r.buf)
+	count := min(n, r.size)
+	if count <= 0 {
+		return ""
 	}
-	return string(r.buf[len(r.buf)-n:])
+	out := make([]byte, count)
+	r.copyRangeLocked(out, r.size-count, count)
+	return string(out)
 }
 
 func (r *ringBuffer) Snapshot() []byte {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.buf)
+	if r.size == 0 {
+		return nil
+	}
+	out := make([]byte, r.size)
+	r.copyRangeLocked(out, 0, r.size)
+	return out
 }
 
 type sessionEntry struct {

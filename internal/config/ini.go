@@ -59,34 +59,48 @@ func (s *Store) loadINIFile(path string) error {
 }
 
 func parseINI(src string) (iniSectionMap, error) {
-	out := make(iniSectionMap)
+	out := make(iniSectionMap, 8)
 	section := ""
-	for i, rawLine := range strings.Split(src, "\n") {
+	var curMap map[string]string
+	lineNo := 0
+	for rest := src; ; {
+		rawLine, next, hasMore := strings.Cut(rest, "\n")
+		lineNo++
 		line := stripINIComment(strings.TrimSpace(rawLine))
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			hdr, err := parseINISectionHeader(line, i+1)
-			if err != nil {
-				return nil, err
+		if line != "" {
+			if line[0] == '[' {
+				hdr, err := parseINISectionHeader(line, lineNo)
+				if err != nil {
+					return nil, err
+				}
+				section = hdr
+				curMap = ensureINISection(out, section)
+			} else {
+				key, val, err := parseINIKeyVal(line, lineNo)
+				if err != nil {
+					return nil, err
+				}
+				if curMap == nil {
+					curMap = ensureINISection(out, section)
+				}
+				curMap[key] = val
 			}
-			section = hdr
-			if _, ok := out[section]; !ok {
-				out[section] = make(map[string]string)
-			}
-			continue
 		}
-		key, val, err := parseINIKeyVal(line, i+1)
-		if err != nil {
-			return nil, err
+		if !hasMore {
+			break
 		}
-		if _, exists := out[section]; !exists {
-			out[section] = make(map[string]string)
-		}
-		out[section][key] = val
+		rest = next
 	}
 	return out, nil
+}
+
+func ensureINISection(m iniSectionMap, section string) map[string]string {
+	if kv, ok := m[section]; ok {
+		return kv
+	}
+	kv := make(map[string]string, 8)
+	m[section] = kv
+	return kv
 }
 
 func parseINISectionHeader(line string, lineNo int) (string, error) {
@@ -113,6 +127,20 @@ func parseINIKeyVal(line string, lineNo int) (string, string, error) {
 }
 
 func stripINIComment(line string) string {
+	if !hasCommentMarker(line) {
+		return line
+	}
+	if line[0] == '#' || line[0] == ';' {
+		return ""
+	}
+	return stripINICommentQuoted(line)
+}
+
+func hasCommentMarker(line string) bool {
+	return line != "" && (strings.IndexByte(line, '#') >= 0 || strings.IndexByte(line, ';') >= 0)
+}
+
+func stripINICommentQuoted(line string) string {
 	var inSingle, inDouble, escaped bool
 	for i := 0; i < len(line); i++ {
 		c := line[i]
@@ -149,13 +177,16 @@ func updateQuoteState(c byte, inSingle, inDouble *bool) bool {
 func unquoteINIValue(v string) string {
 	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
 		inner := v[1 : len(v)-1]
-		if v[0] == '"' {
+		if v[0] == '"' && strings.IndexByte(inner, '\\') >= 0 {
 			inner = strings.ReplaceAll(inner, `\n`, "\n")
 			inner = strings.ReplaceAll(inner, `\"`, `"`)
 		}
 		return inner
 	}
-	return strings.ReplaceAll(v, `\n`, "\n")
+	if strings.IndexByte(v, '\\') >= 0 {
+		return strings.ReplaceAll(v, `\n`, "\n")
+	}
+	return v
 }
 
 func (s *Store) applyINISections(sec iniSectionMap) error {

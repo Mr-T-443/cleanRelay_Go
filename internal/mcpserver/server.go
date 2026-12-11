@@ -273,7 +273,12 @@ func (s *Server) HandleHTTPMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.serveWithMeta(w, r, "streamable-sse", s.streamH)
-	case http.MethodPost, http.MethodDelete:
+	case http.MethodPost:
+		if s.tryFastMCPPost(w, r) {
+			return
+		}
+		s.serveWithMeta(w, r, "streamable-http", s.streamH)
+	case http.MethodDelete:
 		s.serveWithMeta(w, r, "streamable-http", s.streamH)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -284,7 +289,7 @@ func (s *Server) HandleLegacySSE(w http.ResponseWriter, r *http.Request) {
 	s.serveWithMeta(w, r, "legacy-sse", s.sseH)
 }
 
-func (s *Server) serveWithMeta(w http.ResponseWriter, r *http.Request, transport string, h http.Handler) {
+func extractRemoteMeta(r *http.Request, transport string) remoteMeta {
 	var remote string
 	if v := r.Header[hdrKeyCFIP]; len(v) > 0 {
 		remote = v[0]
@@ -303,7 +308,11 @@ func (s *Server) serveWithMeta(w http.ResponseWriter, r *http.Request, transport
 	if skey == "" {
 		skey = transport + ":" + remote
 	}
-	ctx := context.WithValue(r.Context(), remoteCtxKey, remoteMeta{remote: remote, transport: transport, sessionKey: skey})
+	return remoteMeta{remote: remote, transport: transport, sessionKey: skey}
+}
+
+func (s *Server) serveWithMeta(w http.ResponseWriter, r *http.Request, transport string, h http.Handler) {
+	ctx := context.WithValue(r.Context(), remoteCtxKey, extractRemoteMeta(r, transport))
 	h.ServeHTTP(w, r.WithContext(ctx))
 }
 
@@ -548,8 +557,8 @@ func (s *Server) runTool(
 ) (*mcp.CallToolResult, any, error) {
 	t0 := time.Now()
 	mode, maxOutChars, approvalSec, _ := s.store.FastLimits()
-	argsJSON, _ := json.Marshal(sanitizeArgsForAudit(args))
-	usage := extractUsageFromContext(ctx, len(argsJSON))
+	argsStr := marshalArgsForAudit(ctx, args)
+	usage := extractUsageFromContext(ctx, len(argsStr))
 	sshProf, sshTgt := s.auditSSHMeta(name, args)
 	sessID := s.sessionKey(ctx)
 	device, workDir, paths := s.extractAuditContext(args)
@@ -557,15 +566,15 @@ func (s *Server) runTool(
 		Tool: name, Mode: string(mode), Target: target,
 		SessionID: sessID,
 		Device: device, WorkingDir: workDir, Paths: paths,
-		SSHProfile: sshProf, SSHTarget: sshTgt, Args: string(argsJSON), Usage: usage,
+		SSHProfile: sshProf, SSHTarget: sshTgt, Args: argsStr, Usage: usage,
 	})
 
 	gateT0 := time.Now()
-	verdict, blocked := s.runSafetyHook(ctx, mode, approvalSec, auditID, name, target, args, string(argsJSON), workDir, mutating, t0)
+	verdict, blocked := s.runSafetyHook(ctx, mode, approvalSec, auditID, name, target, args, argsStr, workDir, mutating, t0)
 	if blocked != nil {
 		return blocked, nil, nil
 	}
-	status, gateErr := s.enforceModeGate(ctx, mode, approvalSec, auditID, name, target, args, string(argsJSON), workDir, mutating, verdict.Action == safety.ActionConfirm, previewFn, t0)
+	status, gateErr := s.enforceModeGate(ctx, mode, approvalSec, auditID, name, target, args, argsStr, workDir, mutating, verdict.Action == safety.ActionConfirm, previewFn, t0)
 	gateWaitMs := time.Since(gateT0).Milliseconds()
 	if gateErr != nil {
 		return gateErr, nil, nil
@@ -581,7 +590,7 @@ func (s *Server) runTool(
 		te := classifyError(name, target, err)
 		dec := deriveDecision(mode, "error", verdict)
 		s.finishToolErrorWithTiming(auditID, "error", dec, te.Message, te.Hint, gateWaitMs, execMs, t0)
-		s.recordToolHistory(ctx, name, args, string(argsJSON), te.Message, true, time.Since(t0).Milliseconds(), "error", dec, te.Code, workDir, false)
+		s.recordToolHistory(sessID, name, args, argsStr, te.Message, true, time.Since(t0).Milliseconds(), "error", dec, te.Code, workDir, false)
 		return errResultStructured(te), nil, nil
 	}
 	if s.redactor != nil {
@@ -601,26 +610,18 @@ func (s *Server) runTool(
 		e.CacheHit = cacheHit
 		e.Usage = usage
 	})
-	s.recordToolHistory(ctx, name, args, string(argsJSON), fullOut, false, time.Since(t0).Milliseconds(), status, dec, "", workDir, cacheHit)
-	injected := s.injectHostContext(ctx, name, llmOut)
+	s.recordToolHistory(sessID, name, args, argsStr, fullOut, false, time.Since(t0).Milliseconds(), status, dec, "", workDir, cacheHit)
+	injected := s.injectHostContext(ctx, sessID, name, llmOut)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: injected}}}, nil, nil
 }
 
-func sanitizeArgsForAudit(args any) any {
-	if ex, ok := args.(execInput); ok && ex.Password != "" {
-		ex.Password = security.RedactedPlaceholder
-		return ex
-	}
-	return args
-}
-
-func (s *Server) recordToolHistory(ctx context.Context, name string, args any, argsJSON, output string, isErr bool, ms int64, status, decision string, errCode ErrorCode, workDir string, cacheHit bool) {
+func (s *Server) recordToolHistory(sessID, name string, args any, argsJSON, output string, isErr bool, ms int64, status, decision string, errCode ErrorCode, workDir string, cacheHit bool) {
 	if s.history == nil || name == "history" {
 		return
 	}
 	target, elevated := extractHistoryMeta(args)
 	s.history.RecordCallAsync(history.EntryRecord{
-		SessionID:     s.sessionKey(ctx),
+		SessionID:     sessID,
 		ToolName:      name,
 		Target:        target,
 		ArgumentsJSON: argsJSON,
@@ -740,19 +741,19 @@ func deriveDecision(mode config.PermissionMode, status string, v safety.Verdict)
 	return "auto-read"
 }
 
-func (s *Server) injectHostContext(ctx context.Context, toolName, body string) string {
+func (s *Server) injectHostContext(ctx context.Context, sessID, toolName, body string) string {
 	if nested, _ := ctx.Value(inBatchCtxKey).(bool); nested {
 		return body
 	}
-	mc := s.store.MCPConfig()
+	includeTS, autoBoot, includeSys := s.store.MCPFlags()
 	var out strings.Builder
 	out.Grow(len(body) + 80)
-	s.writeSysContext(&out, ctx, mc)
-	if mc.AutoInjectBootstrap {
-		s.writeBootstrapBanners(&out, ctx)
+	s.writeSysContext(&out, sessID, includeTS, autoBoot, includeSys)
+	if autoBoot {
+		s.writeBootstrapBanners(&out, sessID)
 	}
 	if s.inbox != nil && s.inbox.HasActive() {
-		if msgs := s.inbox.DeliverNext(s.sessionKey(ctx), toolName); len(msgs) > 0 {
+		if msgs := s.inbox.DeliverNext(sessID, toolName); len(msgs) > 0 {
 			out.WriteString(inbox.FormatForMCP(msgs))
 		}
 	}
@@ -765,29 +766,29 @@ func (s *Server) injectHostContext(ctx context.Context, toolName, body string) s
 	return out.String()
 }
 
-func (s *Server) writeSysContext(out *strings.Builder, ctx context.Context, mc config.MCPBehaviorConfig) {
-	if s.sys == nil || !mc.IncludeTimestampAck {
+func (s *Server) writeSysContext(out *strings.Builder, sessID string, includeTS, autoBoot, includeSys bool) {
+	if s.sys == nil || !includeTS {
 		return
 	}
-	firstCall := s.markFirstSessionSys(ctx)
+	firstCall := s.markFirstSessionSys(sessID)
 	if firstCall {
 		out.WriteString(s.sys.NowHeader())
 	} else {
 		out.WriteString(s.sys.CompactNowHeader())
 	}
 	out.WriteByte('\n')
-	if firstCall && mc.AutoInjectBootstrap && mc.IncludeSystemInfo {
+	if firstCall && autoBoot && includeSys {
 		out.WriteString(s.sys.CompactSummary())
 		out.WriteByte('\n')
 	}
 }
 
-func (s *Server) writeBootstrapBanners(out *strings.Builder, ctx context.Context) {
-	if banner := s.modeBannerForSession(ctx, s.store.Mode()); banner != "" {
+func (s *Server) writeBootstrapBanners(out *strings.Builder, sessID string) {
+	if banner := s.modeBannerForSession(sessID, s.store.Mode()); banner != "" {
 		out.WriteString(banner)
 		out.WriteByte('\n')
 	}
-	if instrBanner := s.instrBannerForSession(ctx); instrBanner != "" {
+	if instrBanner := s.instrBannerForSession(sessID); instrBanner != "" {
 		out.WriteString(instrBanner)
 	}
 }
@@ -802,8 +803,7 @@ func (s *Server) sessionKey(ctx context.Context) string {
 	return "stdio"
 }
 
-func (s *Server) markFirstSessionSys(ctx context.Context) bool {
-	skey := s.sessionKey(ctx)
+func (s *Server) markFirstSessionSys(skey string) bool {
 	s.sessMu.RLock()
 	_, seen := s.seenSys[skey]
 	s.sessMu.RUnlock()
@@ -819,8 +819,7 @@ func (s *Server) markFirstSessionSys(ctx context.Context) bool {
 	return true
 }
 
-func (s *Server) modeBannerForSession(ctx context.Context, mode config.PermissionMode) string {
-	skey := s.sessionKey(ctx)
+func (s *Server) modeBannerForSession(skey string, mode config.PermissionMode) string {
 	s.sessMu.RLock()
 	prev, seen := s.seenMode[skey]
 	s.sessMu.RUnlock()
@@ -861,7 +860,7 @@ func (s *Server) enforceModeGate(
 		tgt, summary, prev, pErr = previewFn()
 		if pErr != nil {
 			s.finishToolError(auditID, "error", pErr.Error(), "", started)
-			s.recordToolHistory(ctx, name, args, argsJSON, pErr.Error(), true, time.Since(started).Milliseconds(), "error", "preview-error", ErrInvalidArgs, workDir, false)
+			s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, pErr.Error(), true, time.Since(started).Milliseconds(), "error", "preview-error", ErrInvalidArgs, workDir, false)
 			return "", errResult(pErr.Error())
 		}
 	}
@@ -871,7 +870,7 @@ func (s *Server) enforceModeGate(
 		hint := "Switch mode to YOLO in WebUI to run directly"
 		ms := time.Since(started).Milliseconds()
 		s.finishToolErrorWithTiming(auditID, status, dec, gErr.Error(), hint, ms, 0, started)
-		s.recordToolHistory(ctx, name, args, argsJSON, gErr.Error(), true, ms, status, dec, code, workDir, false)
+		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, gErr.Error(), true, ms, status, dec, code, workDir, false)
 		return "", errResultStructured(ToolError{
 			Code: code, Retryable: retryable, Tool: name, Target: target, Message: gErr.Error(), Hint: hint,
 		})
@@ -919,7 +918,7 @@ func (s *Server) runSafetyHook(
 	if v.Action == safety.ActionBlock {
 		msg := "blocked by safety hook (" + v.RuleID + "): " + v.Reason
 		s.finishToolErrorWithTiming(auditID, "blocked_safety", "safety-blocked", v.Reason, v.Hint, 0, 0, started)
-		s.recordToolHistory(ctx, name, args, argsJSON, msg, true, time.Since(started).Milliseconds(), "blocked_safety", "safety-blocked", ErrSafetyBlocked, workDir, false)
+		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, msg, true, time.Since(started).Milliseconds(), "blocked_safety", "safety-blocked", ErrSafetyBlocked, workDir, false)
 		return v, errResultStructured(ToolError{
 			Code: ErrSafetyBlocked, Retryable: false, Tool: name, Target: target,
 			Message: msg,
@@ -947,7 +946,7 @@ func (s *Server) confirmSafetyAction(
 	if mutating && mode == config.ModeReadOnly {
 		msg := fmt.Sprintf("server is in read-only mode; %q is not permitted", name)
 		s.finishToolErrorWithTiming(auditID, "blocked_readonly", "blocked_readonly", msg, "", 0, 0, started)
-		s.recordToolHistory(ctx, name, args, argsJSON, msg, true, time.Since(started).Milliseconds(), "blocked_readonly", "blocked_readonly", ErrReadOnlyMode, workDir, false)
+		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, msg, true, time.Since(started).Milliseconds(), "blocked_readonly", "blocked_readonly", ErrReadOnlyMode, workDir, false)
 		return errResult(msg)
 	}
 	dec, err := s.gate.RequestApproval(ctx, auditID, name, target, "SAFETY ESCALATION: "+v.Reason, argsJSON, argsJSON, time.Duration(approvalSec)*time.Second)
@@ -958,7 +957,7 @@ func (s *Server) confirmSafetyAction(
 		}
 		ms := time.Since(started).Milliseconds()
 		s.finishToolErrorWithTiming(auditID, "denied", "webui-denied", reason, v.Hint, ms, 0, started)
-		s.recordToolHistory(ctx, name, args, argsJSON, "safety approval denied: "+reason, true, ms, "denied", "webui-denied", ErrPermissionDenied, workDir, false)
+		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, "safety approval denied: "+reason, true, ms, "denied", "webui-denied", ErrPermissionDenied, workDir, false)
 		return errResult("safety approval denied: " + reason)
 	}
 	return nil
@@ -997,9 +996,8 @@ func (s *Server) resolveForSafety(raw string) string {
 	return res
 }
 
-func (s *Server) instrBannerForSession(ctx context.Context) string {
+func (s *Server) instrBannerForSession(skey string) string {
 	combined, digest, _ := s.store.ResolveSystemInstructionsWithDigest()
-	skey := s.sessionKey(ctx)
 	s.sessMu.RLock()
 	prev, seen := s.seenInstrHash[skey]
 	s.sessMu.RUnlock()
