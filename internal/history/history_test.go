@@ -101,20 +101,19 @@ func TestSanitizeFTSProperty(t *testing.T) {
 	})
 }
 
-func TestOpenMigratesLegacySessionsSchema(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "history.db")
-	raw, err := sql.Open("sqlite", dbPath)
+func createLegacySessionsDB(t *testing.T, dir string) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "history.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = raw.Exec(`
 		CREATE TABLE sessions (
 			session_id TEXT PRIMARY KEY,
-			client_name TEXT NOT NULL DEFAULT '',
-			client_version TEXT NOT NULL DEFAULT '',
-			hostname TEXT NOT NULL DEFAULT '',
-			initial_cwd TEXT NOT NULL DEFAULT '',
+			client_name TEXT NOT NULL,
+			client_version TEXT NOT NULL,
+			hostname TEXT NOT NULL,
+			initial_cwd TEXT NOT NULL,
 			started_at_utc TEXT NOT NULL,
 			last_seen_at_utc TEXT NOT NULL,
 			call_count INTEGER NOT NULL DEFAULT 0
@@ -125,6 +124,11 @@ func TestOpenMigratesLegacySessionsSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestOpenMigratesLegacySessionsSchema(t *testing.T) {
+	dir := t.TempDir()
+	createLegacySessionsDB(t, dir)
 
 	st, err := Open(dir, config.HistoryConfig{Enabled: true, MaxEntries: 100, RetentionDays: 30}, nil)
 	if err != nil {
@@ -135,6 +139,19 @@ func TestOpenMigratesLegacySessionsSchema(t *testing.T) {
 	sessions, err := st.Sessions(10)
 	if err != nil || len(sessions) != 1 || sessions[0].SessionID != "old-1" || sessions[0].CreatedAt != "2026-01-01T00:00:00Z" {
 		t.Fatalf("unexpected migrated sessions: %+v err=%v", sessions, err)
+	}
+
+	st.RecordCallAsync(EntryRecord{
+		SessionID:     "new-sess",
+		ToolName:      "read",
+		Target:        "local",
+		ArgumentsJSON: `{"path":"README.md"}`,
+		OutputText:    "ok",
+	})
+	st.Flush()
+	recent, err := st.Recent("new-sess", "", "", 5)
+	if err != nil || len(recent) != 1 || recent[0].ToolName != "read" {
+		t.Fatalf("async record on legacy schema failed: recent=%+v err=%v", recent, err)
 	}
 }
 

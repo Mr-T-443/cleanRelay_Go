@@ -72,6 +72,27 @@ func TestMultiRootLocalRefreshAndExcludeGlobs(t *testing.T) {
 	}
 }
 
+func TestRefreshAllPopulatesSingleRootFileCount(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "b.go"), []byte("package b\n"), 0o600)
+
+	c := New(4, nil)
+	if err := c.StartWatcher(dir); err != nil {
+		t.Fatalf("StartWatcher: %v", err)
+	}
+	defer c.StopWatcher()
+	c.RefreshAll(dir, true)
+
+	stats := c.Stats()
+	if len(stats.Targets) == 0 || len(stats.Targets[0].Roots) != 1 {
+		t.Fatalf("expected 1 local root, got %+v", stats.Targets)
+	}
+	if stats.IndexedFiles != 2 || stats.Targets[0].Roots[0].Files != 2 {
+		t.Fatalf("expected root files=2 and indexed=2, got indexed=%d root=%+v", stats.IndexedFiles, stats.Targets[0].Roots[0])
+	}
+}
+
 func BenchmarkCacheRemoteHit(b *testing.B) {
 	c := New(8, nil)
 	c.ConfigureRemoteTargets([]RemoteTargetConfig{{Target: "openwrt", Enabled: true, TTLSec: 300}})

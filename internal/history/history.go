@@ -181,8 +181,8 @@ func (s *Store) prepareStatements() error {
 		return fmt.Errorf("prepare insert entry: %w", err)
 	}
 	if s.stmtBumpSession, err = s.db.Prepare(`
-		INSERT INTO sessions (session_id, created_at, last_seen_at, call_count)
-		VALUES (?, ?, ?, ?)
+		INSERT INTO sessions (session_id, client_name, client_version, hostname, initial_cwd, created_at, last_seen_at, call_count)
+		VALUES (?, '', '', '', '', ?, ?, ?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			last_seen_at = excluded.last_seen_at,
 			call_count = sessions.call_count + excluded.call_count

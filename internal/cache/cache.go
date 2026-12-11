@@ -527,8 +527,9 @@ func (c *WorkspaceCache) RefreshAll(root string, warm bool) {
 	clear(c.files)
 	clear(c.dirs)
 	clear(c.trees)
-	c.usedBytes.Store(0)
+	c.usedBytes.Store(c.remoteBytesLocked())
 	c.indexedFiles = 0
+	clear(c.localRootStats)
 	c.manualRefreshes.Add(1)
 	c.mu.Unlock()
 
@@ -569,6 +570,7 @@ func (c *WorkspaceCache) warmWorkspace(root string) {
 	c.trees[root] = treeEntry{stamp: extractFileStamp(st), files: allFiles}
 	c.indexedFiles = len(allFiles)
 	c.lastIndexedAt = time.Now()
+	c.localRootStats[root] = &rootIndexState{files: len(allFiles), status: "watching", indexedAt: c.lastIndexedAt}
 	warmBudget := c.capBytes / 2
 	c.mu.Unlock()
 
