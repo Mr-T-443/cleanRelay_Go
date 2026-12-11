@@ -383,7 +383,7 @@ func writePreservingMode(resolved string, data []byte) error {
 	if st, err := os.Stat(resolved); err == nil {
 		perm = st.Mode().Perm()
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(resolved), ".web2pc-*")
+	tmp, err := os.CreateTemp(filepath.Dir(resolved), ".cleanrelay-*")
 	if err != nil {
 		return err
 	}

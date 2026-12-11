@@ -14,7 +14,7 @@ const SAFETY_TOGGLES: Array<{ key: keyof SafetyPolicy; label: string; desc: stri
   { key: 'enabled', label: 'Master Safety Guardrails', desc: 'Enable server-side pre-execution policy hooks.' },
   { key: 'block_destructive', label: 'Block Destructive Commands', desc: 'Block rm -rf /, mkfs, dd to raw disks, fork bombs, and reverse shells.' },
   { key: 'block_system_paths', label: 'Protect System Paths', desc: 'Block writes to /etc, /boot, /usr, and Windows System32.' },
-  { key: 'block_credentials', label: 'Protect Credentials & Secrets', desc: 'Block access to SSH private keys, .web2pc tokens, and cloud credentials.' },
+  { key: 'block_credentials', label: 'Protect Credentials & Secrets', desc: 'Block access to SSH private keys, .cleanrelay tokens, and cloud credentials.' },
   { key: 'escalate_high_risk', label: 'Escalate High-Risk Ops', desc: 'Require interactive approval for sudo, curl|sh, and .env reads.' },
   { key: 'strict_git', label: 'Strict Git Guardrails', desc: 'Block git -c injection and escalate force pushes or hard resets.' },
 ];

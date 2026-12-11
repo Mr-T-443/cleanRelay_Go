@@ -120,9 +120,9 @@ var destructiveCmdRules = []rule{
 		reason: "recursive Windows drive wipe blocked",
 	},
 	{
-		id: "web2pc-secret-cmd", category: "credential_access", action: ActionBlock,
-		re:     regexp.MustCompile(`(?i)(\.web2pc[/\\]|web2pc_token|web2pc_cf_token)`),
-		reason: "access to web2pc token/config via shell is blocked",
+		id: "cleanrelay-secret-cmd", category: "credential_access", action: ActionBlock,
+		re:     regexp.MustCompile(`(?i)(\.(cleanrelay|web2pc)[/\\]|(cleanrelay|web2pc)_token|(cleanrelay|web2pc)_cf_token)`),
+		reason: "access to cleanRelay token/config via shell is blocked",
 	},
 }
 
@@ -297,8 +297,8 @@ func (e *Evaluator) checkOnePath(resolved string, mutating bool) Verdict {
 func (e *Evaluator) checkCredentialPath(clean, slash string, mutating bool) Verdict {
 	if e.homeDir != "" && isPrefixPath(filepath.ToSlash(e.homeDir), filepath.ToSlash(clean)) {
 		return Verdict{
-			Action: ActionBlock, RuleID: "cred-web2pc-home", Category: "credential_access",
-			Reason: "access to web2pc config/token directory is blocked",
+			Action: ActionBlock, RuleID: "cred-cleanrelay-home", Category: "credential_access",
+			Reason: "access to cleanRelay config/token directory is blocked",
 		}
 	}
 	if isSensitiveCredentialPath(slash) {

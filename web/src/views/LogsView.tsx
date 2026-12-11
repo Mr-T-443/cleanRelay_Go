@@ -67,7 +67,7 @@ export function LogsView({ state, onNotify, onRefresh }: LogsViewProps) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `web2pc-diagnostics-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.log`;
+    a.download = `cleanrelay-diagnostics-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.log`;
     a.click();
     URL.revokeObjectURL(url);
   }

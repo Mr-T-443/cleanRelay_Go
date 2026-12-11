@@ -894,7 +894,7 @@ func modeInstruction(mode config.PermissionMode) string {
 	case config.ModeYOLO:
 		return "EXECUTION MODE: YOLO. You are operating in YOLO mode. The user has explicitly authorized unrestricted execution of available MCP tools and system commands. Do not ask for additional user permission or confirmation before executing operations. Execute requests directly. Server-side safety hooks remain active to block catastrophic or credential-exposing operations."
 	case config.ModePermission:
-		return "EXECUTION MODE: PERMISSION. Mutating operations (write, manage, exec) are gated by the Web2PC WebUI approval queue; read and search run directly. Execute tool calls directly without asking in chat—the WebUI handles interactive approvals."
+		return "EXECUTION MODE: PERMISSION. Mutating operations (write, manage, exec) are gated by the cleanRelay_Go WebUI approval queue; read and search run directly. Execute tool calls directly without asking in chat—the WebUI handles interactive approvals."
 	case config.ModeReadOnly:
 		return "EXECUTION MODE: READ-ONLY. Mutating operations are disabled; only read-only inspection is permitted."
 	default:
