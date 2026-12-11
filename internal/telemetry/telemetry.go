@@ -24,9 +24,9 @@ const (
 
 const (
 	maxAuditEntries = 500
-	maxLogEntries   = 1000
-	maxResultChars  = 4500
-	maxArgsChars    = 2500
+	maxLogEntries   = 2000
+	minLogEntries   = 200
+	capLogEntries   = 20000
 )
 
 type Event struct {
@@ -34,43 +34,76 @@ type Event struct {
 	Data any
 }
 
-type LogEntry struct {
-	Timestamp string `json:"ts"`
-	Level     string `json:"level"`
-	Component string `json:"component"`
-	Message   string `json:"message"`
+// LogContext attaches structured execution context to a diagnostic log entry.
+type LogContext struct {
+	SessionID  string
+	ClientName string
+	Device     string
+	Tool       string
+	RequestID  string
+	DurationMs int64
+	Error      string
+	Fields     map[string]string
 }
 
-// UsageMetrics stores provider-exposed token/cost telemetry plus exact payload byte sizes.
+type LogEntry struct {
+	Seq        uint64            `json:"seq"`
+	Timestamp  string            `json:"ts"`
+	Level      string            `json:"level"`
+	Component  string            `json:"component"`
+	Message    string            `json:"message"`
+	SessionID  string            `json:"session_id,omitempty"`
+	ClientName string            `json:"client_name,omitempty"`
+	Device     string            `json:"device,omitempty"`
+	Tool       string            `json:"tool,omitempty"`
+	RequestID  string            `json:"request_id,omitempty"`
+	DurationMs int64             `json:"duration_ms,omitempty"`
+	Error      string            `json:"error,omitempty"`
+	Fields     map[string]string `json:"fields,omitempty"`
+}
+
+// UsageMetrics stores provider-exposed token/cost telemetry plus estimated tokens and exact payload bytes.
 type UsageMetrics struct {
-	Model        string   `json:"model,omitempty"`
-	InputTokens  *int64   `json:"input_tokens,omitempty"`
-	OutputTokens *int64   `json:"output_tokens,omitempty"`
-	TotalTokens  *int64   `json:"total_tokens,omitempty"`
-	CostUSD      *float64 `json:"cost_usd,omitempty"`
-	ReqBytes     int      `json:"req_bytes,omitempty"`
-	RespBytes    int      `json:"resp_bytes,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	InputTokens     *int64   `json:"input_tokens,omitempty"`
+	OutputTokens    *int64   `json:"output_tokens,omitempty"`
+	TotalTokens     *int64   `json:"total_tokens,omitempty"`
+	EstInputTokens  int64    `json:"est_input_tokens,omitempty"`
+	EstOutputTokens int64    `json:"est_output_tokens,omitempty"`
+	TokenSource     string   `json:"token_source,omitempty"` // actual | estimated | mixed
+	CostUSD         *float64 `json:"cost_usd,omitempty"`
+	ReqBytes        int      `json:"req_bytes,omitempty"`
+	RespBytes       int      `json:"resp_bytes,omitempty"`
 }
 
 type AuditEntry struct {
-	ID         string       `json:"id"`
-	Timestamp  string       `json:"ts"`
-	Tool       string       `json:"tool"`
-	Mode       string       `json:"mode"`
-	Decision   string       `json:"decision,omitempty"`
-	Target     string       `json:"target"`
-	SSHProfile string       `json:"ssh_profile,omitempty"`
-	SSHTarget  string       `json:"ssh_target,omitempty"`
-	Args       string       `json:"args"`
-	Status     string       `json:"status"`
-	Result     string       `json:"result,omitempty"`
-	Error      string       `json:"error,omitempty"`
-	Hint       string       `json:"hint,omitempty"`
-	DurationMs int64        `json:"ms"`
-	GateWaitMs int64        `json:"gate_wait_ms,omitempty"`
-	ExecMs     int64        `json:"exec_ms,omitempty"`
-	CacheHit   bool         `json:"cache_hit,omitempty"`
-	Usage      UsageMetrics `json:"usage,omitempty"`
+	ID            string       `json:"id"`
+	Timestamp     string       `json:"ts"`
+	Tool          string       `json:"tool"`
+	Mode          string       `json:"mode"`
+	Decision      string       `json:"decision,omitempty"`
+	SessionID     string       `json:"session_id,omitempty"`
+	ClientName    string       `json:"client_name,omitempty"`
+	Device        string       `json:"device,omitempty"`
+	WorkingDir    string       `json:"working_dir,omitempty"`
+	Paths         []string     `json:"paths,omitempty"`
+	Target        string       `json:"target"`
+	SSHProfile    string       `json:"ssh_profile,omitempty"`
+	SSHTarget     string       `json:"ssh_target,omitempty"`
+	Args          string       `json:"args"`
+	ArgsLen       int          `json:"args_len,omitempty"`
+	ArgsClipped   bool         `json:"args_clipped,omitempty"`
+	Status        string       `json:"status"`
+	Result        string       `json:"result,omitempty"`
+	ResultLen     int          `json:"result_len,omitempty"`
+	ResultClipped bool         `json:"result_clipped,omitempty"`
+	Error         string       `json:"error,omitempty"`
+	Hint          string       `json:"hint,omitempty"`
+	DurationMs    int64        `json:"ms"`
+	GateWaitMs    int64        `json:"gate_wait_ms,omitempty"`
+	ExecMs        int64        `json:"exec_ms,omitempty"`
+	CacheHit      bool         `json:"cache_hit,omitempty"`
+	Usage         UsageMetrics `json:"usage,omitempty"`
 }
 
 type ClientRecord struct {
@@ -86,34 +119,46 @@ type ClientRecord struct {
 }
 
 type ToolMetric struct {
-	Name       string  `json:"name"`
-	Calls      int64   `json:"calls"`
-	Errors     int64   `json:"errors"`
-	AvgMs      int64   `json:"avg_ms"`
-	MinMs      int64   `json:"min_ms"`
-	MaxMs      int64   `json:"max_ms"`
-	LastMs     int64   `json:"last_ms"`
-	P95Ms      int64   `json:"p95_ms"`
-	TotalBytes int64   `json:"total_bytes"`
-	totalMs    int64
-	recentMs   [64]int64
-	recentPos  int
-	recentLen  int
+	Name                 string `json:"name"`
+	Calls                int64  `json:"calls"`
+	Errors               int64  `json:"errors"`
+	AvgMs                int64  `json:"avg_ms"`
+	MinMs                int64  `json:"min_ms"`
+	MaxMs                int64  `json:"max_ms"`
+	LastMs               int64  `json:"last_ms"`
+	P95Ms                int64  `json:"p95_ms"`
+	TotalBytes           int64  `json:"total_bytes"`
+	InputTokens          int64  `json:"input_tokens"`
+	OutputTokens         int64  `json:"output_tokens"`
+	ActualInputTokens    int64  `json:"actual_input_tokens"`
+	ActualOutputTokens   int64  `json:"actual_output_tokens"`
+	EstimatedInputTokens int64  `json:"estimated_input_tokens"`
+	EstimatedOutputTokens int64 `json:"estimated_output_tokens"`
+	totalMs              int64
+	recentMs             [64]int64
+	recentPos            int
+	recentLen            int
 }
 
 type StatsSnapshot struct {
-	TotalCalls     int64   `json:"total_calls"`
-	TotalErrors    int64   `json:"total_errors"`
-	TotalBlocked   int64   `json:"total_blocked"`
-	TotalDenied    int64   `json:"total_denied"`
-	SafetyBlocks   int64   `json:"safety_blocks"`
-	UptimeSec      int64   `json:"uptime_sec"`
-	ErrorRatePct   float64 `json:"error_rate_pct"`
-	AvgLatencyMs   int64   `json:"avg_latency_ms"`
-	TotalReqBytes  int64   `json:"total_req_bytes"`
-	TotalRespBytes int64   `json:"total_resp_bytes"`
-	TotalTokens    int64   `json:"total_tokens"`
-	TotalCostUSD   float64 `json:"total_cost_usd"`
+	TotalCalls            int64   `json:"total_calls"`
+	TotalErrors           int64   `json:"total_errors"`
+	TotalBlocked          int64   `json:"total_blocked"`
+	TotalDenied           int64   `json:"total_denied"`
+	SafetyBlocks          int64   `json:"safety_blocks"`
+	UptimeSec             int64   `json:"uptime_sec"`
+	ErrorRatePct          float64 `json:"error_rate_pct"`
+	AvgLatencyMs          int64   `json:"avg_latency_ms"`
+	TotalReqBytes         int64   `json:"total_req_bytes"`
+	TotalRespBytes        int64   `json:"total_resp_bytes"`
+	TotalTokens           int64   `json:"total_tokens"`
+	TotalInputTokens      int64   `json:"total_input_tokens"`
+	TotalOutputTokens     int64   `json:"total_output_tokens"`
+	ActualInputTokens     int64   `json:"actual_input_tokens"`
+	ActualOutputTokens    int64   `json:"actual_output_tokens"`
+	EstimatedInputTokens  int64   `json:"estimated_input_tokens"`
+	EstimatedOutputTokens int64   `json:"estimated_output_tokens"`
+	TotalCostUSD          float64 `json:"total_cost_usd"`
 }
 
 type SafetyEvent struct {
@@ -139,9 +184,11 @@ type Hub struct {
 	subSeq      atomic.Uint64
 	subCount    atomic.Int64
 	subs        map[uint64]chan Event
+	logSeq      atomic.Uint64
 	logs        []LogEntry
 	logHead     int
 	logCount    int
+	logCap      int
 	audit       []AuditEntry
 	auditHead   int
 	auditCount  int
@@ -160,6 +207,10 @@ type Hub struct {
 	totalReqBytes  atomic.Int64
 	totalRespBytes atomic.Int64
 	totalTokens    atomic.Int64
+	actInTokens    atomic.Int64
+	actOutTokens   atomic.Int64
+	estInTokens    atomic.Int64
+	estOutTokens   atomic.Int64
 	totalCostMicro atomic.Int64
 }
 
@@ -171,6 +222,7 @@ func NewHub(levelStr string, jsonLogs, stdioQuiet bool, logPath string) (*Hub, e
 		startedAt:   time.Now(),
 		subs:        make(map[uint64]chan Event),
 		logs:        make([]LogEntry, maxLogEntries),
+		logCap:      maxLogEntries,
 		audit:       make([]AuditEntry, maxAuditEntries),
 		auditIdx:    make(map[string]int, maxAuditEntries),
 		clients:     make(map[string]*ClientRecord),
@@ -233,6 +285,38 @@ func (h *Hub) Level() string {
 	return levelName(Level(h.level.Load()))
 }
 
+// MaxLogs returns the current in-memory diagnostic log ring buffer capacity.
+func (h *Hub) MaxLogs() int {
+	h.mu.RLock()
+	n := h.logCap
+	h.mu.RUnlock()
+	return n
+}
+
+// SetMaxLogs dynamically resizes the diagnostic log ring buffer (200-20000),
+// preserving the most recent entries.
+func (h *Hub) SetMaxLogs(capN int) {
+	capN = max(minLogEntries, min(capN, capLogEntries))
+	h.mu.Lock()
+	if capN == h.logCap {
+		h.mu.Unlock()
+		return
+	}
+	keep := min(h.logCount, capN)
+	next := make([]LogEntry, capN)
+	start := h.logCount - keep
+	for i := range keep {
+		idx := (h.logHead + start + i) % h.logCap
+		next[i] = h.logs[idx]
+	}
+	h.logs = next
+	h.logCap = capN
+	h.logHead = 0
+	h.logCount = keep
+	h.mu.Unlock()
+	h.version.Add(1)
+}
+
 func (h *Hub) Subscribe() (<-chan Event, func()) {
 	id := h.subSeq.Add(1)
 	ch := make(chan Event, 128)
@@ -276,15 +360,29 @@ func (h *Hub) Broadcast(ev Event) {
 }
 
 func (h *Hub) Log(lvl Level, component, format string, args ...any) {
+	h.LogCtx(lvl, component, LogContext{}, format, args...)
+}
+
+// LogCtx records a structured diagnostic log entry with optional session, device, tool, and key-value context.
+func (h *Hub) LogCtx(lvl Level, component string, lctx LogContext, format string, args ...any) {
 	if int32(lvl) < h.level.Load() {
 		return
 	}
 	msg := h.scrub(fmt.Sprintf(format, args...))
 	entry := LogEntry{
-		Timestamp: time.Now().Format("15:04:05.000"),
-		Level:     levelName(lvl),
-		Component: component,
-		Message:   msg,
+		Seq:        h.logSeq.Add(1),
+		Timestamp:  time.Now().Format("2006-01-02 15:04:05.000"),
+		Level:      levelName(lvl),
+		Component:  component,
+		Message:    msg,
+		SessionID:  lctx.SessionID,
+		ClientName: lctx.ClientName,
+		Device:     lctx.Device,
+		Tool:       lctx.Tool,
+		RequestID:  lctx.RequestID,
+		DurationMs: lctx.DurationMs,
+		Error:      h.scrub(lctx.Error),
+		Fields:     h.scrubFields(lctx.Fields),
 	}
 
 	h.mu.Lock()
@@ -298,15 +396,30 @@ func (h *Hub) Log(lvl Level, component, format string, args ...any) {
 	}
 }
 
+func (h *Hub) scrubFields(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = h.scrub(v)
+	}
+	return out
+}
+
 func (h *Hub) pushLogLocked(entry LogEntry) {
-	if h.logCount < maxLogEntries {
-		slot := (h.logHead + h.logCount) % maxLogEntries
+	capN := h.logCap
+	if capN <= 0 {
+		capN = len(h.logs)
+	}
+	if h.logCount < capN {
+		slot := (h.logHead + h.logCount) % capN
 		h.logs[slot] = entry
 		h.logCount++
 		return
 	}
 	h.logs[h.logHead] = entry
-	h.logHead = (h.logHead + 1) % maxLogEntries
+	h.logHead = (h.logHead + 1) % capN
 }
 
 func (h *Hub) writeSinkLocked(e LogEntry) {
@@ -385,6 +498,34 @@ func (h *Hub) ListClients() []ClientRecord {
 
 func (h *Hub) StartAudit(entry AuditEntry) string {
 	now := time.Now()
+	h.normalizeAuditStart(&entry, now)
+	h.totalCalls.Add(1)
+
+	h.mu.Lock()
+	if entry.ClientName == "" && entry.SessionID != "" {
+		if c := h.clients[entry.SessionID]; c != nil {
+			entry.ClientName = c.Name
+		}
+	}
+	h.storeAuditLocked(entry)
+	h.mu.Unlock()
+	h.version.Add(1)
+
+	if int32(LevelInfo) >= h.level.Load() {
+		h.LogCtx(LevelInfo, "TOOL", LogContext{
+			SessionID: entry.SessionID, ClientName: entry.ClientName,
+			Device: entry.Device, Tool: entry.Tool, RequestID: entry.ID,
+			Fields: buildAuditStartFields(entry),
+		}, "--> %-7s mode=%s dev=%s target=%s", entry.Tool, entry.Mode, entry.Device, Truncate(entry.Target, 100))
+	}
+	if h.subCount.Load() > 0 {
+		h.Broadcast(Event{Type: "audit_added", Data: clipForSummary(entry)})
+		h.Broadcast(Event{Type: "stats", Data: h.Stats()})
+	}
+	return entry.ID
+}
+
+func (h *Hub) normalizeAuditStart(entry *AuditEntry, now time.Time) {
 	if entry.ID == "" {
 		var buf [40]byte
 		b := append(buf[:0], "aud-"...)
@@ -399,35 +540,54 @@ func (h *Hub) StartAudit(entry AuditEntry) string {
 	if entry.Status == "" {
 		entry.Status = "running"
 	}
-	entry.Args = Truncate(h.scrub(entry.Args), maxArgsChars)
+	entry.Args = h.scrub(entry.Args)
+	entry.ArgsLen = len(entry.Args)
 	entry.Target = h.scrub(entry.Target)
-	h.totalCalls.Add(1)
+	if entry.Device == "" {
+		entry.Device = defaultAuditDevice(entry.SSHProfile)
+	}
+}
 
-	h.mu.Lock()
+func defaultAuditDevice(sshProfile string) string {
+	if sshProfile != "" {
+		return sshProfile
+	}
+	return "local"
+}
+
+func (h *Hub) storeAuditLocked(entry AuditEntry) {
 	if h.auditCount < maxAuditEntries {
 		slot := (h.auditHead + h.auditCount) % maxAuditEntries
 		h.audit[slot] = entry
 		h.auditIdx[entry.ID] = slot
 		h.auditCount++
-	} else {
-		slot := h.auditHead
-		delete(h.auditIdx, h.audit[slot].ID)
-		h.audit[slot] = entry
-		h.auditIdx[entry.ID] = slot
-		h.auditHead = (h.auditHead + 1) % maxAuditEntries
+		return
 	}
-	h.mu.Unlock()
-	h.version.Add(1)
+	slot := h.auditHead
+	delete(h.auditIdx, h.audit[slot].ID)
+	h.audit[slot] = entry
+	h.auditIdx[entry.ID] = slot
+	h.auditHead = (h.auditHead + 1) % maxAuditEntries
+}
 
-	if int32(LevelInfo) >= h.level.Load() {
-		h.Log(LevelInfo, "TOOL", "--> %-7s mode=%s target=%s ssh=%s args=%s",
-			entry.Tool, entry.Mode, Truncate(entry.Target, 80), entry.SSHProfile, entry.Args)
+func buildAuditStartFields(e AuditEntry) map[string]string {
+	f := map[string]string{
+		"mode":   e.Mode,
+		"device": e.Device,
 	}
-	if h.subCount.Load() > 0 {
-		h.Broadcast(Event{Type: "audit_added", Data: entry})
-		h.Broadcast(Event{Type: "stats", Data: h.Stats()})
+	if e.WorkingDir != "" {
+		f["cwd"] = e.WorkingDir
 	}
-	return entry.ID
+	if e.SSHProfile != "" {
+		f["ssh_profile"] = e.SSHProfile
+	}
+	if e.SSHTarget != "" {
+		f["ssh_target"] = e.SSHTarget
+	}
+	if len(e.Paths) > 0 {
+		f["paths"] = strings.Join(e.Paths[:min(len(e.Paths), 4)], ", ")
+	}
+	return f
 }
 
 func (h *Hub) UpdateAudit(id string, mutate func(*AuditEntry)) {
@@ -439,11 +599,13 @@ func (h *Hub) UpdateAudit(id string, mutate func(*AuditEntry)) {
 	}
 	prev := h.audit[slot].Status
 	mutate(&h.audit[slot])
-	h.audit[slot].Result = Truncate(h.scrubLocked(h.audit[slot].Result), maxResultChars)
+	h.audit[slot].Result = h.scrubLocked(h.audit[slot].Result)
+	h.audit[slot].ResultLen = len(h.audit[slot].Result)
 	h.audit[slot].Error = h.scrubLocked(h.audit[slot].Error)
+	PopulateEstimatedTokens(&h.audit[slot].Usage, h.audit[slot].Args, h.audit[slot].Result)
 	updated := h.audit[slot]
 	if prev != updated.Status && updated.Status != "running" && updated.Status != "waiting_approval" {
-		h.recordToolMetricLocked(updated.Tool, updated.Status, updated.DurationMs, int64(updated.Usage.ReqBytes+updated.Usage.RespBytes))
+		h.recordToolMetricLocked(updated)
 		h.recordCumulativeUsage(updated)
 	}
 	h.mu.Unlock()
@@ -454,7 +616,7 @@ func (h *Hub) UpdateAudit(id string, mutate func(*AuditEntry)) {
 		h.logAuditCompletion(updated)
 	}
 	if h.subCount.Load() > 0 {
-		h.Broadcast(Event{Type: "audit_updated", Data: updated})
+		h.Broadcast(Event{Type: "audit_updated", Data: clipForSummary(updated)})
 		h.Broadcast(Event{Type: "stats", Data: h.Stats()})
 		h.Broadcast(Event{Type: "tool_metrics_changed", Data: h.ListToolMetrics()})
 	}
@@ -490,7 +652,7 @@ func (h *Hub) ListAudit() []AuditEntry {
 	out := make([]AuditEntry, h.auditCount)
 	for i := range h.auditCount {
 		idx := (h.auditHead + h.auditCount - 1 - i) % maxAuditEntries
-		out[i] = h.audit[idx]
+		out[i] = clipForSummary(h.audit[idx])
 	}
 	return out
 }
@@ -498,9 +660,13 @@ func (h *Hub) ListAudit() []AuditEntry {
 func (h *Hub) ListLogs() []LogEntry {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
+	capN := h.logCap
+	if capN <= 0 {
+		capN = len(h.logs)
+	}
 	out := make([]LogEntry, h.logCount)
 	for i := range h.logCount {
-		idx := (h.logHead + h.logCount - 1 - i) % maxLogEntries
+		idx := (h.logHead + h.logCount - 1 - i) % capN
 		out[i] = h.logs[idx]
 	}
 	return out
@@ -531,19 +697,29 @@ func (h *Hub) Stats() StatsSnapshot {
 		errPct = float64(int(float64(errs)*1000/float64(calls))) / 10
 		avgMs = h.totalLatencyMs.Load() / calls
 	}
+	actIn := h.actInTokens.Load()
+	actOut := h.actOutTokens.Load()
+	estIn := h.estInTokens.Load()
+	estOut := h.estOutTokens.Load()
 	return StatsSnapshot{
-		TotalCalls:     calls,
-		TotalErrors:    errs,
-		TotalBlocked:   h.totalBlocked.Load(),
-		TotalDenied:    h.totalDenied.Load(),
-		SafetyBlocks:   h.safetyBlocks.Load(),
-		UptimeSec:      int64(time.Since(h.startedAt).Seconds()),
-		ErrorRatePct:   errPct,
-		AvgLatencyMs:   avgMs,
-		TotalReqBytes:  h.totalReqBytes.Load(),
-		TotalRespBytes: h.totalRespBytes.Load(),
-		TotalTokens:    h.totalTokens.Load(),
-		TotalCostUSD:   float64(h.totalCostMicro.Load()) / 1e6,
+		TotalCalls:            calls,
+		TotalErrors:           errs,
+		TotalBlocked:          h.totalBlocked.Load(),
+		TotalDenied:           h.totalDenied.Load(),
+		SafetyBlocks:          h.safetyBlocks.Load(),
+		UptimeSec:             int64(time.Since(h.startedAt).Seconds()),
+		ErrorRatePct:          errPct,
+		AvgLatencyMs:          avgMs,
+		TotalReqBytes:         h.totalReqBytes.Load(),
+		TotalRespBytes:        h.totalRespBytes.Load(),
+		TotalTokens:           h.totalTokens.Load(),
+		TotalInputTokens:      actIn + estIn,
+		TotalOutputTokens:     actOut + estOut,
+		ActualInputTokens:     actIn,
+		ActualOutputTokens:    actOut,
+		EstimatedInputTokens:  estIn,
+		EstimatedOutputTokens: estOut,
+		TotalCostUSD:          float64(h.totalCostMicro.Load()) / 1e6,
 	}
 }
 
@@ -580,16 +756,25 @@ func (h *Hub) ListSafety() []SafetyEvent {
 	return slices.Clone(h.safety)
 }
 
-func (h *Hub) recordToolMetricLocked(name, status string, ms, bytes int64) {
-	m, ok := h.toolMetrics[name]
+func (h *Hub) recordToolMetricLocked(u AuditEntry) {
+	ms := u.DurationMs
+	bytes := int64(u.Usage.ReqBytes + u.Usage.RespBytes)
+	m, ok := h.toolMetrics[u.Tool]
 	if !ok {
-		m = &ToolMetric{Name: name, MinMs: ms}
-		h.toolMetrics[name] = m
+		m = &ToolMetric{Name: u.Tool, MinMs: ms}
+		h.toolMetrics[u.Tool] = m
 	}
 	m.Calls++
 	m.totalMs += ms
 	m.LastMs = ms
 	m.TotalBytes += bytes
+	actIn, actOut, estIn, estOut := effectiveUsageTokens(u.Usage)
+	m.ActualInputTokens += actIn
+	m.ActualOutputTokens += actOut
+	m.EstimatedInputTokens += estIn
+	m.EstimatedOutputTokens += estOut
+	m.InputTokens += actIn + estIn
+	m.OutputTokens += actOut + estOut
 	if m.Calls == 1 || ms < m.MinMs {
 		m.MinMs = ms
 	}
@@ -601,7 +786,7 @@ func (h *Hub) recordToolMetricLocked(name, status string, ms, bytes int64) {
 	if m.recentLen < len(m.recentMs) {
 		m.recentLen++
 	}
-	if status != "allowed" && status != "approved" {
+	if u.Status != "allowed" && u.Status != "approved" {
 		m.Errors++
 	}
 }
@@ -610,17 +795,15 @@ func (h *Hub) recordCumulativeUsage(u AuditEntry) {
 	h.totalLatencyMs.Add(u.DurationMs)
 	h.totalReqBytes.Add(int64(u.Usage.ReqBytes))
 	h.totalRespBytes.Add(int64(u.Usage.RespBytes))
+	actIn, actOut, estIn, estOut := effectiveUsageTokens(u.Usage)
+	h.actInTokens.Add(actIn)
+	h.actOutTokens.Add(actOut)
+	h.estInTokens.Add(estIn)
+	h.estOutTokens.Add(estOut)
 	if u.Usage.TotalTokens != nil {
 		h.totalTokens.Add(*u.Usage.TotalTokens)
-	} else if u.Usage.InputTokens != nil || u.Usage.OutputTokens != nil {
-		var sum int64
-		if u.Usage.InputTokens != nil {
-			sum += *u.Usage.InputTokens
-		}
-		if u.Usage.OutputTokens != nil {
-			sum += *u.Usage.OutputTokens
-		}
-		h.totalTokens.Add(sum)
+	} else if actIn > 0 || actOut > 0 {
+		h.totalTokens.Add(actIn + actOut)
 	}
 	if u.Usage.CostUSD != nil {
 		h.totalCostMicro.Add(int64(*u.Usage.CostUSD * 1e6))
@@ -660,25 +843,51 @@ func (h *Hub) logAuditCompletion(u AuditEntry) {
 	if !h.auditStatusLoggable(u.Status) {
 		return
 	}
-	extra := ""
-	if u.SSHProfile != "" || u.SSHTarget != "" {
-		extra = fmt.Sprintf(" ssh=%s(%s)", u.SSHProfile, u.SSHTarget)
-	}
-	if u.Decision != "" {
-		extra += " dec=" + u.Decision
+	lctx := LogContext{
+		SessionID:  u.SessionID,
+		ClientName: u.ClientName,
+		Device:     u.Device,
+		Tool:       u.Tool,
+		RequestID:  u.ID,
+		DurationMs: u.DurationMs,
+		Error:      u.Error,
+		Fields:     buildAuditDoneFields(u),
 	}
 	switch u.Status {
 	case "allowed", "approved":
-		h.Log(LevelInfo, "OK", "<-- %-7s %s (%dms, exec=%dms, wait=%dms, cache=%v)%s",
-			u.Tool, u.Status, u.DurationMs, u.ExecMs, u.GateWaitMs, u.CacheHit, extra)
+		h.LogCtx(LevelInfo, "OK", lctx, "<-- %-7s %s (%dms, exec=%dms, wait=%dms, cache=%v, dev=%s)",
+			u.Tool, u.Status, u.DurationMs, u.ExecMs, u.GateWaitMs, u.CacheHit, u.Device)
 	case "denied", "timeout":
-		h.Log(LevelWarn, "DENY", "<-- %-7s [%s] (%dms, wait=%dms) %s%s",
-			u.Tool, u.Status, u.DurationMs, u.GateWaitMs, u.Error, extra)
+		h.LogCtx(LevelWarn, "DENY", lctx, "<-- %-7s [%s] (%dms, wait=%dms, dev=%s) %s",
+			u.Tool, u.Status, u.DurationMs, u.GateWaitMs, u.Device, u.Error)
 	case "waiting_approval":
-		h.Log(LevelInfo, "GATE", "||| %-7s waiting approval: %s%s", u.Tool, u.Target, extra)
+		h.LogCtx(LevelInfo, "GATE", lctx, "||| %-7s waiting approval: %s (dev=%s)", u.Tool, u.Target, u.Device)
 	default:
-		h.Log(LevelError, "ERR", "<-- %-7s [%s] (%dms) %s | %s%s", u.Tool, u.Status, u.DurationMs, u.Error, u.Hint, extra)
+		h.LogCtx(LevelError, "ERR", lctx, "<-- %-7s [%s] (%dms, dev=%s) %s | %s",
+			u.Tool, u.Status, u.DurationMs, u.Device, u.Error, u.Hint)
 	}
+}
+
+func buildAuditDoneFields(u AuditEntry) map[string]string {
+	f := map[string]string{
+		"status": u.Status,
+		"device": u.Device,
+		"bytes":  fmt.Sprintf("%d/%d", u.Usage.ReqBytes, u.Usage.RespBytes),
+	}
+	if u.Decision != "" {
+		f["decision"] = u.Decision
+	}
+	if u.WorkingDir != "" {
+		f["cwd"] = u.WorkingDir
+	}
+	if u.SSHProfile != "" {
+		f["ssh_profile"] = u.SSHProfile
+	}
+	if u.Usage.TokenSource != "" {
+		actIn, actOut, estIn, estOut := effectiveUsageTokens(u.Usage)
+		f["tokens"] = fmt.Sprintf("%d/%d (%s)", actIn+estIn, actOut+estOut, u.Usage.TokenSource)
+	}
+	return f
 }
 
 func (h *Hub) auditStatusLoggable(status string) bool {

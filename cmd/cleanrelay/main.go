@@ -154,6 +154,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "init logger: %v\n", err)
 		os.Exit(1)
 	}
+	if st.LogMaxEntries > 0 {
+		hub.SetMaxLogs(st.LogMaxEntries)
+	}
 	defer hub.Close()
 
 	ln, actualPort, dual, err := netinfo.Listen(netinfo.ListenOptions{

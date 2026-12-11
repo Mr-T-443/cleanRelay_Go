@@ -287,26 +287,37 @@ func (s *Server) serveWithMeta(w http.ResponseWriter, r *http.Request, transport
 
 func (s *Server) telemetryMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		t0 := time.Now()
 		meta, _ := ctx.Value(remoteCtxKey).(remoteMeta)
 		if meta.transport == "" {
 			meta = remoteMeta{remote: "stdio", transport: "stdio"}
 		}
-		s.recordSessionMeta(req, meta)
-		s.hub.Log(telemetry.LevelDebug, "MCP", "--> %s transport=%s remote=%s", method, meta.transport, meta.remote)
+		sid := s.recordSessionMeta(req, meta)
+		s.hub.LogCtx(telemetry.LevelDebug, "MCP", telemetry.LogContext{
+			SessionID:  sid,
+			ClientName: s.hub.ClientNameForSession(sid),
+			Fields:     map[string]string{"method": method, "transport": meta.transport, "remote": meta.remote},
+		}, "--> %s transport=%s remote=%s", method, meta.transport, meta.remote)
 		res, err := next(ctx, method, req)
-		if err == nil {
-			if ir, ok := res.(*mcp.InitializeResult); ok {
-				ir.Instructions = s.buildInstructions()
-			}
+		if err != nil {
+			s.hub.LogCtx(telemetry.LevelWarn, "MCP", telemetry.LogContext{
+				SessionID:  sid,
+				ClientName: s.hub.ClientNameForSession(sid),
+				DurationMs: time.Since(t0).Milliseconds(),
+				Error:      err.Error(),
+				Fields:     map[string]string{"method": method, "transport": meta.transport, "remote": meta.remote},
+			}, "<-- %s error (%dms): %v", method, time.Since(t0).Milliseconds(), err)
+		} else if ir, ok := res.(*mcp.InitializeResult); ok {
+			ir.Instructions = s.buildInstructions()
 		}
 		return res, err
 	}
 }
 
-func (s *Server) recordSessionMeta(req mcp.Request, meta remoteMeta) {
+func (s *Server) recordSessionMeta(req mcp.Request, meta remoteMeta) string {
 	sess := req.GetSession()
 	if sess == nil {
-		return
+		return ""
 	}
 	sid := sess.ID()
 	if sid == "" {
@@ -331,9 +342,10 @@ func (s *Server) recordSessionMeta(req mcp.Request, meta remoteMeta) {
 				Hostname: meta.remote, InitialCWD: s.store.ProjectRoot(),
 			})
 		}
-		return
+		return sid
 	}
 	s.hub.RecordClient(sid, "", "", "", meta.transport, meta.remote)
+	return sid
 }
 
 func (s *Server) pruneStaleSessionsLocked(now time.Time) {
@@ -486,8 +498,12 @@ func (s *Server) runTool(
 	argsJSON, _ := json.Marshal(args)
 	usage := extractUsageFromContext(ctx, len(argsJSON))
 	sshProf, sshTgt := s.auditSSHMeta(name, args)
+	sessID := s.sessionKey(ctx)
+	device, workDir, paths := s.extractAuditContext(args)
 	auditID := s.hub.StartAudit(telemetry.AuditEntry{
 		Tool: name, Mode: string(mode), Target: target,
+		SessionID: sessID, ClientName: s.hub.ClientNameForSession(sessID),
+		Device: device, WorkingDir: workDir, Paths: paths,
 		SSHProfile: sshProf, SSHTarget: sshTgt, Args: string(argsJSON), Usage: usage,
 	})
 
@@ -516,20 +532,21 @@ func (s *Server) runTool(
 	if s.redactor != nil {
 		out = s.redactor.Scrub(out)
 	}
-	usage.RespBytes = len(out)
-	out = telemetry.Truncate(out, maxOutChars)
+	fullOut := out
+	usage.RespBytes = len(fullOut)
+	llmOut := telemetry.Truncate(fullOut, maxOutChars)
 	s.hub.UpdateAudit(auditID, func(e *telemetry.AuditEntry) {
 		e.Status = status
 		e.Decision = deriveDecision(mode, status, verdict)
 		e.DurationMs = time.Since(t0).Milliseconds()
 		e.GateWaitMs = gateWaitMs
 		e.ExecMs = execMs
-		e.Result = out
+		e.Result = fullOut
 		e.CacheHit = cacheHit
 		e.Usage = usage
 	})
-	s.recordToolHistory(ctx, name, args, string(argsJSON), out, false, time.Since(t0).Milliseconds())
-	injected := s.injectHostContext(ctx, name, out)
+	s.recordToolHistory(ctx, name, args, string(argsJSON), fullOut, false, time.Since(t0).Milliseconds())
+	injected := s.injectHostContext(ctx, name, llmOut)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: injected}}}, nil, nil
 }
 

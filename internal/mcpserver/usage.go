@@ -152,3 +152,84 @@ func anyToFloat64(v any) (float64, bool) {
 	}
 	return 0, false
 }
+
+func (s *Server) extractAuditContext(args any) (device, workingDir string, paths []string) {
+	device = "local"
+	workingDir = s.store.ProjectRoot()
+	switch v := args.(type) {
+	case readInput:
+		device, workingDir = s.resolveDeviceAndCWD(v.Target, "", "", workingDir)
+		paths = collectPaths(v.Path, v.Paths...)
+	case writeInput:
+		device, workingDir = s.resolveDeviceAndCWD(v.Target, "", "", workingDir)
+		paths = collectWritePaths(v)
+	case searchInput:
+		device, workingDir = s.resolveDeviceAndCWD(v.Target, "", "", workingDir)
+		paths = collectPaths(v.Path)
+	case manageInput:
+		device, workingDir = s.resolveDeviceAndCWD(v.Target, "", "", workingDir)
+		paths = collectPaths(v.Path, v.Dest)
+	case execInput:
+		device, workingDir = s.resolveDeviceAndCWD(v.Target, v.Profile, v.Host, workingDir)
+		if v.Dir != "" {
+			workingDir = v.Dir
+		}
+	case batchInput:
+		paths = collectBatchSummary(v.Steps)
+	}
+	return device, workingDir, paths
+}
+
+func (s *Server) resolveDeviceAndCWD(target, profile, host, localRoot string) (string, string) {
+	dev := resolveToolTarget(target, profile, host)
+	if dev == "local" {
+		return "local", localRoot
+	}
+	if prof, ok := s.store.LookupSSHProfile(dev); ok && prof.DefaultCWD != "" {
+		return dev, prof.DefaultCWD
+	}
+	return dev, ""
+}
+
+func collectPaths(primary string, extra ...string) []string {
+	seen := make(map[string]struct{}, 1+len(extra))
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	add(primary)
+	for _, e := range extra {
+		add(e)
+		if len(out) >= 24 {
+			break
+		}
+	}
+	return out
+}
+
+func collectWritePaths(v writeInput) []string {
+	extra := make([]string, 0, len(v.Files))
+	for _, f := range v.Files {
+		extra = append(extra, f.Path)
+	}
+	return collectPaths(v.Path, extra...)
+}
+
+func collectBatchSummary(steps []BatchStep) []string {
+	out := make([]string, 0, min(len(steps), 16))
+	for _, st := range steps {
+		out = append(out, st.Tool+":"+st.ID)
+		if len(out) >= 16 {
+			break
+		}
+	}
+	return out
+}

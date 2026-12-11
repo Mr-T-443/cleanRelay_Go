@@ -280,7 +280,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sessions/kill-elevated", s.handleKillElevated)
 	mux.HandleFunc("GET /api/ws/terminal", s.handleTerminalWS)
 	mux.HandleFunc("GET /ws/terminals/{id}", s.handleTerminalWS)
+	mux.HandleFunc("GET /api/audit/{id}", s.handleGetAudit)
 	mux.HandleFunc("POST /api/audit/clear", s.handleClearAudit)
+	mux.HandleFunc("GET /api/logs", s.handleGetLogs)
 	mux.HandleFunc("POST /api/logs/clear", s.handleClearLogs)
 
 	mux.HandleFunc("/mcp", s.mcp.HandleHTTPMCP)
@@ -689,6 +691,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		AllowSudo          *bool          `json:"allow_sudo"`
 		ProtectDataDir     *bool          `json:"protect_data_dir"`
 		LogLevel           string         `json:"log_level"`
+		LogMaxEntries      *int           `json:"log_max_entries"`
 		Safety             *safety.Policy `json:"safety"`
 		ApprovalTimeoutSec *int           `json:"approval_timeout_sec"`
 		MaxConcurrency     *int           `json:"max_concurrency"`
@@ -698,22 +701,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	if body.FolderJail != nil {
-		s.store.SetFolderJail(*body.FolderJail)
-	}
-	if body.AllowSudo != nil {
-		s.store.SetAllowSudo(*body.AllowSudo)
-		s.hub.Log(telemetry.LevelWarn, "SEC", "allow_sudo switched -> %v", *body.AllowSudo)
-	}
-	if body.ProtectDataDir != nil {
-		s.store.SetProtectDataDir(*body.ProtectDataDir)
-	}
-	if body.Safety != nil {
-		s.store.SetSafetyPolicy(*body.Safety)
-		if s.safety != nil {
-			s.safety.SetPolicy(*body.Safety)
-		}
-	}
+	s.applyToggleSettings(body.FolderJail, body.AllowSudo, body.ProtectDataDir, body.Safety)
 	if body.LogLevel != "" {
 		if err := s.store.SetLogLevel(body.LogLevel); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -721,11 +709,37 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		s.hub.SetLevel(body.LogLevel)
 	}
+	if body.LogMaxEntries != nil {
+		if err := s.store.SetLogMaxEntries(*body.LogMaxEntries); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.hub.SetMaxLogs(*body.LogMaxEntries)
+	}
 	if err := s.store.UpdateRuntimeLimits(body.ApprovalTimeoutSec, body.MaxConcurrency, body.MaxOutputChars); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": s.store.Redacted()})
+}
+
+func (s *Server) applyToggleSettings(jail, sudo, protect *bool, pol *safety.Policy) {
+	if jail != nil {
+		s.store.SetFolderJail(*jail)
+	}
+	if sudo != nil {
+		s.store.SetAllowSudo(*sudo)
+		s.hub.Log(telemetry.LevelWarn, "SEC", "allow_sudo switched -> %v", *sudo)
+	}
+	if protect != nil {
+		s.store.SetProtectDataDir(*protect)
+	}
+	if pol != nil {
+		s.store.SetSafetyPolicy(*pol)
+		if s.safety != nil {
+			s.safety.SetPolicy(*pol)
+		}
+	}
 }
 
 func (s *Server) handleRotateToken(w http.ResponseWriter, _ *http.Request) {
@@ -859,6 +873,27 @@ func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
+}
+
+func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	entry, ok := s.hub.GetAudit(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "audit entry not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entry": entry})
+}
+
+func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := parseQueryInt(r, "limit", 500)
+	entries := s.hub.FilterLogs(q.Get("level"), q.Get("component"), q.Get("device"), q.Get("session_id"), q.Get("tool"), q.Get("q"), limit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"logs":        entries,
+		"level":       s.hub.Level(),
+		"max_entries": s.hub.MaxLogs(),
+	})
 }
 
 func (s *Server) handleClearAudit(w http.ResponseWriter, _ *http.Request) {

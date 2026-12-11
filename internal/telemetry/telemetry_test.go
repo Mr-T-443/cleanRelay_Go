@@ -108,3 +108,64 @@ func TestTelemetryConcurrentStressProperty(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFullUntruncatedAuditAndEstimatedTokens(t *testing.T) {
+	hub, err := NewHub("trace", false, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+
+	bigArgs := `{"content":"` + string(make([]byte, 20_000)) + `"}`
+	bigRes := string(make([]byte, 40_000))
+	id := hub.StartAudit(AuditEntry{
+		Tool: "write", Mode: "yolo", Target: "big.txt",
+		SessionID: "sess-a", Device: "openwrt", WorkingDir: "/srv", Paths: []string{"big.txt"},
+		Args: bigArgs, Usage: UsageMetrics{ReqBytes: len(bigArgs)},
+	})
+	hub.UpdateAudit(id, func(e *AuditEntry) {
+		e.Status = "allowed"
+		e.DurationMs = 7
+		e.Result = bigRes
+		e.Usage.RespBytes = len(bigRes)
+	})
+
+	sum := hub.ListAudit()[0]
+	if !sum.ArgsClipped || !sum.ResultClipped || sum.ArgsLen != len(bigArgs) || sum.ResultLen != len(bigRes) {
+		t.Fatalf("expected summary clipping flags + exact lengths, got %+v", sum)
+	}
+	full, ok := hub.GetAudit(id)
+	if !ok || len(full.Args) != len(bigArgs) || len(full.Result) != len(bigRes) {
+		t.Fatalf("GetAudit returned truncated payload: ok=%v args=%d res=%d", ok, len(full.Args), len(full.Result))
+	}
+	assertEstimatedToolTokens(t, full, hub)
+}
+
+func assertEstimatedToolTokens(t *testing.T, full AuditEntry, hub *Hub) {
+	t.Helper()
+	if full.Usage.TokenSource != "estimated" || full.Usage.EstInputTokens <= 0 || full.Usage.EstOutputTokens <= 0 {
+		t.Fatalf("expected estimated tokens, got %+v", full.Usage)
+	}
+	tm := hub.ListToolMetrics()[0]
+	if tm.EstimatedInputTokens == 0 || tm.EstimatedOutputTokens == 0 || tm.InputTokens != tm.EstimatedInputTokens {
+		t.Fatalf("unexpected tool token metrics: %+v", tm)
+	}
+}
+
+func TestStructuredLogsResizeAndFilter(t *testing.T) {
+	hub, err := NewHub("trace", false, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+
+	hub.LogCtx(LevelInfo, "OK", LogContext{SessionID: "sess-a", Device: "openwrt", Tool: "write"}, "completed write")
+	hub.SetMaxLogs(300)
+	if hub.MaxLogs() != 300 {
+		t.Fatalf("expected max logs 300, got %d", hub.MaxLogs())
+	}
+	filtered := hub.FilterLogs("info", "OK", "openwrt", "sess-a", "write", "", 10)
+	if len(filtered) == 0 || filtered[0].Device != "openwrt" {
+		t.Fatalf("expected structured filtered log, got %+v", filtered)
+	}
+}
