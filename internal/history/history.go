@@ -1,0 +1,476 @@
+// Package history provides persistent SQLite WAL + FTS5 storage for MCP sessions,
+// tool calls, arguments, and redacted outputs.
+package history
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"cleanrelay/internal/config"
+
+	_ "modernc.org/sqlite"
+)
+
+const (
+	defaultQueryLimit   = 25
+	maxQueryLimit       = 200
+	defaultMaxOutBytes  = 256 * 1024
+	pruneEveryNInserts  = 100
+)
+
+// SessionRecord captures metadata for an AI client session.
+type SessionRecord struct {
+	SessionID     string `json:"session_id"`
+	ClientName    string `json:"client_name"`
+	ClientVersion string `json:"client_version"`
+	Hostname      string `json:"hostname"`
+	InitialCWD    string `json:"initial_cwd"`
+	CreatedAt     string `json:"created_at,omitempty"`
+	LastSeenAt    string `json:"last_seen_at,omitempty"`
+	CallCount     int64  `json:"call_count,omitempty"`
+}
+
+// EntryRecord represents a single persisted tool execution.
+type EntryRecord struct {
+	ID            int64  `json:"id"`
+	SessionID     string `json:"session_id"`
+	TimestampUTC  string `json:"timestamp_utc"`
+	ToolName      string `json:"tool_name"`
+	Target        string `json:"target"`
+	ArgumentsJSON string `json:"arguments_json"`
+	OutputText    string `json:"output_text"`
+	IsError       bool   `json:"is_error"`
+	DurationMs    int64  `json:"duration_ms"`
+	Elevated      bool   `json:"elevated"`
+}
+
+// EntrySummary is a compact representation returned in list/search views.
+type EntrySummary struct {
+	ID            int64  `json:"id"`
+	SessionID     string `json:"session_id"`
+	TimestampUTC  string `json:"timestamp_utc"`
+	ToolName      string `json:"tool_name"`
+	Target        string `json:"target"`
+	ArgumentsJSON string `json:"arguments_json"`
+	Snippet       string `json:"snippet"`
+	IsError       bool   `json:"is_error"`
+	DurationMs    int64  `json:"duration_ms"`
+	Elevated      bool   `json:"elevated"`
+}
+
+// Stats holds aggregate counts and storage size for the history database.
+type Stats struct {
+	Enabled       bool   `json:"enabled"`
+	DBPath        string `json:"db_path"`
+	TotalSessions int64  `json:"total_sessions"`
+	TotalEntries  int64  `json:"total_entries"`
+	ErrorEntries  int64  `json:"error_entries"`
+	ElevatedCount int64  `json:"elevated_count"`
+	DBBytes       int64  `json:"db_bytes"`
+}
+
+// Store manages the SQLite WAL + FTS5 history database.
+type Store struct {
+	mu      sync.Mutex
+	db      *sql.DB
+	dbPath  string
+	cfg     config.HistoryConfig
+	scrubFn func(string) string
+	inserts int64
+}
+
+// Open initializes the SQLite database at cfg.DBPath (or <homeDir>/history.db).
+func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string) (*Store, error) {
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	dbPath := strings.TrimSpace(cfg.DBPath)
+	if dbPath == "" {
+		dbPath = filepath.Join(homeDir, "history.db")
+	}
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create history dir: %w", err)
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)")
+	if err != nil {
+		return nil, fmt.Errorf("open history db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := initSchema(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	_ = os.Chmod(dbPath, 0o600)
+	if cfg.MaxOutputStoreBytes <= 0 {
+		cfg.MaxOutputStoreBytes = defaultMaxOutBytes
+	}
+	return &Store{db: db, dbPath: dbPath, cfg: cfg, scrubFn: scrubFn}, nil
+}
+
+// Close releases the underlying SQLite connection.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	err := s.db.Close()
+	s.db = nil
+	return err
+}
+
+func initSchema(db *sql.DB) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS sessions (
+			session_id TEXT PRIMARY KEY,
+			client_name TEXT NOT NULL DEFAULT '',
+			client_version TEXT NOT NULL DEFAULT '',
+			hostname TEXT NOT NULL DEFAULT '',
+			initial_cwd TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			last_seen_at TEXT NOT NULL,
+			call_count INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS entries (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT NOT NULL,
+			timestamp_utc TEXT NOT NULL,
+			tool_name TEXT NOT NULL,
+			target TEXT NOT NULL DEFAULT 'local',
+			arguments_json TEXT NOT NULL DEFAULT '{}',
+			output_text TEXT NOT NULL DEFAULT '',
+			is_error INTEGER NOT NULL DEFAULT 0,
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			elevated INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_session ON entries(session_id, id DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_tool ON entries(tool_name, id DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_ts ON entries(timestamp_utc DESC);`,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+			tool_name, target, arguments_json, output_text,
+			content='entries', content_rowid='id'
+		);`,
+		`CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
+			INSERT INTO entries_fts(rowid, tool_name, target, arguments_json, output_text)
+			VALUES (new.id, new.tool_name, new.target, new.arguments_json, new.output_text);
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
+			INSERT INTO entries_fts(entries_fts, rowid, tool_name, target, arguments_json, output_text)
+			VALUES('delete', old.id, old.tool_name, old.target, old.arguments_json, old.output_text);
+		END;`,
+	}
+	for _, q := range stmts {
+		if _, err := db.Exec(q); err != nil {
+			return fmt.Errorf("init history schema: %w", err)
+		}
+	}
+	return nil
+}
+
+// UpsertSession creates or refreshes a session record.
+func (s *Store) UpsertSession(rec SessionRecord) error {
+	if s == nil || rec.SessionID == "" {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO sessions (session_id, client_name, client_version, hostname, initial_cwd, created_at, last_seen_at, call_count)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+		ON CONFLICT(session_id) DO UPDATE SET
+			client_name = CASE WHEN excluded.client_name != '' THEN excluded.client_name ELSE sessions.client_name END,
+			client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE sessions.client_version END,
+			last_seen_at = excluded.last_seen_at
+	`, rec.SessionID, rec.ClientName, rec.ClientVersion, rec.Hostname, rec.InitialCWD, now, now)
+	return err
+}
+
+// RecordCall persists a tool invocation with redaction and bounded output size.
+func (s *Store) RecordCall(rec EntryRecord) (int64, error) {
+	if s == nil {
+		return 0, nil
+	}
+	ts := rec.TimestampUTC
+	if ts == "" {
+		ts = time.Now().UTC().Format(time.RFC3339)
+	}
+	target := strings.TrimSpace(rec.Target)
+	if target == "" {
+		target = "local"
+	}
+	args := s.cleanText(rec.ArgumentsJSON, 16*1024)
+	out := s.cleanText(rec.OutputText, s.cfg.MaxOutputStoreBytes)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`
+		INSERT INTO entries (session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, rec.SessionID, ts, rec.ToolName, target, args, out, boolToInt(rec.IsError), rec.DurationMs, boolToInt(rec.Elevated))
+	if err != nil {
+		return 0, err
+	}
+	id, _ := res.LastInsertId()
+	if rec.SessionID != "" {
+		_, _ = s.db.Exec(`
+			INSERT INTO sessions (session_id, created_at, last_seen_at, call_count)
+			VALUES (?, ?, ?, 1)
+			ON CONFLICT(session_id) DO UPDATE SET
+				last_seen_at = excluded.last_seen_at,
+				call_count = sessions.call_count + 1
+		`, rec.SessionID, ts, ts)
+	}
+	s.inserts++
+	if s.inserts%pruneEveryNInserts == 0 {
+		s.pruneLocked()
+	}
+	return id, nil
+}
+
+func (s *Store) cleanText(raw string, maxBytes int) string {
+	if s.cfg.RedactSecrets && s.scrubFn != nil && raw != "" {
+		raw = s.scrubFn(raw)
+	}
+	if maxBytes > 0 && len(raw) > maxBytes {
+		return raw[:maxBytes] + "\n...[truncated]"
+	}
+	return raw
+}
+
+func (s *Store) pruneLocked() {
+	if s.cfg.RetentionDays > 0 {
+		cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.RetentionDays).Format(time.RFC3339)
+		_, _ = s.db.Exec(`DELETE FROM entries WHERE timestamp_utc < ?`, cutoff)
+	}
+	if s.cfg.MaxEntries > 0 {
+		_, _ = s.db.Exec(`
+			DELETE FROM entries WHERE id NOT IN (
+				SELECT id FROM entries ORDER BY id DESC LIMIT ?
+			)
+		`, s.cfg.MaxEntries)
+	}
+}
+
+// Sessions lists recent sessions ordered by last activity descending.
+func (s *Store) Sessions(limit int) ([]SessionRecord, error) {
+	if s == nil {
+		return []SessionRecord{}, nil
+	}
+	limit = clampLimit(limit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return []SessionRecord{}, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT session_id, client_name, client_version, hostname, initial_cwd, created_at, last_seen_at, call_count
+		FROM sessions ORDER BY last_seen_at DESC LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]SessionRecord, 0, limit)
+	for rows.Next() {
+		var r SessionRecord
+		if err := rows.Scan(&r.SessionID, &r.ClientName, &r.ClientVersion, &r.Hostname, &r.InitialCWD, &r.CreatedAt, &r.LastSeenAt, &r.CallCount); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// Recent lists recent entries with optional session_id, tool_name, and target filters.
+func (s *Store) Recent(sessionID, toolName, target string, limit int) ([]EntrySummary, error) {
+	if s == nil {
+		return []EntrySummary{}, nil
+	}
+	limit = clampLimit(limit)
+	query, args := buildRecentQuery(sessionID, toolName, target, limit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return []EntrySummary{}, nil
+	}
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanEntrySummaries(rows)
+}
+
+func buildRecentQuery(sessionID, toolName, target string, limit int) (string, []any) {
+	var conds []string
+	var args []any
+	if v := strings.TrimSpace(sessionID); v != "" {
+		conds = append(conds, "session_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(toolName); v != "" {
+		conds = append(conds, "tool_name = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(target); v != "" {
+		conds = append(conds, "target = ?")
+		args = append(args, v)
+	}
+	q := `SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, substr(output_text, 1, 240), is_error, duration_ms, elevated FROM entries`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit)
+	return q, args
+}
+
+// Search performs a safe FTS5 full-text search across tool calls, arguments, and outputs.
+func (s *Store) Search(rawQuery string, limit int) ([]EntrySummary, error) {
+	if s == nil {
+		return []EntrySummary{}, nil
+	}
+	ftsExpr := SanitizeFTS(rawQuery)
+	if ftsExpr == "" {
+		return s.Recent("", "", "", limit)
+	}
+	limit = clampLimit(limit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return []EntrySummary{}, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT e.id, e.session_id, e.timestamp_utc, e.tool_name, e.target, e.arguments_json,
+		       snippet(entries_fts, 3, '[', ']', '...', 24),
+		       e.is_error, e.duration_ms, e.elevated
+		FROM entries_fts
+		JOIN entries e ON e.id = entries_fts.rowid
+		WHERE entries_fts MATCH ?
+		ORDER BY e.id DESC
+		LIMIT ?
+	`, ftsExpr, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanEntrySummaries(rows)
+}
+
+// ReadEntry returns the complete stored record for a specific entry ID.
+func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
+	if s == nil {
+		return EntryRecord{}, errors.New("history store is disabled")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return EntryRecord{}, errors.New("history store is closed")
+	}
+	var r EntryRecord
+	var isErr, elev int
+	err := s.db.QueryRow(`
+		SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated
+		FROM entries WHERE id = ?
+	`, id).Scan(&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.OutputText, &isErr, &r.DurationMs, &elev)
+	if err != nil {
+		return EntryRecord{}, err
+	}
+	r.IsError = isErr != 0
+	r.Elevated = elev != 0
+	return r, nil
+}
+
+// Stats returns aggregate history database metrics.
+func (s *Store) Stats() Stats {
+	if s == nil {
+		return Stats{Enabled: false}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := Stats{Enabled: true, DBPath: s.dbPath}
+	if s.db == nil {
+		return st
+	}
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&st.TotalSessions)
+	_ = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(is_error), 0), COALESCE(SUM(elevated), 0) FROM entries`).
+		Scan(&st.TotalEntries, &st.ErrorEntries, &st.ElevatedCount)
+	if info, err := os.Stat(s.dbPath); err == nil {
+		st.DBBytes = info.Size()
+	}
+	return st
+}
+
+// SanitizeFTS converts arbitrary user input into a safe quoted FTS5 token query
+// so special syntax characters cannot trigger SQLite FTS5 parser errors.
+func SanitizeFTS(raw string) string {
+	fields := strings.Fields(raw)
+	tokens := make([]string, 0, len(fields))
+	for _, f := range fields {
+		clean := stripFTSUnsafe(f)
+		if clean == "" {
+			continue
+		}
+		tokens = append(tokens, `"`+clean+`"`)
+		if len(tokens) >= 16 {
+			break
+		}
+	}
+	return strings.Join(tokens, " AND ")
+}
+
+func stripFTSUnsafe(tok string) string {
+	var sb strings.Builder
+	for _, r := range tok {
+		if r == '"' || r == '\'' || r == 0 || r == '*' || r == '(' || r == ')' || r == ':' {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func scanEntrySummaries(rows *sql.Rows) ([]EntrySummary, error) {
+	out := make([]EntrySummary, 0, 16)
+	for rows.Next() {
+		var r EntrySummary
+		var isErr, elev int
+		if err := rows.Scan(&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.Snippet, &isErr, &r.DurationMs, &elev); err != nil {
+			return nil, err
+		}
+		r.IsError = isErr != 0
+		r.Elevated = elev != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func clampLimit(limit int) int {
+	if limit <= 0 {
+		return defaultQueryLimit
+	}
+	return min(limit, maxQueryLimit)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
