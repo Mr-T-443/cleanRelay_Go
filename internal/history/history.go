@@ -488,6 +488,9 @@ func initSchema(db *sql.DB) error {
 	if err := initInboxSchema(db); err != nil {
 		return err
 	}
+	if err := initTerminalSchema(db); err != nil {
+		return err
+	}
 	return migrateSessionsSchema(db)
 }
 

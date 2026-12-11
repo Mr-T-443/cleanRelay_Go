@@ -228,14 +228,16 @@ func (s *Server) handleExec(ctx context.Context, in execInput) (*mcp.CallToolRes
 
 func (s *Server) runSingleExec(ctx context.Context, in execInput) (*mcp.CallToolResult, any, error) {
 	p := execx.ExecParams{
-		Target: in.Target, Cmd: in.Cmd, Action: in.Action, ID: in.ID, Input: in.Input,
-		Signal: in.Signal, Cols: in.Cols, Rows: in.Rows, Elevated: in.Elevated,
-		TimeoutSec: in.TimeoutSec, WaitMs: in.WaitMs, PTY: in.PTY, Dir: in.Dir,
+		Target: in.Target, Cmd: in.Cmd, Action: in.Action, ID: in.ID, Name: in.Name,
+		Input: in.Input, Keys: in.Keys, Signal: in.Signal, Cols: in.Cols, Rows: in.Rows,
+		View: in.View, Since: in.Since, Lines: in.Lines, Start: in.Start, End: in.End,
+		Pattern: in.Pattern, IdleMs: in.IdleMs, WaitFor: in.WaitFor,
+		Elevated: in.Elevated, TimeoutSec: in.TimeoutSec, WaitMs: in.WaitMs, PTY: in.PTY, Dir: in.Dir,
 		Profile: in.Profile, Host: in.Host, User: in.User, Port: in.Port,
 		Password: in.Password, KeyPath: in.KeyPath, InsecureHostKey: in.InsecureHostKey,
 	}
 	act := strings.ToLower(strings.TrimSpace(in.Action))
-	mut := act != "read" && act != "list"
+	mut := act != "read" && act != "list" && act != "wait"
 	target := in.Cmd
 	if target == "" {
 		target = act + " " + in.ID

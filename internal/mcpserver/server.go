@@ -96,15 +96,25 @@ type execInput struct {
 	Target          string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Cmd             string   `json:"cmd,omitempty" jsonschema:"Shell command to execute"`
 	Cmds            []string `json:"cmds,omitempty" jsonschema:"Batch execute multiple independent shell commands concurrently"`
-	Action          string   `json:"action,omitempty" jsonschema:"run (default) | start | send | read | resize | signal | list | kill | kill_elevated"`
-	ID              string   `json:"id,omitempty" jsonschema:"Session ID for send/read/resize/signal/kill"`
-	Input           string   `json:"input,omitempty" jsonschema:"Stdin input for action=send"`
+	Action          string   `json:"action,omitempty" jsonschema:"run (default) | start | send | read | wait | resize | signal | list | kill | kill_elevated"`
+	ID              string   `json:"id,omitempty" jsonschema:"Session ID for send/read/wait/resize/signal/kill"`
+	Name            string   `json:"name,omitempty" jsonschema:"Optional human-friendly label for action=start"`
+	Input           string   `json:"input,omitempty" jsonschema:"Stdin text for action=send"`
+	Keys            []string `json:"keys,omitempty" jsonschema:"Named key tokens for action=send (e.g. Enter, Ctrl+C, Up, Down, Tab, Esc)"`
 	Signal          string   `json:"signal,omitempty" jsonschema:"Signal name for action=signal (SIGINT, EOF, SIGTERM, SIGKILL, SIGHUP)"`
 	Cols            int      `json:"cols,omitempty" jsonschema:"Terminal columns for start/resize"`
 	Rows            int      `json:"rows,omitempty" jsonschema:"Terminal rows for start/resize"`
+	View            string   `json:"view,omitempty" jsonschema:"Terminal view for start/send/read/wait: screen | delta | tail | range | search"`
+	Since           uint64   `json:"since,omitempty" jsonschema:"Monotonic seq cursor from prior response for view=delta"`
+	Lines           int      `json:"lines,omitempty" jsonschema:"Line count for view=tail (default 40)"`
+	Start           int      `json:"start,omitempty" jsonschema:"1-based start line for view=range"`
+	End             int      `json:"end,omitempty" jsonschema:"1-based end line for view=range"`
+	Pattern         string   `json:"pattern,omitempty" jsonschema:"Regex or text query for view=search"`
+	IdleMs          int      `json:"idle_ms,omitempty" jsonschema:"Idle settle window in ms before returning (default 200)"`
+	WaitFor         string   `json:"wait_for,omitempty" jsonschema:"Optional regex to wait for in terminal output"`
 	Elevated        bool     `json:"elevated,omitempty" jsonschema:"Run with sudo (requires explicit allow_sudo opt-in)"`
 	TimeoutSec      int      `json:"timeout,omitempty" jsonschema:"Timeout seconds (default 120, max 600)"`
-	WaitMs          int      `json:"wait_ms,omitempty" jsonschema:"Wait ms after start/send before reading output"`
+	WaitMs          int      `json:"wait_ms,omitempty" jsonschema:"Max wait ms for start/send/wait (up to 30000)"`
 	PTY             *bool    `json:"pty,omitempty" jsonschema:"Use PTY for interactive session (default true)"`
 	Dir             string   `json:"dir,omitempty" jsonschema:"Working directory override"`
 	Host            string   `json:"host,omitempty" jsonschema:"Optional ad-hoc SSH target (user@host or host)"`
@@ -669,6 +679,11 @@ func (s *Server) injectHostContext(ctx context.Context, toolName, body string) s
 	if s.inbox != nil && s.inbox.HasActive() {
 		if msgs := s.inbox.DeliverNext(s.sessionKey(ctx), toolName); len(msgs) > 0 {
 			out.WriteString(inbox.FormatForMCP(msgs))
+		}
+	}
+	if s.exec != nil && s.exec.HasNotices() {
+		if notices := s.exec.DrainNotices(); len(notices) > 0 {
+			out.WriteString(execx.FormatTerminalNotices(notices))
 		}
 	}
 	out.WriteString(body)

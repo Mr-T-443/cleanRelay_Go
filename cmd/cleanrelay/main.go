@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -19,7 +18,6 @@ import (
 	"cleanrelay/internal/auth"
 	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
-	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
 	"cleanrelay/internal/gate"
 	"cleanrelay/internal/history"
@@ -259,16 +257,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	})
 
 	gateMgr := gate.NewManager(hub)
-	execMgr := execx.NewManager(func() {
-		hub.Broadcast(telemetry.Event{Type: "execs_changed", Data: map[string]bool{"ok": true}})
-	})
-	execMgr.ConfigureLimits(st.DefaultCmdTimeoutSec, st.MaxCmdTimeoutSec)
-	execMgr.ConfigureTerminal(st.Terminal)
-	execMgr.ConfigureSSH(hub, filepath.Join(store.HomeDir(), "known_hosts"), store.LookupSSHProfile)
-	execMgr.ConfigureSudo(func() (bool, string) {
-		cur := store.Get()
-		return cur.AllowSudo, cur.SudoCommand
-	})
+	execMgr := initExecManager(store, hub, histStore)
 	tunMgr := tunnel.NewManager(store.HomeDir(), port, st.CFToken, st.CFBin, func(ts tunnel.State) {
 		if ts.PublicURL != "" {
 			if !f.quiet && !f.stdio {

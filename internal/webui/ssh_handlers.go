@@ -96,6 +96,7 @@ func (s *Server) handleStartSession(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Target  string `json:"target"` // local | ssh
 		Profile string `json:"profile"`
+		Name    string `json:"name"`
 		Cols    int    `json:"cols"`
 		Rows    int    `json:"rows"`
 	}
@@ -107,6 +108,11 @@ func (s *Server) handleStartSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if strings.TrimSpace(body.Name) != "" {
+		if named, nErr := s.exec.SetSessionName(snap.ID, body.Name); nErr == nil {
+			snap = named
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"session": snap})
 }

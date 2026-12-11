@@ -127,6 +127,66 @@ func (s *Server) handleResizeSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "resized"})
 }
 
+func (s *Server) handleLockSession(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID     string `json:"id"`
+		Locked bool   `json:"locked"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	snap, err := s.exec.SetHumanLock(body.ID, body.Locked)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": snap})
+}
+
+func (s *Server) handleRespawnSession(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	snap, err := s.exec.RespawnSession(r.Context(), body.ID, s.store.Get().ProjectRoot)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": snap})
+}
+
+func (s *Server) handleSessionsHistory(w http.ResponseWriter, r *http.Request) {
+	if s.history == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sessions": []history.TerminalSessionRecord{},
+			"hits":     []history.TerminalChunkHit{},
+		})
+		return
+	}
+	limit := parseQueryInt(r, "limit", 50)
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	sessions, err := s.history.ListTerminalSessions(limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	hits := []history.TerminalChunkHit{}
+	if q != "" {
+		if found, sErr := s.history.SearchTerminalHistory(q, limit); sErr == nil {
+			hits = found
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": sessions,
+		"hits":     hits,
+	})
+}
+
 func (s *Server) handleKillElevated(w http.ResponseWriter, _ *http.Request) {
 	n := s.exec.KillElevated()
 	s.hub.Log(telemetry.LevelWarn, "SEC", "Kill-elevated stopped %d session(s)", n)

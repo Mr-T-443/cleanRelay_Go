@@ -131,12 +131,19 @@ func (m *Manager) execSSH(ctx context.Context, action string, p ExecParams) (str
 	if err != nil {
 		return "", err
 	}
+	se.mu.Lock()
+	se.name = strings.TrimSpace(p.Name)
+	se.owner = "ai"
+	se.mu.Unlock()
+	m.persistSessionMeta(se)
 	if p.Cmd != "" && se.stdin != nil {
 		_, _ = io.WriteString(se.stdin, strings.TrimRight(p.Cmd, "\n")+"\n")
 	}
-	time.Sleep(clampWait(p.WaitMs))
-	out, _ := m.drainNew(se)
-	return fmt.Sprintf("Started SSH session %s (%s)\n\n%s", se.id, se.host, out), nil
+	matched, timedOut, wErr := m.waitForSession(ctx, se, 0, p.WaitMs, p.IdleMs, p.WaitFor)
+	if wErr != nil {
+		return "", wErr
+	}
+	return m.renderSessionView(se, ReadViewOpts{View: p.View, Lines: p.Lines, Start: p.Start, End: p.End, Pattern: p.Pattern}, matched, timedOut), nil
 }
 
 func effectiveRemoteDir(dir, defaultCWD string) string {
@@ -238,10 +245,11 @@ func (m *Manager) dialAndStartSSHShell(ctx context.Context, p ExecParams, cols, 
 		_ = sess.Close()
 		return nil, nil, err
 	}
-	se := m.buildSSHSessionEntry(entry, p.Profile, p.Elevated, sess, stdin)
+	se := m.buildSSHSessionEntry(entry, p.Profile, effectiveRemoteDir(p.Dir, p.DefaultCWD), p.Elevated, cols, rows, sess, stdin)
 	sess.Stdout = se
 	sess.Stderr = se
 	if err := sess.Shell(); err != nil {
+		se.closeEmulator()
 		_ = sess.Close()
 		return nil, nil, err
 	}
@@ -249,6 +257,7 @@ func (m *Manager) dialAndStartSSHShell(ctx context.Context, p ExecParams, cols, 
 		_, _ = io.WriteString(stdin, "cd "+ShellQuote(dir)+"\n")
 	}
 	m.registerSession(se)
+	m.persistSessionMeta(se)
 	m.logSSH(telemetry.LevelInfo, "shell open id=%s target=%s profile=%q pty=%dx%d",
 		se.id, se.host, p.Profile, cols, rows)
 	go func() {
@@ -261,25 +270,29 @@ func (m *Manager) dialAndStartSSHShell(ctx context.Context, p ExecParams, cols, 
 	return se, entry.client, nil
 }
 
-func (m *Manager) buildSSHSessionEntry(entry *pooledSSH, profile string, elevated bool, sess *ssh.Session, stdin io.WriteCloser) *sessionEntry {
+func (m *Manager) buildSSHSessionEntry(entry *pooledSSH, profile, cwd string, elevated bool, cols, rows int, sess *ssh.Session, stdin io.WriteCloser) *sessionEntry {
 	_, _, _, ringCap, _ := m.terminalDefaults()
 	id := fmt.Sprintf("ssh-%d", m.seq.Add(1))
 	cmdLabel := "ssh " + entry.target
 	if profile != "" {
 		cmdLabel = fmt.Sprintf("ssh %s (%s)", profile, entry.target)
 	}
-	return &sessionEntry{
-		id:        id,
-		kind:      "ssh",
-		profile:   profile,
-		command:   cmdLabel,
-		host:      entry.target,
-		status:    "running",
-		elevated:  elevated,
-		startedAt: time.Now(),
-		log:       ringBuffer{capBytes: ringCap},
-		stdin:     stdin,
-		resizer:   func(c, r int) error { return sess.WindowChange(r, c) },
+	se := &sessionEntry{
+		id:          id,
+		kind:        "ssh",
+		profile:     profile,
+		command:     cmdLabel,
+		host:        entry.target,
+		cwd:         cwd,
+		status:      "running",
+		owner:       "shared",
+		elevated:    elevated,
+		startedAt:   time.Now(),
+		lastPersist: time.Now(),
+		log:         ringBuffer{capBytes: ringCap},
+		onOutput:    func(e *sessionEntry) { m.flushTranscriptChunk(e, false) },
+		stdin:       stdin,
+		resizer:     func(c, r int) error { return sess.WindowChange(r, c) },
 		signaler: func(sig string) error {
 			return sess.Signal(sshSignalFromName(sig))
 		},
@@ -288,6 +301,8 @@ func (m *Manager) buildSSHSessionEntry(entry *pooledSSH, profile string, elevate
 			_ = sess.Close()
 		},
 	}
+	initTerminalEmulator(se, cols, rows)
+	return se
 }
 
 func sshSignalFromName(sig string) ssh.Signal {
