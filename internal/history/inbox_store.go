@@ -187,8 +187,8 @@ func buildFilteredSearchQuery(ftsExpr, sessionID, toolName, target string, error
 	conds, args = appendEntryFilterConds(conds, args, "e.", sessionID, toolName, target, errorsOnly)
 	q := `SELECT e.id, e.session_id, e.timestamp_utc, e.tool_name, e.target, e.arguments_json,
 		snippet(entries_fts, 3, '[', ']', '...', 24), e.is_error, e.duration_ms, e.elevated
-		FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid WHERE ` +
-		strings.Join(conds, " AND ") + ` ORDER BY e.id DESC LIMIT ?`
+		FROM entries_fts CROSS JOIN entries e ON e.id = entries_fts.rowid WHERE ` +
+		strings.Join(conds, " AND ") + ` ORDER BY entries_fts.rowid DESC LIMIT ?`
 	args = append(args, limit)
 	return q, args
 }

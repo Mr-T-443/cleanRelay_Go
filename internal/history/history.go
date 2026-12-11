@@ -185,9 +185,9 @@ func (s *Store) prepareStatements() error {
 		       snippet(entries_fts, 3, '[', ']', '...', 24),
 		       e.is_error, e.duration_ms, e.elevated
 		FROM entries_fts
-		JOIN entries e ON e.id = entries_fts.rowid
+		CROSS JOIN entries e ON e.id = entries_fts.rowid
 		WHERE entries_fts MATCH ?
-		ORDER BY e.id DESC
+		ORDER BY entries_fts.rowid DESC
 		LIMIT ?
 	`); err != nil {
 		return fmt.Errorf("prepare search fts: %w", err)
