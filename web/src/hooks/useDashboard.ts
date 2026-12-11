@@ -44,6 +44,7 @@ function normalizeState(data: DashboardState): DashboardState {
     tool_metrics: data.tool_metrics ?? [],
     execs: data.execs ?? [],
     pending: data.pending ?? [],
+    approval_rules: data.approval_rules ?? [],
     inbox: data.inbox ?? { messages: [], counts: { pending: 0, delivered: 0, acknowledged: 0, total: 0 } },
     audit: data.audit ?? [],
     safety_events: data.safety_events ?? [],
@@ -191,7 +192,11 @@ export function useDashboard() {
 
     es.addEventListener('log_added', (e) => {
       const entry = JSON.parse((e as MessageEvent).data) as LogEntry;
-      setState((prev) => (prev ? { ...prev, logs: [entry, ...prev.logs].slice(0, 1000) } : prev));
+      setState((prev) => {
+        if (!prev) return prev;
+        const cap = prev.settings.log_max_entries ?? 2000;
+        return { ...prev, logs: [entry, ...prev.logs].slice(0, cap) };
+      });
     });
 
     es.addEventListener('logs_cleared', () => {

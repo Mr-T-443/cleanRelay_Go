@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Copy, Database, RefreshCw, Search, ShieldAlert, X } from 'lucide-react';
-import { apiRequest, formatBytes, prettyJSON } from '../lib/api';
+import { Copy, Database, Download, RefreshCw, Search, ShieldAlert, X } from 'lucide-react';
+import { apiRequest, formatBytes, getAdminSecret, prettyJSON } from '../lib/api';
 import type {
   DashboardState,
   HistoryEntryRecord,
@@ -18,6 +18,7 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
   const [toolFilter, setToolFilter] = useState('');
   const [targetFilter, setTargetFilter] = useState('');
   const [sessionFilter, setSessionFilter] = useState('');
+  const [errorsOnly, setErrorsOnly] = useState(false);
   const [sessions, setSessions] = useState<HistorySession[]>([]);
   const [entries, setEntries] = useState<HistoryEntrySummary[]>([]);
   const [selected, setSelected] = useState<HistoryEntryRecord | null>(null);
@@ -26,15 +27,20 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
   const loadHistory = useCallback(async () => {
     setLoading(true);
     try {
+      const qs = new URLSearchParams({
+        limit: '100',
+        session_id: sessionFilter,
+        tool: toolFilter,
+        target: targetFilter,
+        errors_only: errorsOnly ? '1' : '0',
+      });
+      if (query.trim()) {
+        qs.set('q', query.trim());
+      }
+      const endpoint = query.trim() ? `/api/history/search?${qs.toString()}` : `/api/history/recent?${qs.toString()}`;
       const [sessRes, entryRes] = await Promise.all([
         apiRequest<{ sessions: HistorySession[] }>('/api/history/sessions?limit=30'),
-        query.trim()
-          ? apiRequest<{ entries: HistoryEntrySummary[] }>(
-              `/api/history/search?q=${encodeURIComponent(query.trim())}&limit=100`,
-            )
-          : apiRequest<{ entries: HistoryEntrySummary[] }>(
-              `/api/history/recent?limit=100&session_id=${encodeURIComponent(sessionFilter)}&tool=${encodeURIComponent(toolFilter)}&target=${encodeURIComponent(targetFilter)}`,
-            ),
+        apiRequest<{ entries: HistoryEntrySummary[] }>(endpoint),
       ]);
       setSessions(sessRes.sessions ?? []);
       setEntries(entryRes.entries ?? []);
@@ -43,7 +49,7 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
     } finally {
       setLoading(false);
     }
-  }, [onNotify, query, sessionFilter, targetFilter, toolFilter]);
+  }, [errorsOnly, onNotify, query, sessionFilter, targetFilter, toolFilter]);
 
   useEffect(() => {
     void loadHistory();
@@ -55,6 +61,33 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
       setSelected(res.entry);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to load entry', 'error');
+    }
+  }
+
+  async function exportHistoryJSONL() {
+    try {
+      const qs = new URLSearchParams({
+        limit: '2000',
+        session_id: sessionFilter,
+        tool: toolFilter,
+        target: targetFilter,
+        errors_only: errorsOnly ? '1' : '0',
+      });
+      const res = await fetch(`/api/history/export?${qs.toString()}`, {
+        headers: { 'X-Web2Pc-Admin': getAdminSecret() },
+      });
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const text = await res.text();
+      const blob = new Blob([text], { type: 'application/x-ndjson' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cleanrelay-history-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.jsonl`;
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify('Exported filtered history as JSONL', 'ok');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Export failed', 'error');
     }
   }
 
@@ -84,16 +117,28 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void loadHistory()}
-          disabled={loading}
-          className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-50 cursor-pointer"
-          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void exportHistoryJSONL()}
+            disabled={!hstats?.enabled}
+            className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-40 cursor-pointer"
+            style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export JSONL
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadHistory()}
+            disabled={loading}
+            className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-50 cursor-pointer"
+            style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </section>
 
       <section
@@ -112,7 +157,7 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void loadHistory();
               }}
-              placeholder="FTS5 full-text search across commands, args, and outputs..."
+              placeholder="FTS5 full-text search (combines with tool/target/session/error filters)..."
               className="w-full rounded-lg border py-1.5 pr-3 pl-8 text-xs"
               style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
             />
@@ -121,8 +166,7 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
           <select
             value={toolFilter}
             onChange={(e) => setToolFilter(e.target.value)}
-            disabled={query.trim() !== ''}
-            className="rounded-lg border px-2.5 py-1.5 text-xs disabled:opacity-40"
+            className="rounded-lg border px-2.5 py-1.5 text-xs"
             style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
           >
             <option value="">All Tools</option>
@@ -136,8 +180,7 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
           <select
             value={targetFilter}
             onChange={(e) => setTargetFilter(e.target.value)}
-            disabled={query.trim() !== ''}
-            className="rounded-lg border px-2.5 py-1.5 text-xs disabled:opacity-40"
+            className="rounded-lg border px-2.5 py-1.5 text-xs"
             style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
           >
             <option value="">All Targets</option>
@@ -152,8 +195,7 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
           <select
             value={sessionFilter}
             onChange={(e) => setSessionFilter(e.target.value)}
-            disabled={query.trim() !== ''}
-            className="max-w-[200px] rounded-lg border px-2.5 py-1.5 font-mono-code text-xs disabled:opacity-40"
+            className="max-w-[200px] rounded-lg border px-2.5 py-1.5 font-mono-code text-xs"
             style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
           >
             <option value="">All Sessions ({sessions.length})</option>
@@ -163,6 +205,19 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
               </option>
             ))}
           </select>
+
+          <label
+            className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer"
+            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+          >
+            <input
+              type="checkbox"
+              checked={errorsOnly}
+              onChange={(e) => setErrorsOnly(e.target.checked)}
+              className="accent-red-500"
+            />
+            Errors only
+          </label>
         </div>
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -256,7 +311,7 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
                 </button>
               </div>
               <pre
-                className="font-mono-code mb-3 max-h-36 overflow-auto rounded border p-2 text-[11px]"
+                className="font-mono-code mb-3 max-h-48 overflow-auto rounded border p-2 text-[11px]"
                 style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
               >
                 {prettyJSON(selected.arguments_json)}
@@ -274,7 +329,7 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
                 </button>
               </div>
               <pre
-                className="font-mono-code max-h-72 flex-1 overflow-auto rounded border p-2 text-[11px] whitespace-pre-wrap break-words"
+                className="font-mono-code max-h-96 flex-1 overflow-auto rounded border p-2 text-[11px] whitespace-pre-wrap break-words"
                 style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
               >
                 {selected.output_text || '(empty)'}

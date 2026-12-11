@@ -45,6 +45,7 @@ type oauthCode struct {
 
 type Manager struct {
 	mu          sync.RWMutex
+	persistMu   sync.Mutex
 	masterToken string
 	adminSecret string
 	clientsFile string
@@ -426,14 +427,14 @@ func (m *Manager) allowRegisterRate() bool {
 }
 
 func (m *Manager) persistAsync() {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 	m.mu.RLock()
 	cBytes, _ := json.Marshal(m.clients)
 	tBytes, _ := json.Marshal(m.tokens)
 	m.mu.RUnlock()
-	go func() {
-		_ = atomicWrite0600(m.clientsFile, cBytes)
-		_ = atomicWrite0600(m.tokensFile, tBytes)
-	}()
+	_ = atomicWrite0600(m.clientsFile, cBytes)
+	_ = atomicWrite0600(m.tokensFile, tBytes)
 }
 
 func atomicWrite0600(path string, data []byte) error {

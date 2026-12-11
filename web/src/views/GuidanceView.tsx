@@ -20,6 +20,7 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
   const [text, setText] = useState('');
   const [category, setCategory] = useState('instruction');
   const [priority, setPriority] = useState<'normal' | 'high'>('normal');
+  const [targetSession, setTargetSession] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'delivered' | 'acknowledged'>('all');
   const [sending, setSending] = useState(false);
 
@@ -31,9 +32,14 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
     if (!trimmed || sending) return;
     setSending(true);
     try {
-      await apiRequest('/api/inbox', { text: trimmed, category, priority });
+      await apiRequest('/api/inbox', {
+        text: trimmed,
+        category,
+        priority,
+        target_session: targetSession,
+      });
       setText('');
-      onNotify('Queued live guidance — will inject into the next MCP response', 'ok');
+      onNotify('Queued live guidance — persisted & ready for next MCP response', 'ok');
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to queue message', 'error');
@@ -95,11 +101,11 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
             <MessageSquarePlus className="h-4 w-4 text-sky-400" />
             <div>
               <h2 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-                Live AI Steering Queue (Non-Interrupting)
+                Live AI Steering Queue (Persistent · Session-Targetable)
               </h2>
               <p className="mt-0.5 text-xs" style={{ color: 'var(--text-muted)' }}>
-                Send instructions, corrections, or feature requests while the AI is actively working. Queued messages
-                inject automatically into the next MCP tool response without stopping its task.
+                Queue instructions, corrections, or feature requests without interrupting active work. Persists in
+                history.db across restarts and can target a specific AI session.
               </p>
             </div>
           </div>
@@ -137,8 +143,22 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
               ))}
             </div>
 
-            <div className="flex items-center gap-1.5 text-xs">
-              <span style={{ color: 'var(--text-muted)' }}>Priority:</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                value={targetSession}
+                onChange={(e) => setTargetSession(e.target.value)}
+                className="max-w-[210px] rounded-lg border px-2 py-1 font-mono-code text-xs"
+                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                title="Target a specific AI session or deliver to the next calling session"
+              >
+                <option value="">Target: Any Active Session</option>
+                {state.clients.map((cl) => (
+                  <option key={cl.id} value={cl.id}>
+                    {cl.name || cl.id.slice(0, 12)} ({cl.remote})
+                  </option>
+                ))}
+              </select>
+
               <button
                 type="button"
                 onClick={() => setPriority(priority === 'high' ? 'normal' : 'high')}
@@ -252,6 +272,11 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
                     {m.priority === 'high' && (
                       <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-300">
                         HIGH
+                      </span>
+                    )}
+                    {m.target_session && (
+                      <span className="rounded bg-purple-500/20 px-1.5 py-0.5 font-mono-code text-[10px] text-purple-300">
+                        target:{m.target_session.slice(0, 12)}
                       </span>
                     )}
                   </div>

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Shield, X } from 'lucide-react';
+import { Check, Shield, Trash2, X } from 'lucide-react';
 import { DiffViewer } from '../components/DiffViewer';
 import { apiRequest } from '../lib/api';
 import type { DashboardState, SafetyPolicy } from '../types/api';
@@ -22,12 +22,14 @@ const SAFETY_TOGGLES: Array<{ key: keyof SafetyPolicy; label: string; desc: stri
 export function ApprovalsView({ state, onNotify, onRefresh }: ApprovalsViewProps) {
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const pending = state.pending ?? [];
+  const rules = state.approval_rules ?? [];
   const safetyEvents = state.safety_events ?? [];
 
-  async function decide(id: string, approved: boolean) {
+  async function decide(id: string, approved: boolean, remember = false) {
     try {
       await apiRequest(`/api/approvals/${encodeURIComponent(id)}`, {
         approved,
+        remember,
         reason: reasons[id]?.trim() || '',
       });
       setReasons((prev) => {
@@ -35,10 +37,33 @@ export function ApprovalsView({ state, onNotify, onRefresh }: ApprovalsViewProps
         delete next[id];
         return next;
       });
-      onNotify(approved ? 'Request approved' : 'Request denied', approved ? 'ok' : 'info');
+      onNotify(
+        approved ? (remember ? 'Approved & remembered for this session' : 'Request approved') : 'Request denied',
+        approved ? 'ok' : 'info',
+      );
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Decision failed', 'error');
+    }
+  }
+
+  async function deleteRule(id: string) {
+    try {
+      await apiRequest(`/api/approvals/rules/${encodeURIComponent(id)}`, undefined, 'DELETE');
+      onNotify(`Removed session rule ${id}`, 'ok');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to remove rule', 'error');
+    }
+  }
+
+  async function clearRules() {
+    try {
+      await apiRequest('/api/approvals/rules/clear', {});
+      onNotify('Cleared all session approval rules', 'ok');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to clear rules', 'error');
     }
   }
 
@@ -106,14 +131,22 @@ export function ApprovalsView({ state, onNotify, onRefresh }: ApprovalsViewProps
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => void decide(req.id, true)}
+                    onClick={() => void decide(req.id, true, false)}
                     className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer"
                   >
                     <Check className="h-3.5 w-3.5" /> Approve
                   </button>
                   <button
                     type="button"
-                    onClick={() => void decide(req.id, false)}
+                    onClick={() => void decide(req.id, true, true)}
+                    className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 cursor-pointer"
+                    title="Approve now and auto-approve matching tool+prefix calls for this session"
+                  >
+                    <Check className="h-3.5 w-3.5" /> Approve &amp; Remember
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void decide(req.id, false, false)}
                     className="flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 cursor-pointer"
                   >
                     <X className="h-3.5 w-3.5" /> Deny
@@ -131,6 +164,46 @@ export function ApprovalsView({ state, onNotify, onRefresh }: ApprovalsViewProps
           </div>
         )}
       </section>
+
+      {rules.length > 0 && (
+        <section
+          className="rounded-xl border p-4"
+          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+              Active Session Auto-Approval Rules ({rules.length})
+            </h2>
+            <button
+              type="button"
+              onClick={() => void clearRules()}
+              className="rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1 text-xs text-red-300 hover:bg-red-500/20 cursor-pointer"
+            >
+              Clear All Rules
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {rules.map((r) => (
+              <div
+                key={r.id}
+                className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5 font-mono-code text-xs"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <span className="font-semibold text-sky-400">{r.tool}</span>
+                <span>{r.prefix || '*'}</span>
+                <button
+                  type="button"
+                  onClick={() => void deleteRule(r.id)}
+                  className="text-red-400 hover:opacity-80 cursor-pointer"
+                  aria-label={`Remove rule ${r.id}`}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <section
@@ -205,4 +278,3 @@ export function ApprovalsView({ state, onNotify, onRefresh }: ApprovalsViewProps
     </div>
   );
 }
-

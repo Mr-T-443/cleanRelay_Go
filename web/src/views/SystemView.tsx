@@ -1,4 +1,4 @@
-import { RefreshCw, Trash2 } from 'lucide-react';
+import { Activity, Cpu, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
 import { apiRequest, formatBytes, formatCount, formatDuration, formatRate } from '../lib/api';
 import type { DashboardState } from '../types/api';
 
@@ -27,7 +27,7 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
   async function refreshCache() {
     try {
       await apiRequest('/api/cache/refresh', {});
-      onNotify('Workspace cache refreshed', 'ok');
+      onNotify('Workspace cache & index refreshed', 'ok');
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Cache refresh failed', 'error');
@@ -51,9 +51,16 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
           className="rounded-xl border p-4"
           style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
         >
-          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-            Host Machine & Compute
-          </h2>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+              <Cpu className="h-3.5 w-3.5 text-sky-400" /> Host Machine & Real-Time Compute
+            </h2>
+            <span className="font-mono-code text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+              {h.procs ? `${h.procs} procs` : ''}
+              {h.temp_c ? `${h.procs ? ' · ' : ''}${h.temp_c}°C` : ''}
+            </span>
+          </div>
+
           <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
             <div>
               <dt style={{ color: 'var(--text-muted)' }}>Hostname</dt>
@@ -93,21 +100,51 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
 
           <div className="mt-4 space-y-3">
             <div>
-              <div className="mb-1 flex justify-between text-xs">
-                <span>CPU Usage</span>
+              <div className="mb-1 flex flex-wrap justify-between gap-2 text-xs">
+                <span>
+                  CPU Usage
+                  {(h.cpu_user_pct != null || h.cpu_system_pct != null) && (
+                    <span className="ml-2 font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      usr {h.cpu_user_pct ?? 0}% · sys {h.cpu_system_pct ?? 0}% · io {h.cpu_iowait_pct ?? 0}% · idle{' '}
+                      {h.cpu_idle_pct ?? 0}%
+                    </span>
+                  )}
+                </span>
                 <span className="font-mono-code tabular-nums">{h.cpu_pct}%</span>
               </div>
               <ProgressBar pct={h.cpu_pct} color="#38bdf8" />
             </div>
+
+            {h.per_core_cpu && h.per_core_cpu.length > 0 && (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {h.per_core_cpu.map((pct, i) => (
+                  <div
+                    key={i}
+                    className="rounded-lg border px-2 py-1.5 text-[11px]"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="mb-1 flex justify-between font-mono-code tabular-nums">
+                      <span style={{ color: 'var(--text-muted)' }}>C{i}</span>
+                      <span>{pct}%</span>
+                    </div>
+                    <ProgressBar pct={pct} color={pct > 85 ? '#ef4444' : '#38bdf8'} />
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div>
-              <div className="mb-1 flex justify-between text-xs">
+              <div className="mb-1 flex flex-wrap justify-between gap-2 text-xs">
                 <span>
-                  Memory ({h.mem_used_mb} / {h.mem_total_mb} MB · {h.mem_avail_mb} MB avail)
+                  Memory ({h.mem_used_mb} / {h.mem_total_mb} MB · {h.mem_avail_mb} MB avail
+                  {h.mem_cached_mb ? ` · ${h.mem_cached_mb} MB cached` : ''}
+                  {h.mem_buffers_mb ? ` · ${h.mem_buffers_mb} MB buf` : ''})
                 </span>
                 <span className="font-mono-code tabular-nums">{h.mem_pct}%</span>
               </div>
               <ProgressBar pct={h.mem_pct} color="#a855f7" />
             </div>
+
             {h.swap_total_mb > 0 && (
               <div>
                 <div className="mb-1 flex justify-between text-xs">
@@ -119,6 +156,24 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
                 <ProgressBar pct={h.swap_pct} color="#f59e0b" />
               </div>
             )}
+
+            <div
+              className="grid grid-cols-3 gap-2 rounded-lg border p-2.5 font-mono-code text-[11px] tabular-nums"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div>
+                <div style={{ color: 'var(--text-muted)' }}>Disk Read</div>
+                <div className="font-semibold text-emerald-400">{formatRate(h.disk_read_kbps ?? 0)}</div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--text-muted)' }}>Disk Write</div>
+                <div className="font-semibold text-amber-400">{formatRate(h.disk_write_kbps ?? 0)}</div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--text-muted)' }}>Disk IOPS</div>
+                <div className="font-semibold text-sky-400">{h.disk_iops ?? 0} /s</div>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -127,8 +182,8 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
           style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-              Go Runtime & Workspace LRU Cache
+            <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+              <Activity className="h-3.5 w-3.5 text-emerald-400" /> Process Runtime & Stat-Validated Cache
             </h2>
             <div className="flex gap-1.5">
               <button
@@ -137,7 +192,7 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
                 className="flex items-center gap-1 rounded border px-2 py-1 text-xs hover:opacity-85 cursor-pointer"
                 style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
               >
-                <RefreshCw className="h-3 w-3" /> Refresh
+                <RefreshCw className="h-3 w-3" /> Re-Index
               </button>
               <button
                 type="button"
@@ -152,13 +207,33 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
 
           <dl className="grid grid-cols-3 gap-3 text-xs">
             <div>
-              <dt style={{ color: 'var(--text-muted)' }}>Go Runtime</dt>
-              <dd className="font-mono-code">{rt.go_version}</dd>
+              <dt style={{ color: 'var(--text-muted)' }}>Go Runtime / PID</dt>
+              <dd className="font-mono-code">
+                {rt.go_version} (#{rt.pid})
+              </dd>
             </div>
             <div>
-              <dt style={{ color: 'var(--text-muted)' }}>Heap / Sys</dt>
+              <dt style={{ color: 'var(--text-muted)' }}>Process RSS / CPU</dt>
               <dd className="font-mono-code tabular-nums">
-                {rt.heap_alloc_mb} / {rt.sys_mb} MB
+                {rt.rss_mb ?? rt.sys_mb} MB · {rt.process_cpu_pct ?? 0}%
+              </dd>
+            </div>
+            <div>
+              <dt style={{ color: 'var(--text-muted)' }}>Open FDs / Threads</dt>
+              <dd className="font-mono-code tabular-nums">
+                {rt.open_fds ?? 0} FDs · {rt.threads ?? 0} thr
+              </dd>
+            </div>
+            <div>
+              <dt style={{ color: 'var(--text-muted)' }}>Heap Alloc / Inuse</dt>
+              <dd className="font-mono-code tabular-nums">
+                {rt.heap_alloc_mb} / {rt.heap_inuse_mb ?? rt.sys_mb} MB
+              </dd>
+            </div>
+            <div>
+              <dt style={{ color: 'var(--text-muted)' }}>Stack / Next GC</dt>
+              <dd className="font-mono-code tabular-nums">
+                {rt.stack_inuse_mb ?? 0} / {rt.next_gc_mb ?? 0} MB
               </dd>
             </div>
             <div>
@@ -168,14 +243,17 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
               </dd>
             </div>
             <div>
-              <dt style={{ color: 'var(--text-muted)' }}>GC Cycles</dt>
+              <dt style={{ color: 'var(--text-muted)' }}>GC Cycles / Pause</dt>
               <dd className="font-mono-code tabular-nums">
-                {rt.num_gc} ({rt.last_gc_pause_ms} ms)
+                {rt.num_gc} ({rt.last_gc_pause_ms}ms · {rt.gc_cpu_pct ?? 0}%)
               </dd>
             </div>
             <div>
-              <dt style={{ color: 'var(--text-muted)' }}>Watcher</dt>
-              <dd className="font-mono-code">{c.watcher_active ? 'fsnotify active' : 'inactive'}</dd>
+              <dt style={{ color: 'var(--text-muted)' }}>Watcher & Index</dt>
+              <dd className="font-mono-code tabular-nums">
+                {c.watcher_active ? `${c.watched_dirs ?? 0} dirs` : 'inactive'}
+                {c.watch_truncated ? ' (capped)' : ''}
+              </dd>
             </div>
             <div>
               <dt style={{ color: 'var(--text-muted)' }}>Hit / Miss Latency</dt>
@@ -185,29 +263,42 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
             </div>
           </dl>
 
-          <div className="mt-4">
-            <div className="mb-1 flex justify-between text-xs">
+          <div
+            className="mt-4 rounded-lg border p-3"
+            style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="mb-1 flex flex-wrap justify-between gap-2 text-xs">
               <span>
-                LRU Cache ({formatBytes(c.bytes_used)} / {formatBytes(c.bytes_cap)} · {c.files} files · {c.dirs} dirs)
+                LRU Cache ({formatBytes(c.bytes_used)} / {formatBytes(c.bytes_cap)} · {c.files} cached ·{' '}
+                {c.indexed_files ?? 0} indexed · {c.dirs} dirs)
               </span>
               <span className="font-mono-code tabular-nums">
                 {c.hit_rate}% hit ({c.hits}/{c.hits + c.misses})
               </span>
             </div>
             <ProgressBar pct={cachePct} color="#22c55e" />
-            <div className="mt-1.5 flex justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              <span>Auto invalidations: {c.auto_invalidations}</span>
-              <span>Evictions: {c.evictions} · Refreshes: {c.manual_refreshes}</span>
+            <div className="mt-1.5 flex flex-wrap justify-between gap-2 font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              <span>
+                Auto-inv: {c.auto_invalidations} · Stale-bypass: {c.stale_bypassed ?? 0} · Evict: {c.evictions}
+              </span>
+              <span>
+                {c.last_indexed_at ? `Indexed ${c.last_indexed_at}` : 'Not yet indexed'}
+              </span>
             </div>
+            {c.watch_root && (
+              <div className="mt-1 truncate font-mono-code text-[11px]" style={{ color: 'var(--text-secondary)' }} title={c.watch_root}>
+                Watch root: {c.watch_root}
+              </div>
+            )}
           </div>
 
           {c.hot_files && c.hot_files.length > 0 && (
             <div className="mt-4">
               <div className="mb-1.5 text-[11px] font-semibold uppercase" style={{ color: 'var(--text-muted)' }}>
-                Hot Cached Files
+                Hot Cached Files (Stat-Validated: Dev/Ino/Size/Mtime/Ctime)
               </div>
               <div className="max-h-32 space-y-1 overflow-y-auto text-xs">
-                {c.hot_files.slice(0, 6).map((f) => (
+                {c.hot_files.slice(0, 8).map((f) => (
                   <div key={f.path} className="flex justify-between gap-2 font-mono-code">
                     <span className="truncate">{f.path}</span>
                     <span className="shrink-0 tabular-nums" style={{ color: 'var(--text-muted)' }}>
@@ -254,8 +345,8 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
         className="rounded-xl border p-4"
         style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
       >
-        <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-          Storage Volumes
+        <h2 className="mb-3 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+          <HardDrive className="h-3.5 w-3.5 text-sky-400" /> Storage Volumes
         </h2>
         {(h.disks ?? []).length === 0 ? (
           <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
@@ -346,4 +437,3 @@ export function SystemView({ state, onNotify, onRefresh }: SystemViewProps) {
     </div>
   );
 }
-

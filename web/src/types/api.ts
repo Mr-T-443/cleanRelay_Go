@@ -55,6 +55,7 @@ export interface Settings {
   max_output_chars: number;
   approval_timeout_sec: number;
   log_level: LogLevel;
+  log_max_entries?: number;
   cf_token?: string;
   cf_bin?: string;
   safety: SafetyPolicy;
@@ -118,18 +119,30 @@ export interface HostSnapshot {
   static: StaticInfo;
   live_at: string;
   cpu_pct: number;
+  per_core_cpu?: number[];
+  cpu_user_pct?: number;
+  cpu_system_pct?: number;
+  cpu_iowait_pct?: number;
+  cpu_idle_pct?: number;
   load_1: number;
   load_5: number;
   load_15: number;
   mem_total_mb: number;
   mem_used_mb: number;
   mem_avail_mb: number;
+  mem_cached_mb?: number;
+  mem_buffers_mb?: number;
   mem_pct: number;
   swap_total_mb: number;
   swap_used_mb: number;
   swap_pct: number;
+  disk_read_kbps?: number;
+  disk_write_kbps?: number;
+  disk_iops?: number;
   net_rx_kbps: number;
   net_tx_kbps: number;
+  procs?: number;
+  temp_c?: number;
   uptime_sec: number;
   disks?: DiskSummary[];
   nets?: NetSummary[];
@@ -140,11 +153,20 @@ export interface RuntimeStats {
   go_version: string;
   num_cpu: number;
   heap_alloc_mb: number;
+  heap_inuse_mb?: number;
+  stack_inuse_mb?: number;
+  next_gc_mb?: number;
+  total_alloc_mb?: number;
   sys_mb: number;
+  rss_mb?: number;
+  process_cpu_pct?: number;
+  open_fds?: number;
+  threads?: number;
   heap_objects: number;
   goroutines: number;
   num_gc: number;
   last_gc_pause_ms: number;
+  gc_cpu_pct?: number;
 }
 
 export interface TelemetryPoint {
@@ -152,7 +174,10 @@ export interface TelemetryPoint {
   cpu_pct: number;
   mem_pct: number;
   heap_mb: number;
+  rss_mb?: number;
   goroutines: number;
+  disk_read_kbps?: number;
+  disk_write_kbps?: number;
   net_rx_kbps: number;
   net_tx_kbps: number;
   calls_delta: number;
@@ -182,6 +207,12 @@ export interface StatsSnapshot {
   total_req_bytes: number;
   total_resp_bytes: number;
   total_tokens: number;
+  total_input_tokens?: number;
+  total_output_tokens?: number;
+  actual_input_tokens?: number;
+  actual_output_tokens?: number;
+  estimated_input_tokens?: number;
+  estimated_output_tokens?: number;
   total_cost_usd: number;
 }
 
@@ -195,6 +226,11 @@ export interface CacheMetrics {
   files: number;
   dirs: number;
   trees: number;
+  indexed_files?: number;
+  watch_root?: string;
+  watched_dirs?: number;
+  watch_truncated?: boolean;
+  last_indexed_at?: string;
   bytes_used: number;
   bytes_cap: number;
   hits: number;
@@ -202,6 +238,7 @@ export interface CacheMetrics {
   hit_rate: number;
   evictions: number;
   auto_invalidations: number;
+  stale_bypassed?: number;
   manual_refreshes: number;
   avg_hit_us: number;
   avg_miss_us: number;
@@ -237,6 +274,12 @@ export interface ToolMetric {
   last_ms: number;
   p95_ms: number;
   total_bytes: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  actual_input_tokens?: number;
+  actual_output_tokens?: number;
+  estimated_input_tokens?: number;
+  estimated_output_tokens?: number;
 }
 
 export interface ExecSession {
@@ -309,11 +352,21 @@ export interface PendingRequest {
   created_at: string;
 }
 
+export interface ApprovalRule {
+  id: string;
+  tool: string;
+  prefix: string;
+  created_at: string;
+}
+
 export interface UsageMetrics {
   model?: string;
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
+  est_input_tokens?: number;
+  est_output_tokens?: number;
+  token_source?: 'actual' | 'estimated' | 'mixed' | string;
   cost_usd?: number;
   req_bytes?: number;
   resp_bytes?: number;
@@ -325,12 +378,21 @@ export interface AuditEntry {
   tool: string;
   mode: string;
   decision?: string;
+  session_id?: string;
+  client_name?: string;
+  device?: string;
+  working_dir?: string;
+  paths?: string[];
   target: string;
   ssh_profile?: string;
   ssh_target?: string;
   args: string;
+  args_len?: number;
+  args_clipped?: boolean;
   status: string;
   result?: string;
+  result_len?: number;
+  result_clipped?: boolean;
   error?: string;
   hint?: string;
   ms: number;
@@ -351,10 +413,19 @@ export interface SafetyEvent {
 }
 
 export interface LogEntry {
+  seq?: number;
   ts: string;
   level: LogLevel;
   component: string;
   message: string;
+  session_id?: string;
+  client_name?: string;
+  device?: string;
+  tool?: string;
+  request_id?: string;
+  duration_ms?: number;
+  error?: string;
+  fields?: Record<string, string>;
 }
 
 export interface InboxMessage {
@@ -363,6 +434,7 @@ export interface InboxMessage {
   category: 'instruction' | 'correction' | 'feature' | 'feedback' | string;
   priority: 'normal' | 'high' | string;
   status: 'pending' | 'delivered' | 'acknowledged' | string;
+  target_session?: string;
   created_at: string;
   delivered_at?: string;
   acknowledged_at?: string;
@@ -405,6 +477,7 @@ export interface DashboardState {
   sessions: number;
   execs: ExecSession[];
   pending: PendingRequest[];
+  approval_rules?: ApprovalRule[];
   audit: AuditEntry[];
   safety_events: SafetyEvent[];
   logs: LogEntry[];
@@ -430,4 +503,3 @@ export type NavTab =
   | 'terminal'
   | 'logs'
   | 'settings';
-

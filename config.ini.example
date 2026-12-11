@@ -80,6 +80,8 @@ record_transcripts = true
 [logging]
 level = info                  # trace | debug | info | warn | error
 json = false
+max_entries = 2000            # In-memory diagnostic log ring buffer (200-20000)
+pprof = false                 # Opt-in local-only /debug/pprof/* (stealth 404 over tunnels)
 # file = ~/.cleanrelay/cleanrelay.log
 
 [safety]
