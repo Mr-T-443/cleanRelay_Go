@@ -20,3 +20,20 @@ func BenchmarkCacheGetFileHit(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkCacheGetFileHitParallel(b *testing.B) {
+	c := New(16, nil)
+	p := filepath.Join(b.TempDir(), "test.go")
+	_ = os.WriteFile(p, []byte("package main\nfunc main(){}\n"), 0o600)
+	_, _, _ = c.GetFile(p, false, 1024*1024)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, _, err := c.GetFile(p, false, 1024*1024); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

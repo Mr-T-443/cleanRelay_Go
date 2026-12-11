@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -81,7 +82,7 @@ type Metrics struct {
 type fileNode struct {
 	key  string
 	snap FileSnapshot
-	hits int64
+	hits atomic.Int64
 }
 
 type dirEntry struct {
@@ -97,19 +98,19 @@ type treeEntry struct {
 type WorkspaceCache struct {
 	mu                sync.RWMutex
 	capBytes          int64
-	usedBytes         int64
+	usedBytes         atomic.Int64
 	lru               *list.List
 	files             map[string]*list.Element
 	dirs              map[string]dirEntry
 	trees             map[string]treeEntry
-	hits              int64
-	misses            int64
-	evictions         int64
-	autoInvalidations int64
-	staleBypassed     int64
-	manualRefreshes   int64
-	hitNsTotal        int64
-	missNsTotal       int64
+	hits              atomic.Int64
+	misses            atomic.Int64
+	evictions         atomic.Int64
+	autoInvalidations atomic.Int64
+	staleBypassed     atomic.Int64
+	manualRefreshes   atomic.Int64
+	hitNsTotal        atomic.Int64
+	missNsTotal       atomic.Int64
 	indexedFiles      int
 	lastIndexedAt     time.Time
 
@@ -235,10 +236,7 @@ func (c *WorkspaceCache) hasHeadroom(size int64) bool {
 	if size > maxCachedFileBytes {
 		return false
 	}
-	c.mu.RLock()
-	ok := c.usedBytes+size <= (c.capBytes*3)/4
-	c.mu.RUnlock()
-	return ok
+	return c.usedBytes.Load()+size <= (c.capBytes*3)/4
 }
 
 func (c *WorkspaceCache) getFileInternal(path string, st os.FileInfo, forceRefresh bool, maxBytes int64, populate bool) (FileSnapshot, bool, error) {
@@ -325,57 +323,70 @@ func verifyUnchanged(path string, want fileStamp) bool {
 }
 
 func (c *WorkspaceCache) bumpStaleBypass() {
-	c.mu.Lock()
-	c.staleBypassed++
-	c.mu.Unlock()
+	c.staleBypassed.Add(1)
 }
 
 func (c *WorkspaceCache) recordMissOnly(elapsedNs int64) {
-	c.mu.Lock()
-	c.misses++
-	c.missNsTotal += elapsedNs
-	c.mu.Unlock()
+	c.misses.Add(1)
+	c.missNsTotal.Add(elapsedNs)
 }
 
 func (c *WorkspaceCache) tryFileHit(path string, stamp fileStamp, t0 time.Time) (FileSnapshot, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
 	el, ok := c.files[path]
 	if !ok {
+		c.mu.RUnlock()
 		return FileSnapshot{}, false
 	}
 	node := el.Value.(*fileNode)
 	if node.snap.stamp != stamp {
-		c.staleBypassed++
+		c.mu.RUnlock()
+		c.staleBypassed.Add(1)
 		return FileSnapshot{}, false
 	}
-	c.lru.MoveToFront(el)
-	node.hits++
-	c.hits++
-	c.hitNsTotal += time.Since(t0).Nanoseconds()
-	return node.snap, true
+	snap := node.snap
+	needPromote := c.usedBytes.Load() >= c.capBytes/2 && el != c.lru.Front()
+	node.hits.Add(1)
+	c.mu.RUnlock()
+
+	if needPromote {
+		c.promoteElement(path)
+	}
+	c.hits.Add(1)
+	c.hitNsTotal.Add(time.Since(t0).Nanoseconds())
+	return snap, true
+}
+
+func (c *WorkspaceCache) promoteElement(path string) {
+	c.mu.Lock()
+	if el, ok := c.files[path]; ok {
+		c.lru.MoveToFront(el)
+	}
+	c.mu.Unlock()
 }
 
 func (c *WorkspaceCache) storeFile(path string, snap FileSnapshot, elapsedNs int64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.misses++
-	c.missNsTotal += elapsedNs
+	c.misses.Add(1)
+	c.missNsTotal.Add(elapsedNs)
 	if snap.Size > maxCachedFileBytes {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.removeFileLocked(path)
-	for c.lru.Len() > 0 && c.usedBytes+snap.Size > c.capBytes {
+	for c.lru.Len() > 0 && c.usedBytes.Load()+snap.Size > c.capBytes {
 		back := c.lru.Back()
 		old := back.Value.(*fileNode)
 		c.lru.Remove(back)
 		delete(c.files, old.key)
-		c.usedBytes -= old.snap.Size
-		c.evictions++
+		c.usedBytes.Add(-old.snap.Size)
+		c.evictions.Add(1)
 	}
-	el := c.lru.PushFront(&fileNode{key: path, snap: snap, hits: 1})
+	node := &fileNode{key: path, snap: snap}
+	node.hits.Store(1)
+	el := c.lru.PushFront(node)
 	c.files[path] = el
-	c.usedBytes += snap.Size
+	c.usedBytes.Add(snap.Size)
 }
 
 func (c *WorkspaceCache) GetDir(path string, forceRefresh bool, buildFn func() (string, error)) (string, bool, error) {
@@ -386,22 +397,22 @@ func (c *WorkspaceCache) GetDir(path string, forceRefresh bool, buildFn func() (
 	}
 	stamp := extractFileStamp(st)
 	if !forceRefresh && c.canTrustWatcher(path) {
-		c.mu.Lock()
-		if ent, ok := c.dirs[path]; ok && ent.stamp == stamp {
-			c.hits++
-			c.hitNsTotal += time.Since(t0).Nanoseconds()
-			c.mu.Unlock()
+		c.mu.RLock()
+		ent, ok := c.dirs[path]
+		c.mu.RUnlock()
+		if ok && ent.stamp == stamp {
+			c.hits.Add(1)
+			c.hitNsTotal.Add(time.Since(t0).Nanoseconds())
 			return ent.text, true, nil
 		}
-		c.mu.Unlock()
 	}
 	txt, err := buildFn()
 	if err != nil {
 		return "", false, err
 	}
+	c.misses.Add(1)
+	c.missNsTotal.Add(time.Since(t0).Nanoseconds())
 	c.mu.Lock()
-	c.misses++
-	c.missNsTotal += time.Since(t0).Nanoseconds()
 	if c.watcher != nil {
 		c.dirs[path] = dirEntry{stamp: stamp, text: txt}
 	}
@@ -418,31 +429,35 @@ func (c *WorkspaceCache) GetTree(root string, forceRefresh bool, buildFn func() 
 	stamp := extractFileStamp(st)
 	trusted := c.canTrustWatcher(root)
 	if !forceRefresh && trusted {
-		c.mu.Lock()
-		if ent, ok := c.trees[root]; ok && ent.stamp == stamp {
-			c.hits++
-			c.hitNsTotal += time.Since(t0).Nanoseconds()
-			out := slices.Clone(ent.files)
-			c.mu.Unlock()
+		c.mu.RLock()
+		ent, ok := c.trees[root]
+		var out []string
+		hit := ok && ent.stamp == stamp
+		if hit {
+			out = slices.Clone(ent.files)
+		}
+		c.mu.RUnlock()
+		if hit {
+			c.hits.Add(1)
+			c.hitNsTotal.Add(time.Since(t0).Nanoseconds())
 			return out, true, nil
 		}
-		c.mu.Unlock()
 	}
 	files, err := buildFn()
 	if err != nil {
 		return nil, false, err
 	}
-	c.mu.Lock()
-	c.misses++
-	c.missNsTotal += time.Since(t0).Nanoseconds()
+	c.misses.Add(1)
+	c.missNsTotal.Add(time.Since(t0).Nanoseconds())
 	if trusted {
+		c.mu.Lock()
 		c.trees[root] = treeEntry{stamp: stamp, files: slices.Clone(files)}
 		if filepath.Clean(root) == c.watchRoot {
 			c.indexedFiles = len(files)
 			c.lastIndexedAt = time.Now()
 		}
+		c.mu.Unlock()
 	}
-	c.mu.Unlock()
 	return files, false, nil
 }
 
@@ -505,9 +520,9 @@ func (c *WorkspaceCache) RefreshAll(root string, warm bool) {
 	clear(c.files)
 	clear(c.dirs)
 	clear(c.trees)
-	c.usedBytes = 0
+	c.usedBytes.Store(0)
 	c.indexedFiles = 0
-	c.manualRefreshes++
+	c.manualRefreshes.Add(1)
 	c.mu.Unlock()
 
 	if warm && root != "" {
@@ -617,24 +632,26 @@ func (c *WorkspaceCache) evictStale(staleFiles, staleDirs, staleTrees []string) 
 	if len(staleFiles) > 0 {
 		clear(c.trees)
 	}
-	c.autoInvalidations += int64(changed)
+	c.autoInvalidations.Add(int64(changed))
 	return changed
 }
 
 func (c *WorkspaceCache) Stats() Metrics {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	total := c.hits + c.misses
+	hits := c.hits.Load()
+	misses := c.misses.Load()
+	total := hits + misses
 	rate := 0
 	if total > 0 {
-		rate = int((c.hits * 100) / total)
+		rate = int((hits * 100) / total)
 	}
 	var avgHit, avgMiss int64
-	if c.hits > 0 {
-		avgHit = (c.hitNsTotal / c.hits) / 1000
+	if hits > 0 {
+		avgHit = (c.hitNsTotal.Load() / hits) / 1000
 	}
-	if c.misses > 0 {
-		avgMiss = (c.missNsTotal / c.misses) / 1000
+	if misses > 0 {
+		avgMiss = (c.missNsTotal.Load() / misses) / 1000
 	}
 	lastIdx := ""
 	if !c.lastIndexedAt.IsZero() {
@@ -649,15 +666,15 @@ func (c *WorkspaceCache) Stats() Metrics {
 		WatchedDirs:       c.watchedDirs,
 		WatchTruncated:    c.watchTruncated,
 		LastIndexedAt:     lastIdx,
-		BytesUsed:         c.usedBytes,
+		BytesUsed:         c.usedBytes.Load(),
 		BytesCap:          c.capBytes,
-		Hits:              c.hits,
-		Misses:            c.misses,
+		Hits:              hits,
+		Misses:            misses,
 		HitRatePct:        rate,
-		Evictions:         c.evictions,
-		AutoInvalidations: c.autoInvalidations,
-		StaleBypassed:     c.staleBypassed,
-		ManualRefreshes:   c.manualRefreshes,
+		Evictions:         c.evictions.Load(),
+		AutoInvalidations: c.autoInvalidations.Load(),
+		StaleBypassed:     c.staleBypassed.Load(),
+		ManualRefreshes:   c.manualRefreshes.Load(),
 		AvgHitUs:          avgHit,
 		AvgMissUs:         avgMiss,
 		WatcherActive:     c.watcher != nil,
@@ -675,7 +692,7 @@ func (c *WorkspaceCache) topHotLocked(limit int) []HotFile {
 		} else {
 			rel = filepath.Base(rel)
 		}
-		out = append(out, HotFile{Path: filepath.ToSlash(rel), Hits: n.hits, Bytes: n.snap.Size})
+		out = append(out, HotFile{Path: filepath.ToSlash(rel), Hits: n.hits.Load(), Bytes: n.snap.Size})
 	}
 	slices.SortFunc(out, func(a, b HotFile) int { return int(b.Hits - a.Hits) })
 	if len(out) > limit {
@@ -692,7 +709,7 @@ func (c *WorkspaceCache) removeFileLocked(path string) bool {
 	n := el.Value.(*fileNode)
 	c.lru.Remove(el)
 	delete(c.files, path)
-	c.usedBytes -= n.snap.Size
+	c.usedBytes.Add(-n.snap.Size)
 	return true
 }
 
@@ -739,7 +756,7 @@ func (c *WorkspaceCache) flushPendingWatch(w *fsnotify.Watcher, pending map[stri
 	c.mu.Lock()
 	c.watchedDirs = curDirs
 	c.watchTruncated = wasTrunc
-	c.autoInvalidations += int64(n)
+	c.autoInvalidations.Add(int64(n))
 	c.mu.Unlock()
 	if c.onAutoRefresh != nil {
 		c.onAutoRefresh(n)

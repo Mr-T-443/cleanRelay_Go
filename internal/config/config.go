@@ -796,14 +796,7 @@ func (s *Store) ResolvePathFrom(baseDir, raw string) (string, bool, error) {
 		p = "."
 	}
 	p = expandHome(p)
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(base, p)
-	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", false, err
-	}
-	resolved, err := resolveWithMissingTail(abs)
+	resolved, err := resolveCanonicalPath(root, base, p)
 	if err != nil {
 		return "", false, err
 	}
@@ -815,6 +808,62 @@ func (s *Store) ResolvePathFrom(baseDir, raw string) (string, bool, error) {
 		return "", true, fmt.Errorf("access denied: %s escapes project jail %s", raw, root)
 	}
 	return resolved, outside, nil
+}
+
+func resolveCanonicalPath(root, base, p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		if base == root && root != "" {
+			if fast, ok := tryFastResolveUnderRoot(root, p); ok {
+				return fast, nil
+			}
+		}
+		p = filepath.Join(base, p)
+	}
+	var abs string
+	if filepath.IsAbs(p) {
+		abs = filepath.Clean(p)
+	} else {
+		var err error
+		abs, err = filepath.Abs(p)
+		if err != nil {
+			return "", err
+		}
+	}
+	return resolveWithMissingTail(abs)
+}
+
+// tryFastResolveUnderRoot resolves a clean relative path under an already-canonicalized
+// project root by lstat-ing only the components below root. Falls back to full EvalSymlinks
+// if any component is a symlink, missing, or traverses upward.
+func tryFastResolveUnderRoot(root, rel string) (string, bool) {
+	if rel == "." {
+		return root, true
+	}
+	clean := filepath.Clean(rel)
+	if clean == "." {
+		return root, true
+	}
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		return "", false
+	}
+	cur := root
+	rest := clean
+	for rest != "" {
+		var seg string
+		if idx := strings.IndexByte(rest, filepath.Separator); idx >= 0 {
+			seg = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			seg = rest
+			rest = ""
+		}
+		cur = cur + string(filepath.Separator) + seg
+		st, err := os.Lstat(cur)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 {
+			return "", false
+		}
+	}
+	return cur, true
 }
 
 func (s *Store) isProtectedDataPath(resolved string) bool {
@@ -916,6 +965,12 @@ func resolveWithMissingTail(abs string) (string, error) {
 func isWithinRoot(root, target string) bool {
 	if root == "" {
 		return false
+	}
+	if target == root {
+		return true
+	}
+	if len(target) > len(root) && strings.HasPrefix(target, root) && target[len(root)] == filepath.Separator {
+		return true
 	}
 	rel, err := filepath.Rel(root, target)
 	if err != nil {
