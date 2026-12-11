@@ -272,7 +272,7 @@ func (m *Manager) dialAndStartSSHShell(ctx context.Context, p ExecParams, cols, 
 
 func (m *Manager) buildSSHSessionEntry(entry *pooledSSH, profile, cwd string, elevated bool, cols, rows int, sess *ssh.Session, stdin io.WriteCloser) *sessionEntry {
 	_, _, _, ringCap, _ := m.terminalDefaults()
-	id := fmt.Sprintf("ssh-%d", m.seq.Add(1))
+	id := m.nextSessionID("ssh")
 	cmdLabel := "ssh " + entry.target
 	if profile != "" {
 		cmdLabel = fmt.Sprintf("ssh %s (%s)", profile, entry.target)

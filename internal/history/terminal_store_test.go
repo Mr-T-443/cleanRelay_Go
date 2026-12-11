@@ -42,6 +42,30 @@ func TestTerminalSessionAndTranscriptFTS(t *testing.T) {
 	}
 	assertPersistedSession(t, store, "sess-1")
 	assertTranscriptHitRedacted(t, store, "alpha")
+	assertTranscriptReadAndReconcile(t, store)
+}
+
+func assertTranscriptReadAndReconcile(t *testing.T, store *Store) {
+	t.Helper()
+	sess, chunks, err := store.ReadTerminalTranscript("sess-1", 10)
+	if err != nil || sess.ID != "sess-1" || len(chunks) != 1 || strings.Contains(chunks[0].Text, "SUPER_SECRET_KEY") {
+		t.Fatalf("ReadTerminalTranscript = (%+v, %+v, %v)", sess, chunks, err)
+	}
+	running := TerminalSessionRecord{
+		ID: "sess-stale", Kind: "pty", Command: "sh", Status: "running",
+		Cols: 80, Rows: 24, StartedAt: "2026-12-11T10:00:00Z", UpdatedAt: "2026-12-11T10:00:00Z",
+	}
+	if err := store.UpsertTerminalSession(running); err != nil {
+		t.Fatal(err)
+	}
+	n, err := store.ReconcileStaleRunningSessions()
+	if err != nil || n != 1 {
+		t.Fatalf("ReconcileStaleRunningSessions = (%d, %v), want (1, nil)", n, err)
+	}
+	gotStale, ok, _ := store.GetTerminalSession("sess-stale")
+	if !ok || gotStale.Status != "interrupted" {
+		t.Fatalf("expected interrupted status, got %+v", gotStale)
+	}
 }
 
 func assertPersistedSession(t *testing.T, store *Store, id string) {

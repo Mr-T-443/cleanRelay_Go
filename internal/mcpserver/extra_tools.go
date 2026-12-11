@@ -19,13 +19,16 @@ import (
 )
 
 type historyInput struct {
-	Op        string `json:"op" jsonschema:"sessions | recent | search | read | stats"`
-	SessionID string `json:"session_id,omitempty" jsonschema:"Filter recent calls by session_id"`
-	Tool      string `json:"tool,omitempty" jsonschema:"Filter recent calls by tool name"`
-	Target    string `json:"target,omitempty" jsonschema:"Filter recent calls by target (local or SSH profile)"`
-	Query     string `json:"query,omitempty" jsonschema:"Full-text search query for op=search"`
-	ID        int64  `json:"id,omitempty" jsonschema:"Entry ID for op=read"`
-	Limit     int    `json:"limit,omitempty" jsonschema:"Max entries to return (default 25, max 200)"`
+	Op         string `json:"op" jsonschema:"sessions | recent | search | read | terminals | terminal_read | inbox | stats"`
+	SessionID  string `json:"session_id,omitempty" jsonschema:"Filter by MCP session_id"`
+	Tool       string `json:"tool,omitempty" jsonschema:"Filter by tool name"`
+	Target     string `json:"target,omitempty" jsonschema:"Filter by target (local or SSH profile)"`
+	ErrorsOnly bool   `json:"errors_only,omitempty" jsonschema:"Return only failed/blocked/denied entries"`
+	Status     string `json:"status,omitempty" jsonschema:"Optional inbox status filter (pending|delivered|acknowledged)"`
+	Query      string `json:"query,omitempty" jsonschema:"Full-text search query for search, terminals, or inbox"`
+	ID         int64  `json:"id,omitempty" jsonschema:"Entry ID for op=read"`
+	TerminalID string `json:"terminal_id,omitempty" jsonschema:"Terminal session ID for op=terminal_read"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"Max entries to return (default 25, max 200)"`
 }
 
 func (s *Server) handleHistory(ctx context.Context, in historyInput) (*mcp.CallToolResult, any, error) {
@@ -43,32 +46,57 @@ func (s *Server) execHistoryOp(op string, in historyInput) (string, error) {
 	if s.history == nil {
 		return "", errors.New("history database is disabled")
 	}
-	var (
-		payload any
-		err     error
-	)
-	switch op {
-	case "sessions":
-		payload, err = s.history.Sessions(in.Limit)
-	case "recent":
-		payload, err = s.history.Recent(in.SessionID, in.Tool, in.Target, in.Limit)
-	case "search":
-		payload, err = s.history.SearchFiltered(in.Query, in.SessionID, in.Tool, in.Target, false, in.Limit)
-	case "read":
-		if in.ID <= 0 {
-			return "", errors.New("id > 0 is required for history op=read")
-		}
-		payload, err = s.history.ReadEntry(in.ID)
-	case "stats":
-		payload = s.history.Stats()
-	default:
-		return "", fmt.Errorf("unknown history op %q (use sessions, recent, search, read, stats)", op)
-	}
+	payload, err := s.queryHistoryOp(op, in)
 	if err != nil {
 		return "", err
 	}
 	b, err := json.Marshal(payload)
 	return string(b), err
+}
+
+func (s *Server) queryHistoryOp(op string, in historyInput) (any, error) {
+	switch op {
+	case "sessions":
+		return s.history.Sessions(in.Limit)
+	case "recent":
+		return s.history.RecentFiltered(in.SessionID, in.Tool, in.Target, in.ErrorsOnly, in.Limit)
+	case "search":
+		return s.history.SearchFiltered(in.Query, in.SessionID, in.Tool, in.Target, in.ErrorsOnly, in.Limit)
+	case "read":
+		if in.ID <= 0 {
+			return nil, errors.New("id > 0 is required for history op=read")
+		}
+		return s.history.ReadEntry(in.ID)
+	case "terminals":
+		return s.queryTerminalHistory(in.Query, in.Limit)
+	case "terminal_read":
+		return s.queryTerminalTranscript(in.TerminalID, in.Limit)
+	case "inbox":
+		return s.history.ListInboxHistory(in.Status, in.SessionID, in.Query, in.Limit)
+	case "stats":
+		return s.history.Stats(), nil
+	default:
+		return nil, fmt.Errorf("unknown history op %q (use sessions, recent, search, read, terminals, terminal_read, inbox, stats)", op)
+	}
+}
+
+func (s *Server) queryTerminalHistory(query string, limit int) (any, error) {
+	if strings.TrimSpace(query) != "" {
+		return s.history.SearchTerminalHistory(query, limit)
+	}
+	return s.history.ListTerminalSessions(limit)
+}
+
+func (s *Server) queryTerminalTranscript(termID string, limit int) (any, error) {
+	id := strings.TrimSpace(termID)
+	if id == "" {
+		return nil, errors.New("terminal_id is required for history op=terminal_read")
+	}
+	sess, chunks, err := s.history.ReadTerminalTranscript(id, limit)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"session": sess, "chunks": chunks}, nil
 }
 
 func (s *Server) handleManageDevices() (string, error) {

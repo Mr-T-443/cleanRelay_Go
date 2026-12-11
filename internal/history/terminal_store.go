@@ -3,8 +3,18 @@ package history
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 )
+
+// TerminalChunkRecord represents one persisted plain-text terminal output chunk.
+type TerminalChunkRecord struct {
+	ID           int64  `json:"id"`
+	SessionID    string `json:"session_id"`
+	TimestampUTC string `json:"timestamp_utc"`
+	Text         string `json:"text"`
+}
 
 // TerminalSessionRecord stores metadata for a persisted interactive terminal session.
 type TerminalSessionRecord struct {
@@ -102,7 +112,15 @@ func (s *Store) UpsertTerminalSession(r TerminalSessionRecord) error {
 			rows = excluded.rows,
 			updated_at = excluded.updated_at
 	`, r.ID, r.Name, r.Kind, r.Profile, r.Host, r.Command, r.CWD, r.Status, exitVal, r.Cols, r.Rows, r.StartedAt, r.UpdatedAt)
-	return err
+	if err != nil {
+		s.reportError("upsert_terminal_session", err)
+		return err
+	}
+	var n int64
+	if s.db.QueryRow(`SELECT COUNT(*) FROM terminal_sessions`).Scan(&n) == nil {
+		s.termSessions.Store(n)
+	}
+	return nil
 }
 
 // AppendTerminalChunk stores a redacted plain-text transcript chunk for FTS5 search and recovery.
@@ -122,7 +140,72 @@ func (s *Store) AppendTerminalChunk(sessionID, tsUTC, text string) error {
 		return nil
 	}
 	_, err := s.db.Exec(`INSERT INTO terminal_chunks (session_id, timestamp_utc, text) VALUES (?, ?, ?)`, sessionID, tsUTC, text)
-	return err
+	if err != nil {
+		s.reportError("append_terminal_chunk", err)
+		return err
+	}
+	s.termChunks.Add(1)
+	return nil
+}
+
+// ReconcileStaleRunningSessions marks persisted terminal sessions left as 'running'
+// from a prior crashed/restarted server process as 'interrupted'.
+func (s *Store) ReconcileStaleRunningSessions() (int64, error) {
+	if s == nil {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`UPDATE terminal_sessions SET status = 'interrupted', updated_at = ? WHERE status = 'running'`,
+		time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		s.reportError("reconcile_terminals", err)
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ReadTerminalTranscript returns persisted metadata and chronological transcript chunks for one session.
+func (s *Store) ReadTerminalTranscript(sessionID string, limit int) (TerminalSessionRecord, []TerminalChunkRecord, error) {
+	if s == nil {
+		return TerminalSessionRecord{}, nil, fmt.Errorf("history store is disabled")
+	}
+	limit = clampLimit(limit)
+	rec, ok, err := s.GetTerminalSession(sessionID)
+	if err != nil {
+		return TerminalSessionRecord{}, nil, err
+	}
+	if !ok {
+		return TerminalSessionRecord{}, nil, fmt.Errorf("terminal session %q not found in history", sessionID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return rec, nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT id, session_id, timestamp_utc, text
+		FROM terminal_chunks WHERE session_id = ?
+		ORDER BY id DESC LIMIT ?
+	`, sessionID, limit)
+	if err != nil {
+		return rec, nil, err
+	}
+	defer rows.Close()
+	chunks := make([]TerminalChunkRecord, 0, min(limit, 32))
+	for rows.Next() {
+		var c TerminalChunkRecord
+		if err := rows.Scan(&c.ID, &c.SessionID, &c.TimestampUTC, &c.Text); err != nil {
+			return rec, nil, err
+		}
+		chunks = append(chunks, c)
+	}
+	slices.Reverse(chunks)
+	return rec, chunks, rows.Err()
 }
 
 // ListTerminalSessions returns recent persisted terminal sessions ordered newest first.

@@ -232,13 +232,9 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 			hub.Broadcast(telemetry.Event{Type: "inbox_changed", Data: liveInbox.Snapshot()})
 		}
 	}, redactor.Scrub)
-	histStore, err := history.Open(store.HomeDir(), st.History, redactor.Scrub)
-	if err != nil {
-		hub.Log(telemetry.LevelWarn, "HIST", "history db unavailable: %v", err)
-	}
+	histStore := openHistoryStore(store.HomeDir(), st.History, redactor.Scrub, hub, liveInbox)
 	if histStore != nil {
 		defer histStore.Close()
-		liveInbox.AttachPersistence(historyInboxAdapter{hist: histStore})
 	}
 
 	var wsCache *cache.WorkspaceCache
@@ -336,13 +332,32 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 
 	activeTerms := execMgr.Count()
 	tunMgr.Stop()
-	execMgr.StopAll()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
+	execMgr.StopAll()
 	stSnap := hub.Stats()
 	hub.Log(telemetry.LevelInfo, "SYS", "Shutdown complete (calls=%d, errors=%d, terminals_stopped=%d, uptime=%ds)",
 		stSnap.TotalCalls, stSnap.TotalErrors, activeTerms, stSnap.UptimeSec)
+}
+
+func openHistoryStore(homeDir string, cfg config.HistoryConfig, scrub func(string) string, hub *telemetry.Hub, liveInbox *inbox.Queue) *history.Store {
+	hs, err := history.Open(homeDir, cfg, scrub)
+	if err != nil {
+		hub.Log(telemetry.LevelWarn, "HIST", "history db unavailable: %v", err)
+		return nil
+	}
+	if hs == nil {
+		return nil
+	}
+	hs.SetErrorCallback(func(op string, hErr error) {
+		hub.Log(telemetry.LevelWarn, "HIST", "history %s failed: %v", op, hErr)
+	})
+	if n, rErr := hs.ReconcileStaleRunningSessions(); rErr == nil && n > 0 {
+		hub.Log(telemetry.LevelInfo, "HIST", "reconciled %d stale terminal session(s) from prior run", n)
+	}
+	liveInbox.AttachPersistence(historyInboxAdapter{hist: hs})
+	return hs
 }
 
 func logStartup(f cliFlags, st config.Settings, store *config.Store, fsSvc *fsops.Service, hub *telemetry.Hub, access netinfo.AccessInfo) {

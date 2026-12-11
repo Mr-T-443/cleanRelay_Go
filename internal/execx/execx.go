@@ -2,6 +2,8 @@ package execx
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -303,6 +305,7 @@ func (se *sessionEntry) Write(p []byte) (int, error) {
 type Manager struct {
 	mu             sync.RWMutex
 	sessions       map[string]*sessionEntry
+	runPrefix      string
 	seq            atomic.Uint64
 	onChange       func()
 	hub            *telemetry.Hub
@@ -402,11 +405,21 @@ func (m *Manager) sudoPolicy() (bool, string) {
 }
 
 func NewManager(onChange func()) *Manager {
-	return &Manager{
-		sessions: make(map[string]*sessionEntry),
-		onChange: onChange,
-		pool:     newSSHPool(),
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		pid := os.Getpid()
+		b[0], b[1] = byte(pid>>8), byte(pid)
 	}
+	return &Manager{
+		sessions:  make(map[string]*sessionEntry),
+		runPrefix: hex.EncodeToString(b[:]),
+		onChange:  onChange,
+		pool:      newSSHPool(),
+	}
+}
+
+func (m *Manager) nextSessionID(prefix string) string {
+	return fmt.Sprintf("%s-%s-%d", prefix, m.runPrefix, m.seq.Add(1))
 }
 
 // ConfigureSSH injects telemetry, saved SSH profile lookup, and app-local known_hosts storage.
@@ -886,7 +899,7 @@ func (m *Manager) startPTYSessionElevated(command, dir string, waitMs, cols, row
 	}
 
 	_, _, _, ringCap, _ := m.terminalDefaults()
-	id := fmt.Sprintf("sess-%d", m.seq.Add(1))
+	id := m.nextSessionID("sess")
 	se := &sessionEntry{
 		id:          id,
 		kind:        "pty",
@@ -946,7 +959,7 @@ func (m *Manager) startPipeSessionElevated(command, dir string, waitMs int, elev
 		return SessionSnapshot{}, "", err
 	}
 	_, _, _, ringCap, _ := m.terminalDefaults()
-	id := fmt.Sprintf("sess-%d", m.seq.Add(1))
+	id := m.nextSessionID("sess")
 	se := &sessionEntry{
 		id:          id,
 		kind:        "pipe",
@@ -1086,7 +1099,13 @@ func (m *Manager) StopAll() {
 			s.closer()
 		}
 		s.closeEmulator()
+		s.mu.Lock()
+		if s.status == "running" {
+			s.status = "stopped"
+		}
+		s.mu.Unlock()
 		m.flushTranscriptChunk(s, true)
+		m.persistSessionMeta(s)
 	}
 	if m.pool != nil {
 		m.pool.closeAll()

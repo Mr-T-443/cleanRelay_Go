@@ -94,6 +94,20 @@ func (s *Server) handleHistoryStats(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.history.Stats())
 }
 
+func (s *Server) handleHistoryInbox(w http.ResponseWriter, r *http.Request) {
+	if s.history == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"messages": []history.InboxRecord{}})
+		return
+	}
+	q := r.URL.Query()
+	list, err := s.history.ListInboxHistory(q.Get("status"), q.Get("session_id"), q.Get("q"), parseQueryInt(r, "limit", 100))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": list})
+}
+
 func (s *Server) handleSignalSession(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID     string `json:"id"`
@@ -185,6 +199,24 @@ func (s *Server) handleSessionsHistory(w http.ResponseWriter, r *http.Request) {
 		"sessions": sessions,
 		"hits":     hits,
 	})
+}
+
+func (s *Server) handleSessionTranscript(w http.ResponseWriter, r *http.Request) {
+	if s.history == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "history disabled"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing session id"})
+		return
+	}
+	sess, chunks, err := s.history.ReadTerminalTranscript(id, parseQueryInt(r, "limit", 200))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": sess, "chunks": chunks})
 }
 
 func (s *Server) handleKillElevated(w http.ResponseWriter, _ *http.Request) {

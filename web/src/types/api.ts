@@ -388,6 +388,10 @@ export interface HistoryStats {
   total_entries: number;
   error_entries: number;
   elevated_count: number;
+  write_errors?: number;
+  terminal_sessions?: number;
+  terminal_chunks?: number;
+  inbox_messages?: number;
   db_bytes: number;
 }
 
@@ -413,6 +417,11 @@ export interface HistoryEntrySummary {
   is_error: boolean;
   duration_ms: number;
   elevated: boolean;
+  status?: string;
+  decision?: string;
+  error_code?: string;
+  working_dir?: string;
+  cache_hit?: boolean;
 }
 
 export interface HistoryEntryRecord {
@@ -426,6 +435,59 @@ export interface HistoryEntryRecord {
   is_error: boolean;
   duration_ms: number;
   elevated: boolean;
+  status?: string;
+  decision?: string;
+  error_code?: string;
+  working_dir?: string;
+  cache_hit?: boolean;
+}
+
+export interface HistoryTerminalSession {
+  id: string;
+  name?: string;
+  kind: string;
+  profile?: string;
+  host?: string;
+  command: string;
+  cwd?: string;
+  status: string;
+  exit_code?: number | null;
+  cols: number;
+  rows: number;
+  started_at: string;
+  updated_at: string;
+}
+
+export interface HistoryTerminalHit {
+  session_id: string;
+  name?: string;
+  kind: string;
+  profile?: string;
+  command: string;
+  timestamp: string;
+  snippet: string;
+}
+
+export interface HistoryTerminalChunk {
+  id: number;
+  session_id: string;
+  timestamp_utc: string;
+  text: string;
+}
+
+export interface HistoryInboxRecord {
+  id: string;
+  text: string;
+  category: string;
+  priority: string;
+  status: string;
+  target_session?: string;
+  created_at: string;
+  delivered_at?: string;
+  acknowledged_at?: string;
+  session_id?: string;
+  delivered_tool?: string;
+  ack_note?: string;
 }
 
 export interface PendingRequest {

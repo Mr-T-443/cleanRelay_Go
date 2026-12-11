@@ -20,6 +20,7 @@ const (
 	defaultQueryLimit  = 25
 	maxQueryLimit      = 200
 	defaultMaxOutBytes = 256 * 1024
+	maxTerminalChunks  = 50_000
 	pruneEveryNInserts = 500
 	asyncQueueCap      = 2048
 	asyncMaxBatch      = 256
@@ -51,6 +52,11 @@ type EntryRecord struct {
 	IsError       bool   `json:"is_error"`
 	DurationMs    int64  `json:"duration_ms"`
 	Elevated      bool   `json:"elevated"`
+	Status        string `json:"status,omitempty"`
+	Decision      string `json:"decision,omitempty"`
+	ErrorCode     string `json:"error_code,omitempty"`
+	WorkingDir    string `json:"working_dir,omitempty"`
+	CacheHit      bool   `json:"cache_hit,omitempty"`
 }
 
 // EntrySummary is a compact representation returned in list/search views.
@@ -65,17 +71,26 @@ type EntrySummary struct {
 	IsError       bool   `json:"is_error"`
 	DurationMs    int64  `json:"duration_ms"`
 	Elevated      bool   `json:"elevated"`
+	Status        string `json:"status,omitempty"`
+	Decision      string `json:"decision,omitempty"`
+	ErrorCode     string `json:"error_code,omitempty"`
+	WorkingDir    string `json:"working_dir,omitempty"`
+	CacheHit      bool   `json:"cache_hit,omitempty"`
 }
 
 // Stats holds aggregate counts and storage size for the history database.
 type Stats struct {
-	Enabled       bool   `json:"enabled"`
-	DBPath        string `json:"db_path"`
-	TotalSessions int64  `json:"total_sessions"`
-	TotalEntries  int64  `json:"total_entries"`
-	ErrorEntries  int64  `json:"error_entries"`
-	ElevatedCount int64  `json:"elevated_count"`
-	DBBytes       int64  `json:"db_bytes"`
+	Enabled          bool   `json:"enabled"`
+	DBPath           string `json:"db_path"`
+	TotalSessions    int64  `json:"total_sessions"`
+	TotalEntries     int64  `json:"total_entries"`
+	ErrorEntries     int64  `json:"error_entries"`
+	ElevatedCount    int64  `json:"elevated_count"`
+	WriteErrors      int64  `json:"write_errors"`
+	TerminalSessions int64  `json:"terminal_sessions"`
+	TerminalChunks   int64  `json:"terminal_chunks"`
+	InboxMessages    int64  `json:"inbox_messages"`
+	DBBytes          int64  `json:"db_bytes"`
 }
 
 type asyncWriteItem struct {
@@ -96,9 +111,15 @@ type Store struct {
 	totalEntries    atomic.Int64
 	errorEntries    atomic.Int64
 	elevatedCount   atomic.Int64
+	writeErrors     atomic.Int64
+	termSessions    atomic.Int64
+	termChunks      atomic.Int64
+	inboxMessages   atomic.Int64
 	dbBytes         atomic.Int64
 	dbStatAtNs      atomic.Int64
 	statRefreshing  atomic.Bool
+	onErr           atomic.Pointer[func(string, error)]
+	knownSessions   map[string]struct{}
 	stmtInsertEntry *sql.Stmt
 	stmtBumpSession *sql.Stmt
 	stmtSearchFTS   *sql.Stmt
@@ -137,11 +158,12 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 		cfg.MaxOutputStoreBytes = defaultMaxOutBytes
 	}
 	s := &Store{
-		db:         db,
-		dbPath:     dbPath,
-		cfg:        cfg,
-		scrubFn:    scrubFn,
-		queryStmts: make(map[string]*sql.Stmt, 8),
+		db:            db,
+		dbPath:        dbPath,
+		cfg:           cfg,
+		scrubFn:       scrubFn,
+		knownSessions: make(map[string]struct{}, 16),
+		queryStmts:    make(map[string]*sql.Stmt, 8),
 	}
 	if err := s.prepareStatements(); err != nil {
 		_ = s.Close()
@@ -154,29 +176,73 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 	return s, nil
 }
 
+// SetErrorCallback registers a non-blocking callback invoked whenever a history write fails.
+func (s *Store) SetErrorCallback(fn func(op string, err error)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.onErr.Store(nil)
+		return
+	}
+	s.onErr.Store(&fn)
+}
+
+func (s *Store) reportError(op string, err error) {
+	if err == nil || s == nil {
+		return
+	}
+	s.writeErrors.Add(1)
+	if fn := s.onErr.Load(); fn != nil && *fn != nil {
+		(*fn)(op, err)
+	}
+}
+
 func (s *Store) refreshCountersLocked() {
 	if s.db == nil {
 		return
 	}
-	var sessions, entries, errs, elev int64
+	var sessions, entries, errs, elev, tSess, tChunks, inboxN int64
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessions)
 	_ = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(is_error), 0), COALESCE(SUM(elevated), 0) FROM entries`).
 		Scan(&entries, &errs, &elev)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM terminal_sessions`).Scan(&tSess)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM terminal_chunks`).Scan(&tChunks)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM inbox_messages`).Scan(&inboxN)
 	s.totalSessions.Store(sessions)
 	s.totalEntries.Store(entries)
 	s.errorEntries.Store(errs)
 	s.elevatedCount.Store(elev)
+	s.termSessions.Store(tSess)
+	s.termChunks.Store(tChunks)
+	s.inboxMessages.Store(inboxN)
+	s.loadKnownSessionsLocked()
 	if info, err := os.Stat(s.dbPath); err == nil {
 		s.dbBytes.Store(info.Size())
 		s.dbStatAtNs.Store(time.Now().UnixNano())
 	}
 }
 
+func (s *Store) loadKnownSessionsLocked() {
+	rows, err := s.db.Query(`SELECT session_id FROM sessions LIMIT 4096`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	clear(s.knownSessions)
+	for rows.Next() {
+		var sid string
+		if rows.Scan(&sid) == nil && sid != "" {
+			s.knownSessions[sid] = struct{}{}
+		}
+	}
+}
+
 func (s *Store) prepareStatements() error {
 	var err error
 	if s.stmtInsertEntry, err = s.db.Prepare(`
-		INSERT INTO entries (session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO entries (session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated, status, decision, error_code, working_dir, cache_hit)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`); err != nil {
 		return fmt.Errorf("prepare insert entry: %w", err)
 	}
@@ -191,8 +257,9 @@ func (s *Store) prepareStatements() error {
 	}
 	if s.stmtSearchFTS, err = s.db.Prepare(`
 		SELECT e.id, e.session_id, e.timestamp_utc, e.tool_name, e.target, e.arguments_json,
-		       snippet(entries_fts, 3, '[', ']', '...', 24),
-		       e.is_error, e.duration_ms, e.elevated
+		       snippet(entries_fts, -1, '[', ']', '...', 24),
+		       e.is_error, e.duration_ms, e.elevated,
+		       e.status, e.decision, e.error_code, e.working_dir, e.cache_hit
 		FROM entries_fts
 		CROSS JOIN entries e ON e.id = entries_fts.rowid
 		WHERE entries_fts MATCH ?
@@ -202,7 +269,8 @@ func (s *Store) prepareStatements() error {
 		return fmt.Errorf("prepare search fts: %w", err)
 	}
 	if s.stmtReadEntry, err = s.db.Prepare(`
-		SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated
+		SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated,
+		       status, decision, error_code, working_dir, cache_hit
 		FROM entries WHERE id = ?
 	`); err != nil {
 		return fmt.Errorf("prepare read entry: %w", err)
@@ -238,6 +306,7 @@ func (s *Store) Close() error {
 	if s.db == nil {
 		return nil
 	}
+	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
 	err := s.db.Close()
 	s.db = nil
 	return err
@@ -279,7 +348,9 @@ func (s *Store) RecordCallAsync(rec EntryRecord) {
 	}
 	s.closeMu.RUnlock()
 	if !queued {
-		_, _ = s.RecordCall(prepared)
+		if _, err := s.RecordCall(prepared); err != nil {
+			s.reportError("record_call_fallback", err)
+		}
 	}
 }
 
@@ -385,17 +456,36 @@ func (s *Store) commitBatch(batch []EntryRecord) {
 	if s.db == nil || len(batch) == 0 {
 		return
 	}
+	committed := len(batch)
 	if err := s.execBatchTxLocked(batch); err != nil {
+		s.reportError("commit_batch", err)
+		committed = s.commitBatchIndividuallyLocked(batch)
+	} else {
+		for _, r := range batch {
+			s.bumpEntryCountersLocked(r.IsError, r.Elevated, r.SessionID)
+		}
+	}
+	if committed == 0 {
 		return
 	}
-	for _, r := range batch {
-		s.bumpEntryCountersLocked(r.IsError, r.Elevated, r.SessionID != "")
-	}
 	prevBucket := s.inserts / pruneEveryNInserts
-	s.inserts += int64(len(batch))
+	s.inserts += int64(committed)
 	if s.inserts/pruneEveryNInserts > prevBucket {
 		s.pruneLocked()
 	}
+}
+
+func (s *Store) commitBatchIndividuallyLocked(batch []EntryRecord) int {
+	okCount := 0
+	for _, r := range batch {
+		if _, err := s.insertCallTxLocked(r, r.TimestampUTC, r.Target, r.ArgumentsJSON, r.OutputText); err != nil {
+			s.reportError("commit_single", err)
+			continue
+		}
+		s.bumpEntryCountersLocked(r.IsError, r.Elevated, r.SessionID)
+		okCount++
+	}
+	return okCount
 }
 
 type sessionBumpAgg struct {
@@ -412,7 +502,11 @@ func (s *Store) execBatchTxLocked(batch []EntryRecord) error {
 	bump := tx.Stmt(s.stmtBumpSession)
 	sessAgg := make(map[string]sessionBumpAgg, 4)
 	for _, r := range batch {
-		if _, err := ins.Exec(r.SessionID, r.TimestampUTC, r.ToolName, r.Target, r.ArgumentsJSON, r.OutputText, boolToInt(r.IsError), r.DurationMs, boolToInt(r.Elevated)); err != nil {
+		if _, err := ins.Exec(
+			r.SessionID, r.TimestampUTC, r.ToolName, r.Target, r.ArgumentsJSON, r.OutputText,
+			boolToInt(r.IsError), r.DurationMs, boolToInt(r.Elevated),
+			r.Status, r.Decision, r.ErrorCode, r.WorkingDir, boolToInt(r.CacheHit),
+		); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -432,7 +526,7 @@ func (s *Store) execBatchTxLocked(batch []EntryRecord) error {
 	return tx.Commit()
 }
 
-func (s *Store) bumpEntryCountersLocked(isErr, elevated, hasSession bool) {
+func (s *Store) bumpEntryCountersLocked(isErr, elevated bool, sessionID string) {
 	s.totalEntries.Add(1)
 	if isErr {
 		s.errorEntries.Add(1)
@@ -440,11 +534,20 @@ func (s *Store) bumpEntryCountersLocked(isErr, elevated, hasSession bool) {
 	if elevated {
 		s.elevatedCount.Add(1)
 	}
-	if s.totalSessions.Load() == 0 && hasSession && s.db != nil {
-		var n int64
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&n)
-		s.totalSessions.Store(n)
+	s.trackSessionCountLocked(sessionID)
+}
+
+func (s *Store) trackSessionCountLocked(sessionID string) {
+	if sessionID == "" {
+		return
 	}
+	if _, seen := s.knownSessions[sessionID]; seen {
+		return
+	}
+	if len(s.knownSessions) < 4096 {
+		s.knownSessions[sessionID] = struct{}{}
+	}
+	s.totalSessions.Add(1)
 }
 
 func (s *Store) prepareRecord(rec EntryRecord) EntryRecord {
@@ -483,7 +586,12 @@ func initSchema(db *sql.DB) error {
 			output_text TEXT NOT NULL DEFAULT '',
 			is_error INTEGER NOT NULL DEFAULT 0,
 			duration_ms INTEGER NOT NULL DEFAULT 0,
-			elevated INTEGER NOT NULL DEFAULT 0
+			elevated INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT '',
+			decision TEXT NOT NULL DEFAULT '',
+			error_code TEXT NOT NULL DEFAULT '',
+			working_dir TEXT NOT NULL DEFAULT '',
+			cache_hit INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_session ON entries(session_id, id DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_tool ON entries(tool_name, id DESC);`,
@@ -512,7 +620,36 @@ func initSchema(db *sql.DB) error {
 	if err := initTerminalSchema(db); err != nil {
 		return err
 	}
-	return migrateSessionsSchema(db)
+	if err := migrateSessionsSchema(db); err != nil {
+		return err
+	}
+	return migrateEntriesSchema(db)
+}
+
+func migrateEntriesSchema(db *sql.DB) error {
+	cols, err := tableColumns(db, "entries")
+	if err != nil {
+		return err
+	}
+	if !cols["session_id"] {
+		return nil
+	}
+	additions := [][2]string{
+		{"status", "TEXT NOT NULL DEFAULT ''"},
+		{"decision", "TEXT NOT NULL DEFAULT ''"},
+		{"error_code", "TEXT NOT NULL DEFAULT ''"},
+		{"working_dir", "TEXT NOT NULL DEFAULT ''"},
+		{"cache_hit", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, col := range additions {
+		if !cols[col[0]] {
+			q := fmt.Sprintf("ALTER TABLE entries ADD COLUMN %s %s", col[0], col[1])
+			if _, err := db.Exec(q); err != nil {
+				return fmt.Errorf("migrate entries column %s: %w", col[0], err)
+			}
+		}
+	}
+	return nil
 }
 
 func migrateSessionsSchema(db *sql.DB) error {
@@ -572,14 +709,16 @@ func (s *Store) UpsertSession(rec SessionRecord) error {
 		ON CONFLICT(session_id) DO UPDATE SET
 			client_name = CASE WHEN excluded.client_name != '' THEN excluded.client_name ELSE sessions.client_name END,
 			client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE sessions.client_version END,
+			hostname = CASE WHEN excluded.hostname != '' THEN excluded.hostname ELSE sessions.hostname END,
+			initial_cwd = CASE WHEN excluded.initial_cwd != '' THEN excluded.initial_cwd ELSE sessions.initial_cwd END,
 			last_seen_at = excluded.last_seen_at
 	`, rec.SessionID, rec.ClientName, rec.ClientVersion, rec.Hostname, rec.InitialCWD, now, now)
-	if err == nil {
-		var n int64
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&n)
-		s.totalSessions.Store(n)
+	if err != nil {
+		s.reportError("upsert_session", err)
+		return err
 	}
-	return err
+	s.trackSessionCountLocked(rec.SessionID)
+	return nil
 }
 
 // RecordCall persists a tool invocation with redaction and bounded output size.
@@ -605,9 +744,10 @@ func (s *Store) RecordCall(rec EntryRecord) (int64, error) {
 	}
 	id, err := s.insertCallTxLocked(rec, ts, target, args, out)
 	if err != nil {
+		s.reportError("record_call", err)
 		return 0, err
 	}
-	s.bumpEntryCountersLocked(rec.IsError, rec.Elevated, rec.SessionID != "")
+	s.bumpEntryCountersLocked(rec.IsError, rec.Elevated, rec.SessionID)
 	s.inserts++
 	if s.inserts%pruneEveryNInserts == 0 {
 		s.pruneLocked()
@@ -621,7 +761,9 @@ func (s *Store) insertCallTxLocked(rec EntryRecord, ts, target, args, out string
 		return 0, err
 	}
 	res, err := tx.Stmt(s.stmtInsertEntry).Exec(
-		rec.SessionID, ts, rec.ToolName, target, args, out, boolToInt(rec.IsError), rec.DurationMs, boolToInt(rec.Elevated),
+		rec.SessionID, ts, rec.ToolName, target, args, out,
+		boolToInt(rec.IsError), rec.DurationMs, boolToInt(rec.Elevated),
+		rec.Status, rec.Decision, rec.ErrorCode, rec.WorkingDir, boolToInt(rec.CacheHit),
 	)
 	if err != nil {
 		_ = tx.Rollback()
@@ -651,6 +793,16 @@ func (s *Store) cleanText(raw string, maxBytes int) string {
 }
 
 func (s *Store) pruneLocked() {
+	pruned := s.pruneEntriesLocked()
+	if s.pruneTerminalsLocked() {
+		pruned = true
+	}
+	if pruned {
+		s.refreshCountersLocked()
+	}
+}
+
+func (s *Store) pruneEntriesLocked() bool {
 	pruned := false
 	if s.cfg.RetentionDays > 0 {
 		cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.RetentionDays).Format(time.RFC3339)
@@ -671,9 +823,36 @@ func (s *Store) pruneLocked() {
 			}
 		}
 	}
-	if pruned {
-		s.refreshCountersLocked()
+	return pruned
+}
+
+func (s *Store) pruneTerminalsLocked() bool {
+	pruned := false
+	if s.cfg.RetentionDays > 0 {
+		cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.RetentionDays).Format(time.RFC3339)
+		if res, err := s.db.Exec(`DELETE FROM terminal_chunks WHERE timestamp_utc < ?`, cutoff); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				pruned = true
+			}
+		}
+		if res, err := s.db.Exec(`DELETE FROM terminal_sessions WHERE status != 'running' AND updated_at < ?`, cutoff); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				pruned = true
+			}
+		}
 	}
+	if s.termChunks.Load() > maxTerminalChunks {
+		if res, err := s.db.Exec(`
+			DELETE FROM terminal_chunks WHERE id <= (
+				SELECT id FROM terminal_chunks ORDER BY id DESC LIMIT 1 OFFSET ?
+			)
+		`, maxTerminalChunks); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				pruned = true
+			}
+		}
+	}
+	return pruned
 }
 
 // Sessions lists recent sessions ordered by last activity descending.
@@ -756,7 +935,7 @@ func buildRecentQuery(sessionID, toolName, target string, limit int) (string, []
 		conds = append(conds, "target = ?")
 		args = append(args, v)
 	}
-	q := `SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, substr(output_text, 1, 240), is_error, duration_ms, elevated FROM entries`
+	q := `SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, substr(output_text, 1, 240), is_error, duration_ms, elevated, status, decision, error_code, working_dir, cache_hit FROM entries`
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -801,13 +980,17 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 		return EntryRecord{}, errors.New("history store is closed")
 	}
 	var r EntryRecord
-	var isErr, elev int
-	err := s.stmtReadEntry.QueryRow(id).Scan(&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.OutputText, &isErr, &r.DurationMs, &elev)
+	var isErr, elev, cacheHit int
+	err := s.stmtReadEntry.QueryRow(id).Scan(
+		&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.OutputText,
+		&isErr, &r.DurationMs, &elev, &r.Status, &r.Decision, &r.ErrorCode, &r.WorkingDir, &cacheHit,
+	)
 	if err != nil {
 		return EntryRecord{}, err
 	}
 	r.IsError = isErr != 0
 	r.Elevated = elev != 0
+	r.CacheHit = cacheHit != 0
 	return r, nil
 }
 
@@ -825,13 +1008,17 @@ func (s *Store) Stats() Stats {
 		s.statRefreshing.Store(false)
 	}
 	return Stats{
-		Enabled:       true,
-		DBPath:        s.dbPath,
-		TotalSessions: s.totalSessions.Load(),
-		TotalEntries:  s.totalEntries.Load(),
-		ErrorEntries:  s.errorEntries.Load(),
-		ElevatedCount: s.elevatedCount.Load(),
-		DBBytes:       s.dbBytes.Load(),
+		Enabled:          true,
+		DBPath:           s.dbPath,
+		TotalSessions:    s.totalSessions.Load(),
+		TotalEntries:     s.totalEntries.Load(),
+		ErrorEntries:     s.errorEntries.Load(),
+		ElevatedCount:    s.elevatedCount.Load(),
+		WriteErrors:      s.writeErrors.Load(),
+		TerminalSessions: s.termSessions.Load(),
+		TerminalChunks:   s.termChunks.Load(),
+		InboxMessages:    s.inboxMessages.Load(),
+		DBBytes:          s.dbBytes.Load(),
 	}
 }
 
@@ -868,12 +1055,16 @@ func scanEntrySummaries(rows *sql.Rows, limit int) ([]EntrySummary, error) {
 	out := make([]EntrySummary, 0, min(max(limit, 16), 64))
 	for rows.Next() {
 		var r EntrySummary
-		var isErr, elev int
-		if err := rows.Scan(&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.Snippet, &isErr, &r.DurationMs, &elev); err != nil {
+		var isErr, elev, cacheHit int
+		if err := rows.Scan(
+			&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.Snippet,
+			&isErr, &r.DurationMs, &elev, &r.Status, &r.Decision, &r.ErrorCode, &r.WorkingDir, &cacheHit,
+		); err != nil {
 			return nil, err
 		}
 		r.IsError = isErr != 0
 		r.Elevated = elev != 0
+		r.CacheHit = cacheHit != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()
