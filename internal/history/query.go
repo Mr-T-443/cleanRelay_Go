@@ -242,7 +242,7 @@ func readSummariesByIndex(entries []callIndexEntry, segs map[int32]*segmentMeta)
 			continue
 		}
 		var rec EntryRecord
-		if err := json.Unmarshal(bytes.TrimSpace(raw), &rec); err != nil {
+		if err := unmarshalEntryRecord(raw, &rec); err != nil {
 			continue
 		}
 		if rec.ID <= 0 {
@@ -275,7 +275,7 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 		return EntryRecord{}, err
 	}
 	var rec EntryRecord
-	if err := json.Unmarshal(bytes.TrimSpace(buf), &rec); err != nil {
+	if err := unmarshalEntryRecord(buf, &rec); err != nil {
 		return EntryRecord{}, err
 	}
 	if rec.ID <= 0 {
@@ -585,7 +585,7 @@ func (st *scanState) matchEntry(e callIndexEntry) (EntrySummary, bool) {
 		return EntrySummary{}, false
 	}
 	var rec EntryRecord
-	if err := json.Unmarshal(bytes.TrimSpace(raw), &rec); err != nil {
+	if err := unmarshalEntryRecord(raw, &rec); err != nil {
 		return EntrySummary{}, false
 	}
 	if rec.ID <= 0 {
@@ -865,7 +865,7 @@ func (s *Store) ExportJSONL(w io.Writer, sessionID, toolName, target string, err
 			continue
 		}
 		var rec EntryRecord
-		if err := json.Unmarshal(bytes.TrimSpace(raw), &rec); err != nil {
+		if err := unmarshalEntryRecord(raw, &rec); err != nil {
 			continue
 		}
 		if rec.ID <= 0 {

@@ -319,24 +319,47 @@ func encodeFastRPCResponse(dst []byte, id json.RawMessage, res *mcp.CallToolResu
 
 const rpcHexDigits = "0123456789abcdef"
 
+var rpcSafeByte = buildRPCSafeTable()
+
+func buildRPCSafeTable() [256]bool {
+	var t [256]bool
+	for i := 0x20; i < utf8.RuneSelf; i++ {
+		if i != '"' && i != '\\' {
+			t[i] = true
+		}
+	}
+	return t
+}
+
+func scanSafeRPCRun(s string, i int) int {
+	n := len(s)
+	for i+4 <= n && rpcSafeByte[s[i]] && rpcSafeByte[s[i+1]] && rpcSafeByte[s[i+2]] && rpcSafeByte[s[i+3]] {
+		i += 4
+	}
+	for i < n && rpcSafeByte[s[i]] {
+		i++
+	}
+	return i
+}
+
 func appendFastJSONString(dst []byte, s string) []byte {
 	dst = append(dst, '"')
 	start := 0
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b >= 0x20 && b < utf8.RuneSelf && b != '"' && b != '\\' {
-			i++
-			continue
+	n := len(s)
+	for i := 0; i < n; {
+		i = scanSafeRPCRun(s, i)
+		if i >= n {
+			break
 		}
 		if start < i {
 			dst = append(dst, s[start:i]...)
 		}
 		var step int
-		dst, step = appendFastJSONSpecial(dst, s, i, b)
+		dst, step = appendFastJSONSpecial(dst, s, i, s[i])
 		i += step
 		start = i
 	}
-	if start < len(s) {
+	if start < n {
 		dst = append(dst, s[start:]...)
 	}
 	return append(dst, '"')

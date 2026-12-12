@@ -3,7 +3,9 @@ package sysinfo
 import (
 	"os"
 	"runtime"
+	"runtime/metrics"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/process"
@@ -12,10 +14,11 @@ import (
 const runtimeCacheTTL = 1 * time.Second
 
 var (
-	rtMu     sync.Mutex
-	rtLastAt time.Time
-	rtCached RuntimeStats
-	selfProc *process.Process
+	rtMu         sync.Mutex
+	rtLastAt     time.Time
+	rtCached     RuntimeStats
+	rtRefreshing atomic.Bool
+	selfProc     *process.Process
 )
 
 // RuntimeStats reports Go process memory, goroutines, GC, CPU, RSS, and FD telemetry.
@@ -40,46 +43,78 @@ type RuntimeStats struct {
 	GCCPUPct      float64 `json:"gc_cpu_pct"`
 }
 
-// ProcessRuntime samples Go runtime and OS process metrics with a 1s TTL cache
-// to avoid stop-the-world runtime.ReadMemStats pauses under concurrent /api/state traffic.
+// ProcessRuntime samples Go runtime (via zero-STW runtime/metrics) and OS process metrics
+// with a 1s stale-while-revalidate cache so /api/state never stalls on /proc or GC pauses.
 func ProcessRuntime() RuntimeStats {
 	rtMu.Lock()
-	defer rtMu.Unlock()
-	if !rtLastAt.IsZero() && time.Since(rtLastAt) < runtimeCacheTTL {
+	if !rtLastAt.IsZero() {
 		snap := rtCached
+		stale := time.Since(rtLastAt) >= runtimeCacheTTL
+		rtMu.Unlock()
 		snap.Goroutines = runtime.NumGoroutine()
+		if stale && rtRefreshing.CompareAndSwap(false, true) {
+			go refreshProcessRuntimeAsync()
+		}
 		return snap
 	}
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	var pauseMs float64
-	if ms.NumGC > 0 {
-		idx := (ms.NumGC + 255) % 256
-		pauseMs = float64(ms.PauseNs[idx]) / 1e6
+	snap := sampleRuntimeLocked()
+	rtCached = snap
+	rtLastAt = time.Now()
+	rtMu.Unlock()
+	return snap
+}
+
+func refreshProcessRuntimeAsync() {
+	defer rtRefreshing.Store(false)
+	rtMu.Lock()
+	rtCached = sampleRuntimeLocked()
+	rtLastAt = time.Now()
+	rtMu.Unlock()
+}
+
+func sampleRuntimeLocked() RuntimeStats {
+	samples := [10]metrics.Sample{
+		{Name: "/gc/heap/live:bytes"},
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/metadata/mcache/inuse:bytes"},
+		{Name: "/memory/classes/execution/stacks:bytes"},
+		{Name: "/gc/heap/goal:bytes"},
+		{Name: "/gc/heap/allocs:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/gc/heap/objects:objects"},
+		{Name: "/gc/cycles/total:gc-cycles"},
 	}
+	metrics.Read(samples[:])
+	heapAlloc := metricUint64(samples[1])
+	heapInuse := heapAlloc + metricUint64(samples[2])
+	stackInuse := metricUint64(samples[4])
 	rssMB, cpuPct, fds, threads := sampleSelfProcessLocked()
-	rtCached = RuntimeStats{
+	return RuntimeStats{
 		PID:           os.Getpid(),
 		GoVersion:     runtime.Version(),
 		NumCPU:        runtime.NumCPU(),
-		HeapAllocMB:   round1Dec(float64(ms.HeapAlloc) / (1024 * 1024)),
-		HeapInuseMB:   round1Dec(float64(ms.HeapInuse) / (1024 * 1024)),
-		StackInuseMB:  round1Dec(float64(ms.StackInuse) / (1024 * 1024)),
-		NextGCMB:      round1Dec(float64(ms.NextGC) / (1024 * 1024)),
-		TotalAllocMB:  round1Dec(float64(ms.TotalAlloc) / (1024 * 1024)),
-		SysMB:         round1Dec(float64(ms.Sys) / (1024 * 1024)),
+		HeapAllocMB:   round1Dec(float64(heapAlloc) / (1024 * 1024)),
+		HeapInuseMB:   round1Dec(float64(heapInuse) / (1024 * 1024)),
+		StackInuseMB:  round1Dec(float64(stackInuse) / (1024 * 1024)),
+		NextGCMB:      round1Dec(float64(metricUint64(samples[5])) / (1024 * 1024)),
+		TotalAllocMB:  round1Dec(float64(metricUint64(samples[6])) / (1024 * 1024)),
+		SysMB:         round1Dec(float64(metricUint64(samples[7])) / (1024 * 1024)),
 		RSSMB:         rssMB,
 		ProcessCPUPct: cpuPct,
 		OpenFDs:       fds,
 		Threads:       threads,
-		HeapObjects:   ms.HeapObjects,
+		HeapObjects:   metricUint64(samples[8]),
 		Goroutines:    runtime.NumGoroutine(),
-		NumGC:         ms.NumGC,
-		LastGCPauseM:  round2Dec(pauseMs),
-		GCCPUPct:      round2Dec(ms.GCCPUFraction * 100),
+		NumGC:         uint32(metricUint64(samples[9])),
 	}
-	rtLastAt = time.Now()
-	return rtCached
+}
+
+func metricUint64(s metrics.Sample) uint64 {
+	if s.Value.Kind() == metrics.KindUint64 {
+		return s.Value.Uint64()
+	}
+	return 0
 }
 
 func sampleSelfProcessLocked() (float64, float64, int32, int32) {

@@ -500,7 +500,7 @@ func (s *Store) indexCallLine(segID int32, offset int64, line []byte, sessCounts
 		return
 	}
 	var rec EntryRecord
-	if err := json.Unmarshal(trimmed, &rec); err != nil {
+	if err := unmarshalEntryRecord(trimmed, &rec); err != nil {
 		return
 	}
 	if rec.ID <= 0 {

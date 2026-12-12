@@ -81,8 +81,20 @@ type cachedStateSnap struct {
 	at     time.Time
 	raw    []byte
 	rawLen []string
+	gzOnce sync.Once
 	gz     []byte
 	gzLen  []string
+}
+
+func (snap *cachedStateSnap) gzipPayload() ([]byte, []string) {
+	snap.gzOnce.Do(func() {
+		gz := compressGzipFast(snap.raw)
+		if len(gz) > 0 {
+			snap.gz = gz
+			snap.gzLen = []string{strconv.Itoa(len(gz))}
+		}
+	})
+	return snap.gz, snap.gzLen
 }
 
 type Server struct {
@@ -636,7 +648,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		tunnelURL:   tun.PublicURL,
 	}
 	sinceVer := extractSinceVer(r.URL.RawQuery)
-	wantsGzip := strings.Contains(firstHeaderVal(r.Header, hdrKeyAcceptEnc), "gzip")
+	wantsGzip := !isLoopbackRemote(r.RemoteAddr) && strings.Contains(firstHeaderVal(r.Header, hdrKeyAcceptEnc), "gzip")
 	if snap := s.getCachedState(key); snap != nil {
 		w.Header()["X-State-Ver"] = snap.verHdr
 		if sinceVer != "" && sinceVer == snap.ver {
@@ -699,7 +711,6 @@ func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tun
 	if buf.Cap() <= 1024*1024 {
 		jsonBufPool.Put(buf)
 	}
-	gz := compressGzipFast(b)
 	snap := &cachedStateSnap{
 		key:    key,
 		ver:    ver,
@@ -707,10 +718,6 @@ func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tun
 		at:     time.Now(),
 		raw:    b,
 		rawLen: []string{strconv.Itoa(len(b))},
-		gz:     gz,
-	}
-	if len(gz) > 0 {
-		snap.gzLen = []string{strconv.Itoa(len(gz))}
 	}
 	s.stateCache.Store(snap)
 	return snap, nil
@@ -1390,12 +1397,14 @@ func writeStateSnap(w http.ResponseWriter, snap *cachedStateSnap, wantsGzip bool
 	h := w.Header()
 	h["Content-Type"] = hdrJSONContent
 	h["Vary"] = hdrVaryAcceptEncoding
-	if wantsGzip && len(snap.gz) > 0 {
-		h["Content-Encoding"] = hdrGzipEncoding
-		h["Content-Length"] = snap.gzLen
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(snap.gz)
-		return
+	if wantsGzip {
+		if gz, gzLen := snap.gzipPayload(); len(gz) > 0 {
+			h["Content-Encoding"] = hdrGzipEncoding
+			h["Content-Length"] = gzLen
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(gz)
+			return
+		}
 	}
 	h["Content-Length"] = snap.rawLen
 	w.WriteHeader(http.StatusOK)

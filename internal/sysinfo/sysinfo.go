@@ -14,7 +14,6 @@ import (
 
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
-	"github.com/shirou/gopsutil/v4/host"
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
 	gnet "github.com/shirou/gopsutil/v4/net"
@@ -120,6 +119,7 @@ type Collector struct {
 	mu          sync.Mutex
 	lastLive    time.Time
 	cached      Snapshot
+	refreshing  atomic.Bool
 	prevNet     map[string]netSample
 	prevDisk    diskIOSample
 	hasPrevDisk bool
@@ -166,14 +166,29 @@ func (c *Collector) Snapshot() Snapshot {
 	})
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.lastLive.IsZero() && time.Since(c.lastLive) < liveTTL {
-		return c.cached
+	if !c.lastLive.IsZero() {
+		snap := c.cached
+		stale := time.Since(c.lastLive) >= liveTTL
+		c.mu.Unlock()
+		if stale && c.refreshing.CompareAndSwap(false, true) {
+			go c.refreshLiveAsync()
+		}
+		return snap
 	}
 	snap := c.collectLiveLocked(c.staticInfo)
 	c.cached = snap
 	c.lastLive = time.Now()
+	c.mu.Unlock()
 	return snap
+}
+
+func (c *Collector) refreshLiveAsync() {
+	defer c.refreshing.Store(false)
+	c.mu.Lock()
+	snap := c.collectLiveLocked(c.staticInfo)
+	c.cached = snap
+	c.lastLive = time.Now()
+	c.mu.Unlock()
 }
 
 func (c *Collector) CompactSummary() string {
@@ -197,15 +212,7 @@ func collectStatic() StaticInfo {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	if h, err := host.InfoWithContext(ctx); err == nil {
-		info.Hostname = h.Hostname
-		info.Platform = h.Platform
-		info.PlatformVer = h.PlatformVersion
-		info.Kernel = h.KernelVersion
-		if h.KernelArch != "" {
-			info.Arch = h.KernelArch
-		}
-	}
+	collectStaticOS(ctx, &info)
 	if cpus, err := cpu.InfoWithContext(ctx); err == nil && len(cpus) > 0 {
 		info.CPUModel = strings.TrimSpace(cpus[0].ModelName)
 	}
@@ -253,12 +260,7 @@ func collectLoadAndHost(ctx context.Context, snap *Snapshot) {
 		snap.Load5 = round2Dec(avg.Load5)
 		snap.Load15 = round2Dec(avg.Load15)
 	}
-	if hi, err := host.InfoWithContext(ctx); err == nil && hi != nil {
-		snap.UptimeSec = hi.Uptime
-		snap.Procs = hi.Procs
-	} else if up, err := host.UptimeWithContext(ctx); err == nil {
-		snap.UptimeSec = up
-	}
+	snap.UptimeSec, snap.Procs = readHostUptimeAndProcs(ctx)
 }
 
 func (c *Collector) collectCPUBreakdownLocked(ctx context.Context, snap *Snapshot) {
