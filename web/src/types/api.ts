@@ -77,12 +77,25 @@ export interface Settings {
   system_instructions_text?: string;
 }
 
+export interface AccessInfo {
+  port: number;
+  lan: boolean;
+  dual_stack: boolean;
+  hostname?: string;
+  primary_url?: string;
+  ipv4_urls?: string[];
+  ipv6_urls?: string[];
+}
+
 export interface ConnectionModes {
   port: number;
   loopback_url: string;
   local_mcp_url: string;
   lan_enabled: boolean;
   lan_url: string;
+  dual_stack?: boolean;
+  hostname?: string;
+  access?: AccessInfo;
   stdio_enabled: boolean;
   tunnel_provider: string;
   tunnel_mode: string;
@@ -295,9 +308,35 @@ export interface ClientRecord {
   protocol: string;
   transport: string;
   remote: string;
+  peer_addr?: string;
+  hostname?: string;
+  dns_status?: string;
+  ingress?: string;
+  user_agent?: string;
+  origin?: string;
+  country?: string;
+  tailscale_user?: string;
+  capabilities?: string[];
+  last_method?: string;
+  last_tool?: string;
   first_seen: string;
   last_seen: string;
   requests: number;
+  tool_calls?: number;
+  errors?: number;
+  avg_latency_ms?: number;
+  total_req_bytes?: number;
+  total_resp_bytes?: number;
+}
+
+export interface ActiveExec {
+  id: string;
+  target: string;
+  command: string;
+  dir?: string;
+  elevated?: boolean;
+  remote?: boolean;
+  started_at: string;
 }
 
 export interface ToolDescriptor {
@@ -383,14 +422,14 @@ export interface SettingsChangedPayload {
 
 export interface HistoryStats {
   enabled: boolean;
+  storage_format?: string;
   db_path: string;
+  segment_files?: number;
   total_sessions: number;
   total_entries: number;
   error_entries: number;
   elevated_count: number;
   write_errors?: number;
-  terminal_sessions?: number;
-  terminal_chunks?: number;
   inbox_messages?: number;
   db_bytes: number;
 }
@@ -626,6 +665,7 @@ export interface DashboardState {
   tool_metrics: ToolMetric[];
   sessions: number;
   execs: ExecSession[];
+  active_execs?: ActiveExec[];
   pending: PendingRequest[];
   approval_rules?: ApprovalRule[];
   audit: AuditEntry[];
@@ -646,11 +686,12 @@ export interface LiveTickPayload {
 
 export type NavTab =
   | 'overview'
+  | 'clients'
+  | 'terminal'
   | 'guidance'
   | 'approvals'
   | 'activity'
   | 'history'
   | 'system'
-  | 'terminal'
   | 'logs'
   | 'settings';

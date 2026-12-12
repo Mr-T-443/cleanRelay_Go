@@ -1,15 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, Database, Download, MessageSquare, RefreshCw, Search, ShieldAlert, Terminal, X } from 'lucide-react';
-import { apiRequest, formatBytes, getAdminSecret, prettyJSON } from '../lib/api';
+import {
+  CaseSensitive,
+  Copy,
+  Download,
+  FileJson,
+  FolderOpen,
+  History,
+  MessageSquare,
+  RefreshCw,
+  Regex,
+  Search,
+  ShieldAlert,
+  WrapText,
+  X,
+} from 'lucide-react';
+import { SyntaxCode } from '../components/SyntaxCode';
+import { apiRequest, copyToClipboard, formatBytes, formatCount, getAdminSecret, prettyJSON } from '../lib/api';
 import type {
   DashboardState,
   HistoryEntryRecord,
   HistoryEntrySummary,
   HistoryInboxRecord,
   HistorySession,
-  HistoryTerminalChunk,
-  HistoryTerminalHit,
-  HistoryTerminalSession,
 } from '../types/api';
 
 interface HistoryViewProps {
@@ -17,28 +29,54 @@ interface HistoryViewProps {
   onNotify: (msg: string, tone?: 'info' | 'ok' | 'error') => void;
 }
 
-type HistorySection = 'calls' | 'terminals' | 'inbox';
+type HistorySection = 'calls' | 'inbox';
+
+function toolAccent(tool: string): { bg: string; fg: string } {
+  switch (tool) {
+    case 'read':
+    case 'search':
+      return { bg: 'rgba(56,189,248,0.14)', fg: '#38bdf8' };
+    case 'write':
+    case 'manage':
+      return { bg: 'rgba(245,158,11,0.16)', fg: '#fbbf24' };
+    case 'exec':
+    case 'batch':
+      return { bg: 'rgba(168,85,247,0.16)', fg: '#c084fc' };
+    default:
+      return { bg: 'rgba(148,163,184,0.16)', fg: '#cbd5e1' };
+  }
+}
+
+function formatTS(raw: string): string {
+  if (!raw) return '—';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
 
 export function HistoryView({ state, onNotify }: HistoryViewProps) {
   const [section, setSection] = useState<HistorySection>('calls');
   const [query, setQuery] = useState('');
+  const [useRegex, setUseRegex] = useState(false);
+  const [caseSensitive, setCaseSensitive] = useState(false);
   const [toolFilter, setToolFilter] = useState('');
   const [targetFilter, setTargetFilter] = useState('');
   const [sessionFilter, setSessionFilter] = useState('');
   const [errorsOnly, setErrorsOnly] = useState(false);
+
   const [sessions, setSessions] = useState<HistorySession[]>([]);
   const [entries, setEntries] = useState<HistoryEntrySummary[]>([]);
   const [selected, setSelected] = useState<HistoryEntryRecord | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [wrap, setWrap] = useState(true);
   const [newEntriesCount, setNewEntriesCount] = useState(0);
-
-  const [termQuery, setTermQuery] = useState('');
-  const [termSessions, setTermSessions] = useState<HistoryTerminalSession[]>([]);
-  const [termHits, setTermHits] = useState<HistoryTerminalHit[]>([]);
-  const [selectedTerm, setSelectedTerm] = useState<{
-    session: HistoryTerminalSession;
-    chunks: HistoryTerminalChunk[];
-  } | null>(null);
 
   const [inboxQuery, setInboxQuery] = useState('');
   const [inboxStatus, setInboxStatus] = useState('');
@@ -52,7 +90,7 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
     setLoading(true);
     try {
       const qs = new URLSearchParams({
-        limit: '100',
+        limit: '120',
         session_id: sessionFilter,
         tool: toolFilter,
         target: targetFilter,
@@ -60,6 +98,8 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
       });
       if (query.trim()) {
         qs.set('q', query.trim());
+        if (useRegex) qs.set('regex', '1');
+        if (caseSensitive) qs.set('case_sensitive', '1');
       }
       const endpoint = query.trim() ? `/api/history/search?${qs.toString()}` : `/api/history/recent?${qs.toString()}`;
       const [sessRes, entryRes] = await Promise.all([
@@ -75,29 +115,12 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
     } finally {
       setLoading(false);
     }
-  }, [errorsOnly, onNotify, query, sessionFilter, targetFilter, toolFilter]);
-
-  const loadTerminalHistory = useCallback(async () => {
-    setLoading(true);
-    try {
-      const qs = new URLSearchParams({ limit: '50' });
-      if (termQuery.trim()) qs.set('q', termQuery.trim());
-      const res = await apiRequest<{ sessions: HistoryTerminalSession[]; hits: HistoryTerminalHit[] }>(
-        `/api/sessions/history?${qs.toString()}`,
-      );
-      setTermSessions(res.sessions ?? []);
-      setTermHits(res.hits ?? []);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to load terminal history', 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [onNotify, termQuery]);
+  }, [caseSensitive, errorsOnly, onNotify, query, sessionFilter, targetFilter, toolFilter, useRegex]);
 
   const loadInboxHistory = useCallback(async () => {
     setLoading(true);
     try {
-      const qs = new URLSearchParams({ limit: '100' });
+      const qs = new URLSearchParams({ limit: '120' });
       if (inboxStatus) qs.set('status', inboxStatus);
       if (inboxQuery.trim()) qs.set('q', inboxQuery.trim());
       const res = await apiRequest<{ messages: HistoryInboxRecord[] }>(`/api/history/inbox?${qs.toString()}`);
@@ -111,43 +134,29 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
 
   useEffect(() => {
     if (section === 'calls') void loadHistory();
-    else if (section === 'terminals') void loadTerminalHistory();
     else void loadInboxHistory();
-  }, [loadHistory, loadInboxHistory, loadTerminalHistory, section]);
+  }, [loadHistory, loadInboxHistory, section]);
 
   useEffect(() => {
     const liveTotal = state.history_stats?.total_entries ?? 0;
     if (liveTotal > lastLoadedTotalRef.current) {
-      const delta = liveTotal - lastLoadedTotalRef.current;
-      if (section === 'calls' && !query.trim() && !selected) {
-        void loadHistory();
-      } else {
-        setNewEntriesCount(delta);
-      }
+      setNewEntriesCount(liveTotal - lastLoadedTotalRef.current);
     }
-  }, [loadHistory, query, section, selected, state.history_stats?.total_entries]);
+  }, [state.history_stats?.total_entries]);
 
-  async function inspectEntry(id: number) {
+  async function openEntry(id: number) {
+    setLoadingDetail(true);
     try {
       const res = await apiRequest<{ entry: HistoryEntryRecord }>(`/api/history/entry/${id}`);
       setSelected(res.entry);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to load entry', 'error');
+      onNotify(err instanceof Error ? err.message : 'Failed to read entry', 'error');
+    } finally {
+      setLoadingDetail(false);
     }
   }
 
-  async function inspectTerminal(id: string) {
-    try {
-      const res = await apiRequest<{ session: HistoryTerminalSession; chunks: HistoryTerminalChunk[] }>(
-        `/api/sessions/history/${encodeURIComponent(id)}?limit=200`,
-      );
-      setSelectedTerm({ session: res.session, chunks: res.chunks ?? [] });
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to load transcript', 'error');
-    }
-  }
-
-  async function exportHistoryJSONL() {
+  async function exportJSONL() {
     try {
       const qs = new URLSearchParams({
         limit: '2000',
@@ -159,13 +168,12 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
       const res = await fetch(`/api/history/export?${qs.toString()}`, {
         headers: { 'X-Web2Pc-Admin': getAdminSecret() },
       });
-      if (!res.ok) throw new Error(`Export failed (${res.status})`);
-      const text = await res.text();
-      const blob = new Blob([text], { type: 'application/x-ndjson' });
+      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+      const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `cleanrelay-history-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.jsonl`;
+      a.download = `cleanrelay-history-${new Date().toISOString().slice(0, 10)}.jsonl`;
       a.click();
       URL.revokeObjectURL(url);
       onNotify('Exported filtered history as JSONL', 'ok');
@@ -174,486 +182,513 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
     }
   }
 
-  function copyText(label: string, text: string) {
-    void navigator.clipboard.writeText(text).then(() => onNotify(`${label} copied`, 'ok'));
+  async function handleCopy(label: string, text: string) {
+    const ok = await copyToClipboard(text);
+    onNotify(ok ? `${label} copied` : 'Clipboard unavailable', ok ? 'ok' : 'error');
   }
 
-  function refreshActive() {
-    if (section === 'calls') void loadHistory();
-    else if (section === 'terminals') void loadTerminalHistory();
-    else void loadInboxHistory();
+  const stats = state.history_stats;
+
+  if (stats && !stats.enabled) {
+    return (
+      <section
+        className="rounded-xl border p-8 text-center text-sm"
+        style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+      >
+        Persistent JSONL history is disabled in configuration. Set <span className="font-mono-code">[history] enabled = true</span> in
+        config.ini to enable recording.
+      </section>
+    );
   }
 
-  const hstats = state.history_stats;
+  const targetChoices = ['local', ...(state.settings.ssh_profiles ?? []).map((p) => p.name)];
+  const activeFilters = Boolean(query || toolFilter || targetFilter || sessionFilter || errorsOnly);
 
   return (
     <div className="space-y-4">
+      {/* Storage Overview Header */}
       <section
-        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4"
+        className="rounded-xl border p-4"
         style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex items-center gap-2.5">
-          <Database className="h-4 w-4 text-sky-400" />
-          <div>
-            <h2 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-              Persistent Execution History (SQLite WAL + FTS5)
-            </h2>
-            <p className="mt-0.5 font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              {hstats?.enabled
-                ? `${hstats.total_entries} calls · ${hstats.total_sessions} sessions · ${hstats.terminal_sessions ?? 0} terminals (${hstats.terminal_chunks ?? 0} chunks) · ${hstats.inbox_messages ?? 0} guidance · ${hstats.error_entries} errors · ${formatBytes(hstats.db_bytes)}`
-                : 'History database is disabled in config.ini'}
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
+              <FileJson className="h-4.5 w-4.5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold">Persistent History</h2>
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono-code text-[10px] font-bold uppercase text-emerald-400">
+                  JSONL Append-Only
+                </span>
+                {(stats?.write_errors ?? 0) > 0 && (
+                  <span className="rounded-full bg-red-500/20 px-2 py-0.5 font-mono-code text-[10px] font-bold text-red-300">
+                    {stats?.write_errors} write err
+                  </span>
+                )}
+              </div>
+              {stats?.db_path && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopy('History directory path', stats.db_path)}
+                  className="mt-0.5 inline-flex items-center gap-1 font-mono-code text-[11px] hover:text-sky-400 cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                  title="Copy JSONL directory path (searchable via rg/grep)"
+                >
+                  <FolderOpen className="h-3 w-3" /> {stats.db_path} <Copy className="h-2.5 w-2.5" />
+                </button>
+              )}
+            </div>
           </div>
-          {(hstats?.write_errors ?? 0) > 0 && (
-            <span className="rounded bg-amber-500/20 px-2 py-0.5 font-mono-code text-[10px] font-bold text-amber-300">
-              {hstats?.write_errors} write err
-            </span>
-          )}
+
+          <div className="grid grid-cols-2 gap-2 font-mono-code text-xs tabular-nums sm:grid-cols-5">
+            <div className="rounded-lg border px-2.5 py-1.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+              <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>Calls</div>
+              <div className="font-bold">{formatCount(stats?.total_entries ?? 0)}</div>
+            </div>
+            <div className="rounded-lg border px-2.5 py-1.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+              <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>Sessions</div>
+              <div className="font-bold">{stats?.total_sessions ?? 0}</div>
+            </div>
+            <div className="rounded-lg border px-2.5 py-1.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+              <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>Errors</div>
+              <div className="font-bold" style={{ color: (stats?.error_entries ?? 0) > 0 ? 'var(--danger)' : 'var(--ok)' }}>
+                {stats?.error_entries ?? 0}
+              </div>
+            </div>
+            <div className="rounded-lg border px-2.5 py-1.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+              <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>Segments</div>
+              <div className="font-bold">{stats?.segment_files ?? 0}</div>
+            </div>
+            <div className="rounded-lg border px-2.5 py-1.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+              <div className="text-[10px] uppercase" style={{ color: 'var(--text-muted)' }}>Disk</div>
+              <div className="font-bold">{formatBytes(stats?.db_bytes ?? 0)}</div>
+            </div>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex rounded-lg border p-0.5 text-xs" style={{ borderColor: 'var(--border-subtle)' }}>
-            {(
-              [
-                ['calls', 'Tool Calls', Database],
-                ['terminals', 'Terminals', Terminal],
-                ['inbox', 'Guidance / Acks', MessageSquare],
-              ] as const
-            ).map(([key, label, Icon]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setSection(key)}
-                className="flex items-center gap-1 rounded-md px-2.5 py-1 font-medium cursor-pointer"
-                style={{
-                  backgroundColor: section === key ? 'rgba(56,189,248,0.18)' : 'transparent',
-                  color: section === key ? 'var(--accent)' : 'var(--text-secondary)',
-                }}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {label}
-              </button>
-            ))}
+        {/* Section Tabs */}
+        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSection('calls')}
+              className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer"
+              style={{
+                backgroundColor: section === 'calls' ? 'rgba(56,189,248,0.14)' : 'var(--bg-elevated)',
+                borderColor: section === 'calls' ? 'var(--accent)' : 'var(--border-subtle)',
+                color: section === 'calls' ? 'var(--accent)' : 'var(--text-secondary)',
+              }}
+            >
+              <History className="h-3.5 w-3.5" /> Tool Calls ({stats?.total_entries ?? entries.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSection('inbox')}
+              className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer"
+              style={{
+                backgroundColor: section === 'inbox' ? 'rgba(56,189,248,0.14)' : 'var(--bg-elevated)',
+                borderColor: section === 'inbox' ? 'var(--accent)' : 'var(--border-subtle)',
+                color: section === 'inbox' ? 'var(--accent)' : 'var(--text-secondary)',
+              }}
+            >
+              <MessageSquare className="h-3.5 w-3.5" /> Guidance &amp; Acks ({stats?.inbox_messages ?? inboxItems.length})
+            </button>
           </div>
 
-          {newEntriesCount > 0 && section === 'calls' && (
+          <div className="flex items-center gap-2">
+            {section === 'calls' && newEntriesCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void loadHistory()}
+                className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 cursor-pointer"
+              >
+                +{newEntriesCount} new · Load
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => void loadHistory()}
-              className="rounded-lg bg-sky-500/20 px-2.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/30 cursor-pointer"
+              onClick={() => void (section === 'calls' ? loadHistory() : loadInboxHistory())}
+              className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
             >
-              +{newEntriesCount} new
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
             </button>
-          )}
-          {section === 'calls' && (
-            <button
-              type="button"
-              onClick={() => void exportHistoryJSONL()}
-              disabled={!hstats?.enabled}
-              className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-40 cursor-pointer"
-              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-            >
-              <Download className="h-3.5 w-3.5" />
-              Export JSONL
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={refreshActive}
-            disabled={loading}
-            className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-50 cursor-pointer"
-            style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
+            {section === 'calls' && (
+              <button
+                type="button"
+                onClick={() => void exportJSONL()}
+                className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+              >
+                <Download className="h-3.5 w-3.5" /> Export JSONL
+              </button>
+            )}
+          </div>
         </div>
       </section>
 
       {section === 'calls' && (
-        <section
-          className="rounded-xl border p-4"
-          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
-        >
-          <div className="mb-3 flex flex-wrap items-center gap-2">
-            <div className="relative min-w-[220px] flex-1">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2"
-                style={{ color: 'var(--text-muted)' }}
-              />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void loadHistory();
+        <>
+          {/* Search & Filter Bar */}
+          <section
+            className="rounded-xl border p-3.5"
+            style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[240px] flex-1">
+                <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void loadHistory();
+                  }}
+                  placeholder={useRegex ? 'Regex search across args, output, errors...' : 'Search JSONL history (multi-term, args, output, errors)...'}
+                  className="w-full rounded-lg border py-1.5 pr-3 pl-8 font-mono-code text-xs"
+                  style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setUseRegex((v) => !v)}
+                className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                style={{
+                  backgroundColor: useRegex ? 'rgba(56,189,248,0.16)' : 'var(--bg-elevated)',
+                  borderColor: useRegex ? 'var(--accent)' : 'var(--border-subtle)',
+                  color: useRegex ? 'var(--accent)' : 'var(--text-secondary)',
                 }}
-                placeholder="FTS5 full-text search across args, outputs, tools & targets..."
-                className="w-full rounded-lg border py-1.5 pr-3 pl-8 text-xs"
-                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-              />
-            </div>
-
-            <select
-              value={toolFilter}
-              onChange={(e) => setToolFilter(e.target.value)}
-              className="rounded-lg border px-2.5 py-1.5 text-xs"
-              style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-            >
-              <option value="">All Tools</option>
-              {['batch', 'exec', 'manage', 'read', 'search', 'write'].map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={targetFilter}
-              onChange={(e) => setTargetFilter(e.target.value)}
-              className="rounded-lg border px-2.5 py-1.5 text-xs"
-              style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-            >
-              <option value="">All Targets</option>
-              <option value="local">local</option>
-              <option value="multi">multi</option>
-              {(state.settings.ssh_profiles ?? []).map((p) => (
-                <option key={p.name} value={p.name}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={sessionFilter}
-              onChange={(e) => setSessionFilter(e.target.value)}
-              className="max-w-[200px] rounded-lg border px-2.5 py-1.5 font-mono-code text-xs"
-              style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-            >
-              <option value="">All Sessions ({sessions.length})</option>
-              {sessions.map((s) => (
-                <option key={s.session_id} value={s.session_id}>
-                  {s.client_name || s.session_id.slice(0, 18)} ({s.call_count})
-                </option>
-              ))}
-            </select>
-
-            <label
-              className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer"
-              style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-            >
-              <input
-                type="checkbox"
-                checked={errorsOnly}
-                onChange={(e) => setErrorsOnly(e.target.checked)}
-                className="accent-red-500"
-              />
-              Errors / Blocked only
-            </label>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            <div className={selected ? 'lg:col-span-7' : 'lg:col-span-12'}>
-              {entries.length === 0 ? (
-                <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                  No matching history records found.
-                </div>
-              ) : (
-                <div className="max-h-[540px] space-y-1.5 overflow-y-auto pr-1">
-                  {entries.map((e) => (
-                    <button
-                      key={e.id}
-                      type="button"
-                      onClick={() => void inspectEntry(e.id)}
-                      className="w-full rounded-lg border p-2.5 text-left text-xs transition hover:opacity-90 cursor-pointer"
-                      style={{
-                        backgroundColor: selected?.id === e.id ? 'rgba(56,189,248,0.12)' : 'var(--bg-elevated)',
-                        borderColor: selected?.id === e.id ? 'var(--accent)' : 'var(--border-subtle)',
-                      }}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                            #{e.id}
-                          </span>
-                          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono-code font-bold text-sky-400">
-                            {e.tool_name}
-                          </span>
-                          <span className="rounded bg-slate-500/20 px-1.5 py-0.5 font-mono-code text-[11px]">
-                            @{e.target}
-                          </span>
-                          {e.cache_hit && (
-                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                              CACHE
-                            </span>
-                          )}
-                          {e.elevated && (
-                            <span className="flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
-                              <ShieldAlert className="h-3 w-3" /> SUDO
-                            </span>
-                          )}
-                          {e.is_error && (
-                            <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] font-bold text-red-400">
-                              {e.error_code || e.status || 'ERR'}
-                            </span>
-                          )}
-                        </div>
-                        <span className="font-mono-code text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                          {e.duration_ms}ms · {new Date(e.timestamp_utc).toLocaleTimeString()}
-                        </span>
-                      </div>
-                      <div
-                        className="mt-1 truncate font-mono-code text-[11px]"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        {e.snippet || e.arguments_json}
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {selected && (
-              <div
-                className="flex flex-col rounded-xl border p-3 text-xs lg:col-span-5"
-                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                title="Toggle regular expression search"
               >
-                <div
-                  className="mb-2 flex items-center justify-between gap-2 border-b pb-2"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="font-mono-code font-semibold">
-                    Entry #{selected.id} · {selected.tool_name} @{selected.target}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setSelected(null)}
-                    className="rounded p-1 hover:opacity-80 cursor-pointer"
-                    aria-label="Close detail"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <div className="mb-2 space-y-0.5 font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  <div>
-                    Session: {selected.session_id} · {selected.timestamp_utc} · {selected.duration_ms}ms
-                  </div>
-                  {(selected.status || selected.decision || selected.error_code || selected.working_dir) && (
-                    <div>
-                      {[
-                        selected.status && `status=${selected.status}`,
-                        selected.decision && `decision=${selected.decision}`,
-                        selected.error_code && `code=${selected.error_code}`,
-                        selected.cache_hit ? 'cache=hit' : '',
-                        selected.working_dir && `cwd=${selected.working_dir}`,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </div>
-                  )}
-                </div>
-                <div className="mb-1 flex items-center justify-between">
-                  <span className="text-[11px] font-semibold uppercase" style={{ color: 'var(--text-muted)' }}>
-                    Arguments
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => copyText('Arguments', prettyJSON(selected.arguments_json))}
-                    className="flex items-center gap-1 text-[11px] text-sky-400 hover:underline cursor-pointer"
-                  >
-                    <Copy className="h-3 w-3" /> Copy
-                  </button>
-                </div>
-                <pre
-                  className="font-mono-code mb-3 max-h-48 overflow-auto rounded border p-2 text-[11px]"
-                  style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-                >
-                  {prettyJSON(selected.arguments_json)}
-                </pre>
-                <div className="mb-1 flex items-center justify-between">
-                  <span className="text-[11px] font-semibold uppercase" style={{ color: 'var(--text-muted)' }}>
-                    Redacted Output
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => copyText('Output', selected.output_text)}
-                    className="flex items-center gap-1 text-[11px] text-sky-400 hover:underline cursor-pointer"
-                  >
-                    <Copy className="h-3 w-3" /> Copy
-                  </button>
-                </div>
-                <pre
-                  className="font-mono-code max-h-96 flex-1 overflow-auto rounded border p-2 text-[11px] whitespace-pre-wrap break-words"
-                  style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-                >
-                  {selected.output_text || '(empty)'}
-                </pre>
-              </div>
-            )}
-          </div>
-        </section>
-      )}
+                <Regex className="h-3.5 w-3.5" /> Regex
+              </button>
 
-      {section === 'terminals' && (
-        <section
-          className="rounded-xl border p-4"
-          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
-        >
-          <div className="mb-3 flex flex-wrap items-center gap-2">
-            <div className="relative min-w-[220px] flex-1">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2"
-                style={{ color: 'var(--text-muted)' }}
-              />
-              <input
-                value={termQuery}
-                onChange={(e) => setTermQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void loadTerminalHistory();
+              <button
+                type="button"
+                onClick={() => setCaseSensitive((v) => !v)}
+                className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                style={{
+                  backgroundColor: caseSensitive ? 'rgba(56,189,248,0.16)' : 'var(--bg-elevated)',
+                  borderColor: caseSensitive ? 'var(--accent)' : 'var(--border-subtle)',
+                  color: caseSensitive ? 'var(--accent)' : 'var(--text-secondary)',
                 }}
-                placeholder="FTS5 search across persisted terminal transcripts..."
-                className="w-full rounded-lg border py-1.5 pr-3 pl-8 text-xs"
-                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-              />
-            </div>
-          </div>
+                title="Toggle case sensitivity"
+              >
+                <CaseSensitive className="h-3.5 w-3.5" /> Case
+              </button>
 
-          {termHits.length > 0 && (
-            <div className="mb-4 space-y-1.5">
-              <div className="text-[11px] font-semibold uppercase" style={{ color: 'var(--text-muted)' }}>
-                Transcript Matches ({termHits.length})
-              </div>
-              {termHits.map((h, i) => (
+              <button
+                type="button"
+                onClick={() => setErrorsOnly((v) => !v)}
+                className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                style={{
+                  backgroundColor: errorsOnly ? 'rgba(239,68,68,0.16)' : 'var(--bg-elevated)',
+                  borderColor: errorsOnly ? 'rgba(239,68,68,0.5)' : 'var(--border-subtle)',
+                  color: errorsOnly ? '#f87171' : 'var(--text-secondary)',
+                }}
+              >
+                <ShieldAlert className="h-3.5 w-3.5" /> Errors Only
+              </button>
+
+              <select
+                value={toolFilter}
+                onChange={(e) => setToolFilter(e.target.value)}
+                className="rounded-lg border px-2.5 py-1.5 text-xs"
+                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+              >
+                <option value="">All Tools</option>
+                {['batch', 'exec', 'manage', 'read', 'search', 'write'].map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={targetFilter}
+                onChange={(e) => setTargetFilter(e.target.value)}
+                className="rounded-lg border px-2.5 py-1.5 text-xs"
+                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+              >
+                <option value="">All Targets</option>
+                {targetChoices.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={sessionFilter}
+                onChange={(e) => setSessionFilter(e.target.value)}
+                className="max-w-[180px] rounded-lg border px-2.5 py-1.5 font-mono-code text-xs"
+                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+              >
+                <option value="">All Sessions ({sessions.length})</option>
+                {sessions.map((s) => (
+                  <option key={s.session_id} value={s.session_id}>
+                    {(s.client_name || s.session_id).slice(0, 18)} ({s.call_count})
+                  </option>
+                ))}
+              </select>
+
+              {activeFilters && (
                 <button
-                  key={`${h.session_id}-${i}`}
                   type="button"
-                  onClick={() => void inspectTerminal(h.session_id)}
-                  className="w-full rounded-lg border p-2 text-left text-xs cursor-pointer"
+                  onClick={() => {
+                    setQuery('');
+                    setToolFilter('');
+                    setTargetFilter('');
+                    setSessionFilter('');
+                    setErrorsOnly(false);
+                    setUseRegex(false);
+                    setCaseSensitive(false);
+                  }}
+                  className="rounded-lg border px-2.5 py-1.5 text-xs text-slate-300 hover:opacity-85 cursor-pointer"
                   style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                 >
-                  <div className="flex items-center justify-between gap-2 font-mono-code text-[11px]">
-                    <span className="text-sky-400">
-                      {h.name || h.session_id} ({h.profile || h.kind})
-                    </span>
-                    <span style={{ color: 'var(--text-muted)' }}>{h.timestamp}</span>
-                  </div>
-                  <div className="mt-1 truncate font-mono-code text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                    {h.snippet}
-                  </div>
+                  Reset
                 </button>
-              ))}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            <div className={selectedTerm ? 'lg:col-span-5' : 'lg:col-span-12'}>
-              {termSessions.length === 0 ? (
-                <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                  No persisted terminal sessions yet.
-                </div>
-              ) : (
-                <div className="max-h-[520px] space-y-1.5 overflow-y-auto pr-1">
-                  {termSessions.map((ts) => (
-                    <button
-                      key={ts.id}
-                      type="button"
-                      onClick={() => void inspectTerminal(ts.id)}
-                      className="w-full rounded-lg border p-2.5 text-left text-xs cursor-pointer"
-                      style={{
-                        backgroundColor:
-                          selectedTerm?.session.id === ts.id ? 'rgba(56,189,248,0.12)' : 'var(--bg-elevated)',
-                        borderColor:
-                          selectedTerm?.session.id === ts.id ? 'var(--accent)' : 'var(--border-subtle)',
-                      }}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 font-mono-code">
-                          <span className="font-semibold text-sky-400">{ts.name || ts.id}</span>
-                          <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[10px]">
-                            {ts.profile || ts.kind}
-                          </span>
-                          <span className="rounded bg-slate-500/15 px-1.5 py-0.5 text-[10px]">{ts.status}</span>
-                          {ts.exit_code !== null && ts.exit_code !== undefined && (
-                            <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                              exit={ts.exit_code}
-                            </span>
-                          )}
-                        </div>
-                        <span className="font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          {ts.updated_at}
-                        </span>
-                      </div>
-                      <div className="mt-1 truncate font-mono-code text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                        $ {ts.command} {ts.cwd ? `(${ts.cwd})` : ''}
-                      </div>
-                    </button>
-                  ))}
-                </div>
               )}
             </div>
+          </section>
 
-            {selectedTerm && (
+          {/* Master-Detail Grid */}
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+            <section
+              className="flex flex-col rounded-xl border xl:col-span-5"
+              style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
               <div
-                className="flex flex-col rounded-xl border p-3 text-xs lg:col-span-7"
-                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                className="flex items-center justify-between border-b px-4 py-2.5 text-xs"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
               >
-                <div
-                  className="mb-2 flex items-center justify-between gap-2 border-b pb-2"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="font-mono-code font-semibold">
-                    {selectedTerm.session.name || selectedTerm.session.id} · {selectedTerm.session.command}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedTerm(null)}
-                    className="rounded p-1 hover:opacity-80 cursor-pointer"
-                    aria-label="Close transcript"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <div className="mb-2 font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  ID: {selectedTerm.session.id} · {selectedTerm.session.status} · {selectedTerm.session.cols}x
-                  {selectedTerm.session.rows} · {selectedTerm.chunks.length} chunk(s)
-                </div>
-                <pre
-                  className="font-mono-code max-h-[440px] flex-1 overflow-auto rounded border p-2 text-[11px] whitespace-pre-wrap break-words"
-                  style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-                >
-                  {selectedTerm.chunks.length > 0
-                    ? selectedTerm.chunks.map((c) => c.text).join('')
-                    : '(no transcript chunks recorded)'}
-                </pre>
+                <span className="font-semibold uppercase tracking-wider">
+                  Results ({entries.length})
+                </span>
+                {loading && <span className="text-sky-400">Searching…</span>}
               </div>
-            )}
+
+              <div className="max-h-[68vh] divide-y overflow-y-auto" style={{ borderColor: 'var(--border-subtle)' }}>
+                {entries.length === 0 ? (
+                  <div className="p-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                    No history records match your current query.
+                  </div>
+                ) : (
+                  entries.map((e) => {
+                    const isSelected = selected?.id === e.id;
+                    const accent = toolAccent(e.tool_name);
+                    return (
+                      <button
+                        key={e.id}
+                        type="button"
+                        onClick={() => void openEntry(e.id)}
+                        className="w-full px-3.5 py-2.5 text-left text-xs transition-colors cursor-pointer"
+                        style={{
+                          backgroundColor: isSelected ? 'rgba(56,189,248,0.11)' : 'transparent',
+                          borderLeft: isSelected ? '3px solid var(--accent)' : '3px solid transparent',
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono-code text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                              #{e.id}
+                            </span>
+                            <span
+                              className="rounded px-1.5 py-0.5 font-mono-code text-[10px] font-bold"
+                              style={{ backgroundColor: accent.bg, color: accent.fg }}
+                            >
+                              {e.tool_name}
+                            </span>
+                            <span
+                              className="rounded px-1.5 py-0.5 font-mono-code text-[10px]"
+                              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+                            >
+                              {e.target}
+                            </span>
+                            {e.is_error && (
+                              <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-red-300">
+                                {e.error_code || 'ERR'}
+                              </span>
+                            )}
+                            {e.elevated && (
+                              <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[10px] font-bold text-amber-300">
+                                SUDO
+                              </span>
+                            )}
+                            {e.cache_hit && (
+                              <span className="rounded bg-teal-500/20 px-1 py-0.5 text-[10px] font-bold text-teal-300">
+                                HIT
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono-code text-[10px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                            {e.duration_ms}ms
+                          </span>
+                        </div>
+
+                        <div className="mt-1 truncate font-mono-code text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                          {e.arguments_json}
+                        </div>
+                        {e.snippet && (
+                          <div className="mt-1 line-clamp-2 font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            {e.snippet}
+                          </div>
+                        )}
+                        <div className="mt-1 font-mono-code text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                          {formatTS(e.timestamp_utc)}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+
+            {/* Detail Inspector */}
+            <section
+              className="rounded-xl border p-4 xl:col-span-7"
+              style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              {!selected ? (
+                <div className="flex h-full min-h-[340px] flex-col items-center justify-center text-center">
+                  <FileJson className="mb-2 h-8 w-8" style={{ color: 'var(--text-muted)' }} />
+                  <div className="text-sm font-medium">Select an entry to inspect</div>
+                  <p className="mt-1 max-w-sm text-xs" style={{ color: 'var(--text-muted)' }}>
+                    Click any call on the left to view full redacted arguments, response payload, status/decision metadata,
+                    and copyable JSON.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2 border-b pb-3" style={{ borderColor: 'var(--border-subtle)' }}>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono-code text-sm font-bold text-sky-400">#{selected.id}</span>
+                        <span className="rounded bg-sky-500/15 px-2 py-0.5 font-mono-code text-xs font-bold text-sky-300">
+                          {selected.tool_name}
+                        </span>
+                        <span className="rounded bg-slate-500/20 px-2 py-0.5 font-mono-code text-xs">
+                          {selected.target}
+                        </span>
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase ${
+                            selected.is_error ? 'bg-red-500/20 text-red-300' : 'bg-emerald-500/15 text-emerald-400'
+                          }`}
+                        >
+                          {selected.status || (selected.is_error ? 'error' : 'ok')}
+                        </span>
+                        {selected.decision && (
+                          <span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono-code text-[10px] text-indigo-300">
+                            {selected.decision}
+                          </span>
+                        )}
+                        {selected.error_code && (
+                          <span className="rounded bg-red-500/20 px-2 py-0.5 font-mono-code text-[10px] font-bold text-red-300">
+                            {selected.error_code}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        <span>{formatTS(selected.timestamp_utc)}</span>
+                        <span>{selected.duration_ms}ms</span>
+                        <span>session: {selected.session_id}</span>
+                        {selected.working_dir && <span>cwd: {selected.working_dir}</span>}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setWrap((w) => !w)}
+                        className="flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] cursor-pointer"
+                        style={{
+                          backgroundColor: wrap ? 'rgba(56,189,248,0.12)' : 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <WrapText className="h-3 w-3" /> Wrap
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy('Full JSONL entry', JSON.stringify(selected, null, 2))}
+                        className="flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                      >
+                        <Copy className="h-3 w-3" /> JSON
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelected(null)}
+                        className="rounded-lg p-1 hover:bg-slate-500/20 cursor-pointer"
+                        aria-label="Close detail"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {loadingDetail && (
+                    <div className="text-xs text-sky-400">Loading full record…</div>
+                  )}
+
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase" style={{ color: 'var(--text-muted)' }}>
+                      <span>Arguments</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy('Arguments', prettyJSON(selected.arguments_json))}
+                        className="inline-flex items-center gap-1 text-sky-400 hover:underline cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" /> Copy
+                      </button>
+                    </div>
+                    <SyntaxCode text={prettyJSON(selected.arguments_json)} mode="json" wrap={wrap} maxHeightClass="max-h-56" />
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase" style={{ color: 'var(--text-muted)' }}>
+                      <span>Response / Output ({formatBytes(selected.output_text.length)})</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy('Output', selected.output_text)}
+                        className="inline-flex items-center gap-1 text-sky-400 hover:underline cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" /> Copy
+                      </button>
+                    </div>
+                    <SyntaxCode
+                      text={selected.output_text || '(empty output)'}
+                      mode="auto"
+                      wrap={wrap}
+                      maxHeightClass="max-h-[38vh]"
+                    />
+                  </div>
+                </div>
+              )}
+            </section>
           </div>
-        </section>
+        </>
       )}
 
       {section === 'inbox' && (
         <section
-          className="rounded-xl border p-4"
+          className="rounded-xl border p-4 space-y-3"
           style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
         >
-          <div className="mb-3 flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="relative min-w-[220px] flex-1">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2"
-                style={{ color: 'var(--text-muted)' }}
-              />
+              <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
               <input
                 value={inboxQuery}
                 onChange={(e) => setInboxQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void loadInboxHistory();
-                }}
-                placeholder="Search persisted guidance messages & acknowledgements..."
+                placeholder="Search persisted guidance messages & ack notes..."
                 className="w-full rounded-lg border py-1.5 pr-3 pl-8 text-xs"
                 style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
               />
             </div>
-
             <select
               value={inboxStatus}
               onChange={(e) => setInboxStatus(e.target.value)}
@@ -661,42 +696,55 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
               style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
             >
               <option value="">All Statuses</option>
-              <option value="pending">pending</option>
-              <option value="delivered">delivered</option>
-              <option value="acknowledged">acknowledged</option>
+              <option value="pending">Pending</option>
+              <option value="delivered">Delivered</option>
+              <option value="acknowledged">Acknowledged</option>
             </select>
           </div>
 
           {inboxItems.length === 0 ? (
             <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-              No persisted guidance messages found.
+              No persisted live guidance messages match this filter.
             </div>
           ) : (
-            <div className="max-h-[540px] space-y-2 overflow-y-auto pr-1">
+            <div className="space-y-2">
               {inboxItems.map((m) => (
                 <div
                   key={m.id}
-                  className="rounded-lg border p-2.5 text-xs"
+                  className="rounded-lg border p-3 text-xs"
                   style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono-code text-[11px]">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-semibold text-sky-400">{m.id}</span>
-                      <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[10px]">{m.category}</span>
-                      <span className="rounded bg-slate-500/15 px-1.5 py-0.5 text-[10px]">{m.status}</span>
-                      {m.delivered_tool && (
-                        <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                          via {m.delivered_tool}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono-code font-bold text-sky-400">{m.id}</span>
+                      <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[10px] uppercase">{m.category}</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                          m.status === 'acknowledged'
+                            ? 'bg-emerald-500/15 text-emerald-400'
+                            : m.status === 'delivered'
+                              ? 'bg-sky-500/15 text-sky-300'
+                              : 'bg-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        {m.status}
+                      </span>
+                      {m.priority === 'high' && (
+                        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                          HIGH
                         </span>
                       )}
                     </div>
-                    <span style={{ color: 'var(--text-muted)' }}>{m.created_at}</span>
+                    <span className="font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      Queued {m.created_at}
+                      {m.delivered_at ? ` · Sent ${m.delivered_at}` : ''}
+                      {m.delivered_tool ? ` (${m.delivered_tool})` : ''}
+                      {m.acknowledged_at ? ` · Ack ${m.acknowledged_at}` : ''}
+                    </span>
                   </div>
-                  <div className="mt-1 whitespace-pre-wrap">{m.text}</div>
+                  <div className="mt-2 whitespace-pre-wrap text-sm">{m.text}</div>
                   {m.ack_note && (
-                    <div className="mt-1 font-mono-code text-[11px] text-emerald-400">
-                      Ack ({m.acknowledged_at}): {m.ack_note}
-                    </div>
+                    <div className="mt-1.5 font-mono-code text-[11px] text-emerald-400">Ack: {m.ack_note}</div>
                   )}
                 </div>
               ))}

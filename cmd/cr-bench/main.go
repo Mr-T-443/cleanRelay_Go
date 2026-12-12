@@ -65,7 +65,7 @@ type scenarioResult struct {
 func main() {
 	workers := flag.Int("workers", 8, "concurrent HTTP workers per scenario")
 	duration := flag.Duration("duration", 1500*time.Millisecond, "duration per stress scenario")
-	withHistory := flag.Bool("history", true, "enable SQLite WAL+FTS5 history recording during stress test")
+	withHistory := flag.Bool("history", true, "enable JSONL history recording during stress test")
 	cpuProf := flag.String("cpuprofile", "", "write CPU pprof profile to file")
 	memProf := flag.String("memprofile", "", "write heap pprof profile to file")
 	flag.Parse()
@@ -127,8 +127,8 @@ func main() {
 
 	if suite.histStore != nil {
 		hs := suite.histStore.Stats()
-		fmt.Printf("History DB: entries=%d sessions=%d size=%.1f KB\n",
-			hs.TotalEntries, hs.TotalSessions, float64(hs.DBBytes)/1024)
+		fmt.Printf("History JSONL: entries=%d sessions=%d segments=%d size=%.1f KB\n",
+			hs.TotalEntries, hs.TotalSessions, hs.SegmentFiles, float64(hs.DBBytes)/1024)
 	}
 	if *memProf != "" {
 		if f, err := os.Create(*memProf); err == nil {

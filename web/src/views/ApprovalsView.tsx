@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Check, Shield, Trash2, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Check, Clock, Shield, Trash2, X } from 'lucide-react';
 import { DiffViewer } from '../components/DiffViewer';
 import { apiRequest } from '../lib/api';
 import type { DashboardState, SafetyPolicy } from '../types/api';
@@ -21,9 +21,23 @@ const SAFETY_TOGGLES: Array<{ key: keyof SafetyPolicy; label: string; desc: stri
 
 export function ApprovalsView({ state, onNotify, onRefresh }: ApprovalsViewProps) {
   const [reasons, setReasons] = useState<Record<string, string>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const pending = state.pending ?? [];
   const rules = state.approval_rules ?? [];
   const safetyEvents = state.safety_events ?? [];
+
+  useEffect(() => {
+    if (pending.length === 0) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [pending.length]);
+
+  function remainingSec(createdAt: string): number {
+    const start = Date.parse(createdAt);
+    if (Number.isNaN(start)) return state.settings.approval_timeout_sec;
+    const elapsed = Math.floor((nowMs - start) / 1000);
+    return Math.max(0, state.settings.approval_timeout_sec - elapsed);
+  }
 
   async function decide(id: string, approved: boolean, remember = false) {
     try {
@@ -102,11 +116,16 @@ export function ApprovalsView({ state, onNotify, onRefresh }: ApprovalsViewProps
           </div>
         ) : (
           <div className="space-y-3">
-            {pending.map((req) => (
+            {pending.map((req) => {
+              const rem = remainingSec(req.created_at);
+              return (
               <div
                 key={req.id}
                 className="rounded-xl border p-4"
-                style={{ backgroundColor: 'rgba(245,158,11,0.06)', borderColor: 'rgba(245,158,11,0.45)' }}
+                style={{
+                  backgroundColor: rem <= 20 ? 'rgba(239,68,68,0.08)' : 'rgba(245,158,11,0.06)',
+                  borderColor: rem <= 20 ? 'rgba(239,68,68,0.5)' : 'rgba(245,158,11,0.45)',
+                }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -115,9 +134,18 @@ export function ApprovalsView({ state, onNotify, onRefresh }: ApprovalsViewProps
                     </span>
                     <span className="text-sm font-semibold">{req.summary}</span>
                   </div>
-                  <span className="font-mono-code text-xs" style={{ color: 'var(--text-muted)' }}>
-                    {new Date(req.created_at).toLocaleTimeString()}
-                  </span>
+                  <div className="flex items-center gap-2 font-mono-code text-xs tabular-nums">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                        rem <= 20 ? 'bg-red-500/20 text-red-300' : 'bg-amber-500/20 text-amber-300'
+                      }`}
+                    >
+                      <Clock className="h-3 w-3" /> {rem}s left
+                    </span>
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      {new Date(req.created_at).toLocaleTimeString()}
+                    </span>
+                  </div>
                 </div>
 
                 {req.target && (
@@ -160,7 +188,8 @@ export function ApprovalsView({ state, onNotify, onRefresh }: ApprovalsViewProps
                   />
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

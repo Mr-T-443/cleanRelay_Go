@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { CheckCircle2, Clock, MessageSquarePlus, Send, Sparkles, Trash2 } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { CheckCircle2, Clock, Copy, MessageSquarePlus, Send, Sparkles, Trash2 } from 'lucide-react';
+import { apiRequest, copyToClipboard } from '../lib/api';
 import type { DashboardState, InboxMessage } from '../types/api';
 
 interface GuidanceViewProps {
@@ -105,7 +105,7 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
               </h2>
               <p className="mt-0.5 text-xs" style={{ color: 'var(--text-muted)' }}>
                 Queue instructions, corrections, or feature requests without interrupting active work. Persists in
-                history.db across restarts and can target a specific AI session.
+                JSONL history across restarts and can target a specific MCP session.
               </p>
             </div>
           </div>
@@ -191,8 +191,8 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Press <kbd className="rounded border px-1 py-0.5 font-mono-code">Ctrl+Enter</kbd> to queue immediately.
-              Secrets are automatically redacted.
+              Press <kbd className="rounded border px-1 py-0.5 font-mono-code">Ctrl+Enter</kbd> to queue immediately.{' '}
+              <span className="font-mono-code tabular-nums">{text.length}/8192</span> chars · Secrets auto-redacted.
             </span>
             <button
               type="button"
@@ -288,6 +288,20 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
                       {m.delivered_tool ? ` via ${m.delivered_tool}` : ''}
                       {m.acknowledged_at ? ` · Acked ${m.acknowledged_at}` : ''}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyToClipboard(m.text).then((ok) =>
+                          onNotify(ok ? 'Message copied' : 'Clipboard unavailable', ok ? 'ok' : 'error'),
+                        )
+                      }
+                      className="rounded p-1 hover:bg-slate-500/20 cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
+                      aria-label={`Copy ${m.id}`}
+                      title="Copy text"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => void deleteMessage(m.id)}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getAdminSecret } from '../lib/api';
 import type {
+  ActiveExec,
   ApprovalRule,
   AuditEntry,
   CacheMetrics,
@@ -46,6 +47,7 @@ function normalizeState(data: DashboardState): DashboardState {
     tools: data.tools ?? [],
     tool_metrics: data.tool_metrics ?? [],
     execs: data.execs ?? [],
+    active_execs: data.active_execs ?? [],
     pending: data.pending ?? [],
     approval_rules: data.approval_rules ?? [],
     inbox: data.inbox ?? { messages: [], counts: { pending: 0, delivered: 0, acknowledged: 0, total: 0 } },
@@ -177,6 +179,17 @@ export function useDashboard() {
         // Fallback below
       }
       void refresh(false);
+    });
+
+    es.addEventListener('active_execs_changed', (e) => {
+      try {
+        const parsed = JSON.parse((e as MessageEvent).data) as ActiveExec[];
+        if (Array.isArray(parsed)) {
+          setState((prev) => (prev ? { ...prev, active_execs: parsed } : prev));
+        }
+      } catch {
+        // Ignore malformed event
+      }
     });
 
     es.addEventListener('settings_changed', (e) => {

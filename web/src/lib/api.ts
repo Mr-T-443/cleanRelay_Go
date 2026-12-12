@@ -22,6 +22,40 @@ export async function apiRequest<T>(path: string, body?: unknown, method?: strin
   return data;
 }
 
+/**
+ * Copies text to clipboard reliably across both HTTPS/localhost (Clipboard API)
+ * and plain HTTP LAN / Tailscale origins (hidden textarea + execCommand fallback).
+ */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function formatDuration(sec: number): string {
   if (!sec || sec < 0) return '0s';
   const d = Math.floor(sec / 86400);
@@ -32,6 +66,18 @@ export function formatDuration(sec: number): string {
   if (h > 0) return `${h}h ${m}m`;
   if (m > 0) return `${m}m ${s}s`;
   return `${s}s`;
+}
+
+export function formatRelativeTime(iso?: string): string {
+  if (!iso) return '—';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 5) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -68,7 +114,7 @@ export function prettyJSON(raw: string): string {
 }
 
 export function statusTone(status: string): 'ok' | 'warn' | 'danger' | 'info' {
-  if (status === 'allowed' || status === 'approved' || status === 'online' || status === 'exited') {
+  if (status === 'allowed' || status === 'approved' || status === 'online' || status === 'exited' || status === 'ok') {
     return 'ok';
   }
   if (status === 'running') {
@@ -85,4 +131,3 @@ export function statusTone(status: string): 'ok' | 'warn' | 'danger' | 'info' {
   }
   return 'danger';
 }
-

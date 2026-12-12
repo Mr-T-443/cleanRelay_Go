@@ -117,10 +117,20 @@ export function MetricChart({
       className="rounded-xl border p-4"
       style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
     >
-      <div className="mb-2 flex items-baseline justify-between gap-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-          {title}
-        </h3>
+      <div className="mb-2.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+            {title}
+          </h3>
+          <div className="hidden items-center gap-2 sm:flex">
+            {seriesConfig.map((s) => (
+              <span key={s.label} className="inline-flex items-center gap-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                <span className="h-1.5 w-2.5 rounded-full" style={{ backgroundColor: s.stroke }} />
+                {s.label}
+              </span>
+            ))}
+          </div>
+        </div>
         {subtitle && (
           <span className="font-mono-code tabular-nums text-xs" style={{ color: 'var(--text-muted)' }}>
             {subtitle}

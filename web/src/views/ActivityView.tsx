@@ -1,12 +1,26 @@
 import { memo, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Copy, Folder, Loader2, Server, Trash2, WrapText } from 'lucide-react';
+import {
+  Activity,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Copy,
+  Folder,
+  Loader2,
+  Server,
+  Square,
+  Trash2,
+  WrapText,
+} from 'lucide-react';
 import { SyntaxCode } from '../components/SyntaxCode';
-import { apiRequest, formatBytes, formatCount, prettyJSON, statusTone } from '../lib/api';
+import { apiRequest, copyToClipboard, formatBytes, formatCount, prettyJSON, statusTone } from '../lib/api';
 import type { AuditEntry, DashboardState, ToolMetric, UsageMetrics } from '../types/api';
 
 interface ActivityViewProps {
   state: DashboardState;
   onNotify: (msg: string, tone?: 'info' | 'ok' | 'error') => void;
+  onRefresh?: () => void;
 }
 
 type FilterKind = 'all' | 'ok' | 'errors' | 'approval' | 'ssh' | 'cache';
@@ -348,7 +362,7 @@ const ActivityRow = memo(function ActivityRow({
   );
 });
 
-export function ActivityView({ state, onNotify }: ActivityViewProps) {
+export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) {
   const [perfExpanded, setPerfExpanded] = useState(false);
   const [filter, setFilter] = useState<FilterKind>('all');
   const [toolFilter, setToolFilter] = useState('all');
@@ -475,8 +489,28 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
     }
   }
 
-  function copyPayload(label: string, text: string) {
-    void navigator.clipboard.writeText(text).then(() => onNotify(`${label} copied`, 'ok'));
+  function expandAll() {
+    const visible = filtered.slice(0, 200);
+    setOpenIds(new Set(visible.map((e) => e.id)));
+  }
+
+  function collapseAll() {
+    setOpenIds(new Set());
+  }
+
+  async function cancelActiveExec(id?: string) {
+    try {
+      const res = await apiRequest<{ cancelled: number }>('/api/execs/cancel', id ? { id } : {});
+      onNotify(`Cancelled ${res.cancelled} active command(s)`, 'info');
+      onRefresh?.();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Cancel failed', 'error');
+    }
+  }
+
+  async function copyPayload(label: string, text: string) {
+    const ok = await copyToClipboard(text);
+    onNotify(ok ? `${label} copied` : 'Clipboard unavailable', ok ? 'ok' : 'error');
   }
 
   async function clearHistory() {
@@ -523,9 +557,58 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
 
   const totalInFmt = formatTokenCell(totals.inTok, totals.actIn, totals.estIn);
   const totalOutFmt = formatTokenCell(totals.outTok, totals.actOut, totals.estOut);
+  const activeExecs = state.active_execs ?? [];
+  const visibleEntries = filtered.slice(0, 200);
+  const allExpanded = visibleEntries.length > 0 && visibleEntries.every((e) => openIds.has(e.id));
 
   return (
     <div className="space-y-4">
+      {activeExecs.length > 0 && (
+        <section
+          className="rounded-xl border p-3.5"
+          style={{ backgroundColor: 'rgba(56,189,248,0.08)', borderColor: 'rgba(56,189,248,0.35)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-xs font-semibold text-sky-300">
+              <Activity className="h-4 w-4 animate-pulse" />
+              {activeExecs.length} In-Flight Command Execution(s)
+            </span>
+            <button
+              type="button"
+              onClick={() => void cancelActiveExec()}
+              className="flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-xs font-semibold text-red-300 hover:bg-red-500/25 cursor-pointer"
+            >
+              <Square className="h-3 w-3" /> Cancel All
+            </button>
+          </div>
+          <div className="mt-2 space-y-1.5">
+            {activeExecs.map((ex) => (
+              <div
+                key={ex.id}
+                className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 font-mono-code text-xs"
+                style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">{ex.target}</span>
+                  {ex.elevated && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                      SUDO
+                    </span>
+                  )}
+                  <span className="truncate">{ex.command}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void cancelActiveExec(ex.id)}
+                  className="shrink-0 rounded border border-red-500/40 px-2 py-0.5 text-[11px] text-red-300 hover:bg-red-500/20 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
       <section
         className="rounded-xl border"
         style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
@@ -603,14 +686,34 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void clearHistory()}
-            className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs hover:opacity-85 cursor-pointer"
-            style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-          >
-            <Trash2 className="h-3.5 w-3.5" /> Clear
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={visibleEntries.length === 0 || allExpanded}
+              onClick={expandAll}
+              className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <ChevronsUpDown className="h-3.5 w-3.5" /> Expand All
+            </button>
+            <button
+              type="button"
+              disabled={openIds.size === 0}
+              onClick={collapseAll}
+              className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <ChevronsDownUp className="h-3.5 w-3.5" /> Collapse All
+            </button>
+            <button
+              type="button"
+              onClick={() => void clearHistory()}
+              className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs hover:opacity-85 cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Clear
+            </button>
+          </div>
         </div>
 
         <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-6">
@@ -699,7 +802,7 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
               No matching MCP tool executions.
             </div>
           ) : (
-            filtered.slice(0, 200).map((summary) => (
+            visibleEntries.map((summary) => (
               <ActivityRow
                 key={summary.id}
                 summary={summary}
@@ -708,7 +811,7 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
                 isLoadingFull={loadingIds.has(summary.id)}
                 onToggle={toggleOpen}
                 onLoadFull={(id) => void loadFullEntry(id)}
-                onCopy={copyPayload}
+                onCopy={(label, text) => void copyPayload(label, text)}
               />
             ))
           )}
