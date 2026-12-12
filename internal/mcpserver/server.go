@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -96,26 +95,10 @@ type execInput struct {
 	Target          string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Cmd             string   `json:"cmd,omitempty" jsonschema:"Shell command to execute"`
 	Cmds            []string `json:"cmds,omitempty" jsonschema:"Batch execute multiple independent shell commands concurrently"`
-	Action          string   `json:"action,omitempty" jsonschema:"run (default) | start | send | read | wait | resize | signal | list | kill | kill_elevated"`
-	ID              string   `json:"id,omitempty" jsonschema:"Session ID for send/read/wait/resize/signal/kill"`
-	Name            string   `json:"name,omitempty" jsonschema:"Optional human-friendly label for action=start"`
-	Input           string   `json:"input,omitempty" jsonschema:"Stdin text for action=send"`
-	Keys            []string `json:"keys,omitempty" jsonschema:"Named key tokens for action=send (e.g. Enter, Ctrl+C, Up, Down, Tab, Esc)"`
-	Signal          string   `json:"signal,omitempty" jsonschema:"Signal name for action=signal (SIGINT, EOF, SIGTERM, SIGKILL, SIGHUP)"`
-	Cols            int      `json:"cols,omitempty" jsonschema:"Terminal columns for start/resize"`
-	Rows            int      `json:"rows,omitempty" jsonschema:"Terminal rows for start/resize"`
-	View            string   `json:"view,omitempty" jsonschema:"Terminal view for start/send/read/wait: screen | delta | tail | range | search"`
-	Since           uint64   `json:"since,omitempty" jsonschema:"Monotonic seq cursor from prior response for view=delta"`
-	Lines           int      `json:"lines,omitempty" jsonschema:"Line count for view=tail (default 40)"`
-	Start           int      `json:"start,omitempty" jsonschema:"1-based start line for view=range"`
-	End             int      `json:"end,omitempty" jsonschema:"1-based end line for view=range"`
-	Pattern         string   `json:"pattern,omitempty" jsonschema:"Regex or text query for view=search"`
-	IdleMs          int      `json:"idle_ms,omitempty" jsonschema:"Idle settle window in ms before returning (default 200)"`
-	WaitFor         string   `json:"wait_for,omitempty" jsonschema:"Optional regex to wait for in terminal output"`
-	Elevated        bool     `json:"elevated,omitempty" jsonschema:"Run with sudo (requires explicit allow_sudo opt-in)"`
+	Action          string   `json:"action,omitempty" jsonschema:"run (default) | list (in-flight commands) | cancel (stop by id, target, elevated, or all) | kill_elevated"`
+	ID              string   `json:"id,omitempty" jsonschema:"Active execution ID for action=cancel"`
+	Elevated        bool     `json:"elevated,omitempty" jsonschema:"Run with sudo (requires explicit allow_sudo opt-in) or filter action=cancel to elevated runs"`
 	TimeoutSec      int      `json:"timeout,omitempty" jsonschema:"Timeout seconds (default 120, max 600)"`
-	WaitMs          int      `json:"wait_ms,omitempty" jsonschema:"Max wait ms for start/send/wait (up to 30000)"`
-	PTY             *bool    `json:"pty,omitempty" jsonschema:"Use PTY for interactive session (default true)"`
 	Dir             string   `json:"dir,omitempty" jsonschema:"Working directory override"`
 	Host            string   `json:"host,omitempty" jsonschema:"Optional ad-hoc SSH target (user@host or host)"`
 	Profile         string   `json:"profile,omitempty" jsonschema:"Saved SSH profile name (alias for target)"`
@@ -158,17 +141,6 @@ const (
 	remoteCtxKey  ctxKey = "remote_meta"
 	sessCtxKey    ctxKey = "session_key"
 	inBatchCtxKey ctxKey = "in_batch_step"
-)
-
-type remoteMeta struct {
-	remote     string
-	transport  string
-	sessionKey string
-}
-
-var (
-	hdrKeyCFIP      = http.CanonicalHeaderKey("Cf-Connecting-Ip")
-	hdrKeyMCPSessID = http.CanonicalHeaderKey("Mcp-Session-Id")
 )
 
 func New(
@@ -289,28 +261,6 @@ func (s *Server) HandleLegacySSE(w http.ResponseWriter, r *http.Request) {
 	s.serveWithMeta(w, r, "legacy-sse", s.sseH)
 }
 
-func extractRemoteMeta(r *http.Request, transport string) remoteMeta {
-	var remote string
-	if v := r.Header[hdrKeyCFIP]; len(v) > 0 {
-		remote = v[0]
-	}
-	if remote == "" {
-		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
-			remote = host
-		} else {
-			remote = r.RemoteAddr
-		}
-	}
-	var skey string
-	if v := r.Header[hdrKeyMCPSessID]; len(v) > 0 {
-		skey = v[0]
-	}
-	if skey == "" {
-		skey = transport + ":" + remote
-	}
-	return remoteMeta{remote: remote, transport: transport, sessionKey: skey}
-}
-
 func (s *Server) serveWithMeta(w http.ResponseWriter, r *http.Request, transport string, h http.Handler) {
 	ctx := context.WithValue(r.Context(), remoteCtxKey, extractRemoteMeta(r, transport))
 	h.ServeHTTP(w, r.WithContext(ctx))
@@ -321,9 +271,9 @@ func (s *Server) telemetryMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 		t0 := time.Now()
 		meta, _ := ctx.Value(remoteCtxKey).(remoteMeta)
 		if meta.transport == "" {
-			meta = remoteMeta{remote: "stdio", transport: "stdio"}
+			meta = remoteMeta{remote: "stdio", transport: "stdio", ingress: "Stdio"}
 		}
-		sid := s.recordSessionMeta(req, meta)
+		sid := s.recordSessionMeta(method, req, meta)
 		if s.hub.Enabled(telemetry.LevelDebug) {
 			s.hub.LogCtx(telemetry.LevelDebug, "MCP", telemetry.LogContext{
 				SessionID:  sid,
@@ -349,7 +299,7 @@ func (s *Server) telemetryMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
-func (s *Server) recordSessionMeta(req mcp.Request, meta remoteMeta) string {
+func (s *Server) recordSessionMeta(method string, req mcp.Request, meta remoteMeta) string {
 	sess := req.GetSession()
 	if sess == nil {
 		return ""
@@ -371,7 +321,8 @@ func (s *Server) recordSessionMeta(req mcp.Request, meta remoteMeta) string {
 			name = ir.Params.ClientInfo.Name
 			ver = ir.Params.ClientInfo.Version
 		}
-		s.hub.RecordClient(sid, name, ver, proto, meta.transport, meta.remote)
+		caps := extractClientCapabilities(ir.Params.Capabilities)
+		s.hub.RecordClientMeta(sid, meta.toClientUpdate(name, ver, proto, method, "", caps))
 		if s.history != nil {
 			_ = s.history.UpsertSession(history.SessionRecord{
 				SessionID: sid, ClientName: name, ClientVersion: ver,
@@ -380,7 +331,7 @@ func (s *Server) recordSessionMeta(req mcp.Request, meta remoteMeta) string {
 		}
 		return sid
 	}
-	s.hub.RecordClient(sid, "", "", "", meta.transport, meta.remote)
+	s.hub.RecordClientMeta(sid, meta.toClientUpdate("", "", "", method, "", nil))
 	if firstSeen && s.history != nil {
 		_ = s.history.UpsertSession(history.SessionRecord{
 			SessionID: sid, Hostname: meta.remote, InitialCWD: s.store.ProjectRoot(),
@@ -432,14 +383,14 @@ func (s *Server) registerTools() {
 			return s.handleBatch(withToolRequest(ctx, req), in)
 		})
 
-	s.addToolMeta("exec", "Execute local/SSH shell command(s), persistent PTY sessions, resize/signal, and opt-in sudo.", "exec")
-	mcp.AddTool(s.sdk, &mcp.Tool{Name: "exec", Description: "Run shell command(s) (cmd or cmds[]), interactive PTY (start/send/read/resize/signal/kill), or SSH target/profile.", Annotations: ex},
+	s.addToolMeta("exec", "Execute local/SSH shell command(s), batch commands, opt-in sudo, and unified active command cancellation.", "exec")
+	mcp.AddTool(s.sdk, &mcp.Tool{Name: "exec", Description: "Run shell command(s) (cmd or cmds[]) on local or SSH target, or list/cancel active running commands.", Annotations: ex},
 		func(ctx context.Context, req *mcp.CallToolRequest, in execInput) (*mcp.CallToolResult, any, error) {
 			return s.handleExec(withToolRequest(ctx, req), in)
 		})
 
-	s.addToolMeta("history", "Search and read persistent SQLite WAL + FTS5 execution, terminal, and guidance history across sessions.", "read")
-	mcp.AddTool(s.sdk, &mcp.Tool{Name: "history", Description: "Query persistent tool, terminal, and guidance history (sessions, recent, search, read, terminals, terminal_read, inbox, stats).", Annotations: ro},
+	s.addToolMeta("history", "Search and read persistent append-only JSONL execution and guidance history across sessions.", "read")
+	mcp.AddTool(s.sdk, &mcp.Tool{Name: "history", Description: "Query persistent JSONL tool and guidance history (sessions, recent, search, read, inbox, stats).", Annotations: ro},
 		func(ctx context.Context, req *mcp.CallToolRequest, in historyInput) (*mcp.CallToolResult, any, error) {
 			return s.handleHistory(withToolRequest(ctx, req), in)
 		})
@@ -757,11 +708,6 @@ func (s *Server) injectHostContext(ctx context.Context, sessID, toolName, body s
 			out.WriteString(inbox.FormatForMCP(msgs))
 		}
 	}
-	if s.exec != nil && s.exec.HasNotices() {
-		if notices := s.exec.DrainNotices(); len(notices) > 0 {
-			out.WriteString(execx.FormatTerminalNotices(notices))
-		}
-	}
 	out.WriteString(body)
 	return out.String()
 }
@@ -980,7 +926,7 @@ func (s *Server) buildSafetyInput(name string, args any, mutating bool) safety.I
 		in.ResolvedPath = s.resolveForSafety(v.Path)
 		in.ResolvedDest = s.resolveForSafety(v.Dest)
 	case execInput:
-		in.Op, in.Cmd, in.TTYInput = v.Action, v.Cmd, v.Input
+		in.Op, in.Cmd = v.Action, v.Cmd
 	}
 	return in
 }

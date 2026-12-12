@@ -71,7 +71,10 @@ func (m *Manager) runRemoteRaw(ctx context.Context, client *ssh.Client, cmd stri
 		return "", -1, err
 	}
 	defer sess.Close()
-	return waitSSHCommand(ctx, sess, cmd, clampTimeout(timeoutSec))
+	timeout := m.clampCmdTimeout(timeoutSec)
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return waitSSHCommand(cctx, sess, cmd, timeout)
 }
 
 // RemoteRead reads a file, directory listing, tree, or metadata from an SSH target.

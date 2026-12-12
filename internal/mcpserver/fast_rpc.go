@@ -138,7 +138,7 @@ func fastHandleRead(s *Server, ctx context.Context, meta remoteMeta, args []byte
 	if json.Unmarshal(args, &in) != nil {
 		return nil, false, nil
 	}
-	s.recordFastToolSession(meta)
+	s.recordFastToolSession(meta, "read")
 	res, _, err := s.handleRead(ctx, in)
 	return res, true, err
 }
@@ -148,7 +148,7 @@ func fastHandleWrite(s *Server, ctx context.Context, meta remoteMeta, args []byt
 	if json.Unmarshal(args, &in) != nil {
 		return nil, false, nil
 	}
-	s.recordFastToolSession(meta)
+	s.recordFastToolSession(meta, "write")
 	res, _, err := s.handleWrite(ctx, in)
 	return res, true, err
 }
@@ -158,7 +158,7 @@ func fastHandleSearch(s *Server, ctx context.Context, meta remoteMeta, args []by
 	if json.Unmarshal(args, &in) != nil || in.Query == "" {
 		return nil, false, nil
 	}
-	s.recordFastToolSession(meta)
+	s.recordFastToolSession(meta, "search")
 	res, _, err := s.handleSearch(ctx, in)
 	return res, true, err
 }
@@ -168,7 +168,7 @@ func fastHandleManage(s *Server, ctx context.Context, meta remoteMeta, args []by
 	if json.Unmarshal(args, &in) != nil || in.Op == "" {
 		return nil, false, nil
 	}
-	s.recordFastToolSession(meta)
+	s.recordFastToolSession(meta, "manage")
 	res, _, err := s.handleManage(ctx, in)
 	return res, true, err
 }
@@ -178,7 +178,7 @@ func fastHandleExec(s *Server, ctx context.Context, meta remoteMeta, args []byte
 	if json.Unmarshal(args, &in) != nil {
 		return nil, false, nil
 	}
-	s.recordFastToolSession(meta)
+	s.recordFastToolSession(meta, "exec")
 	res, _, err := s.handleExec(ctx, in)
 	return res, true, err
 }
@@ -188,7 +188,7 @@ func fastHandleBatch(s *Server, ctx context.Context, meta remoteMeta, args []byt
 	if json.Unmarshal(args, &in) != nil || in.Steps == nil {
 		return nil, false, nil
 	}
-	s.recordFastToolSession(meta)
+	s.recordFastToolSession(meta, "batch")
 	res, _, err := s.handleBatch(ctx, in)
 	return res, true, err
 }
@@ -198,7 +198,7 @@ func fastHandleHistory(s *Server, ctx context.Context, meta remoteMeta, args []b
 	if json.Unmarshal(args, &in) != nil || in.Op == "" {
 		return nil, false, nil
 	}
-	s.recordFastToolSession(meta)
+	s.recordFastToolSession(meta, "history")
 	res, _, err := s.handleHistory(ctx, in)
 	return res, true, err
 }
@@ -268,13 +268,13 @@ func normalizeFastArgs(raw json.RawMessage) []byte {
 	return trimmed
 }
 
-func (s *Server) recordFastToolSession(meta remoteMeta) {
+func (s *Server) recordFastToolSession(meta remoteMeta, toolName string) {
 	sid := meta.sessionKey
 	if sid == "" {
 		sid = meta.transport + ":" + meta.remote
 	}
 	firstSeen := s.touchSessionTimestamp(sid, time.Now())
-	s.hub.RecordClient(sid, "", "", "", meta.transport, meta.remote)
+	s.hub.RecordClientMeta(sid, meta.toClientUpdate("", "", "", "tools/call", toolName, nil))
 	if firstSeen && s.history != nil {
 		_ = s.history.UpsertSession(history.SessionRecord{
 			SessionID: sid, Hostname: meta.remote, InitialCWD: s.store.ProjectRoot(),
@@ -284,8 +284,8 @@ func (s *Server) recordFastToolSession(meta remoteMeta) {
 		s.hub.LogCtx(telemetry.LevelDebug, "MCP", telemetry.LogContext{
 			SessionID:  sid,
 			ClientName: s.hub.ClientNameForSession(sid),
-			Fields:     map[string]string{"method": "tools/call", "transport": meta.transport, "remote": meta.remote},
-		}, "--> tools/call transport=%s remote=%s", meta.transport, meta.remote)
+			Fields:     map[string]string{"method": "tools/call", "tool": toolName, "transport": meta.transport, "remote": meta.remote},
+		}, "--> tools/call (%s) transport=%s remote=%s", toolName, meta.transport, meta.remote)
 	}
 }
 

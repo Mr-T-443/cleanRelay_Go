@@ -48,13 +48,29 @@ func (s *Server) handleHistorySearch(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	raw := strings.TrimSpace(q.Get("q"))
-	errOnly := strings.EqualFold(q.Get("errors_only"), "true") || q.Get("errors_only") == "1"
-	list, err := s.history.SearchFiltered(raw, q.Get("session_id"), q.Get("tool"), q.Get("target"), errOnly, parseQueryIntFromValues(q, "limit", 50))
+	errOnly := parseQueryBool(q, "errors_only")
+	useRegex := parseQueryBool(q, "regex")
+	caseSens := parseQueryBool(q, "case_sensitive")
+	list, err := s.history.SearchWithOptions(history.SearchOptions{
+		Query:         raw,
+		SessionID:     q.Get("session_id"),
+		ToolName:      q.Get("tool"),
+		Target:        q.Get("target"),
+		ErrorsOnly:    errOnly,
+		Regex:         useRegex,
+		CaseSensitive: caseSens,
+		Limit:         parseQueryIntFromValues(q, "limit", 50),
+	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": list, "query": raw})
+}
+
+func parseQueryBool(q url.Values, key string) bool {
+	v := strings.TrimSpace(q.Get(key))
+	return strings.EqualFold(v, "true") || v == "1"
 }
 
 func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
@@ -142,16 +158,29 @@ func (s *Server) handleResizeSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "resized"})
 }
 
-func (s *Server) handleLockSession(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRemoveSession(w http.ResponseWriter, r *http.Request) {
+	var body struct{ ID string `json:"id"` }
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if err := s.exec.RemoveSession(body.ID); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+func (s *Server) handleRenameSession(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID     string `json:"id"`
-		Locked bool   `json:"locked"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	snap, err := s.exec.SetHumanLock(body.ID, body.Locked)
+	snap, err := s.exec.SetSessionName(body.ID, body.Name)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
@@ -175,55 +204,43 @@ func (s *Server) handleRespawnSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"session": snap})
 }
 
-func (s *Server) handleSessionsHistory(w http.ResponseWriter, r *http.Request) {
-	if s.history == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"sessions": []history.TerminalSessionRecord{},
-			"hits":     []history.TerminalChunkHit{},
-		})
-		return
-	}
-	qv := r.URL.Query()
-	limit := parseQueryIntFromValues(qv, "limit", 50)
-	q := strings.TrimSpace(qv.Get("q"))
-	sessions, err := s.history.ListTerminalSessions(limit)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	hits := []history.TerminalChunkHit{}
-	if q != "" {
-		if found, sErr := s.history.SearchTerminalHistory(q, limit); sErr == nil {
-			hits = found
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"sessions": sessions,
-		"hits":     hits,
-	})
+func (s *Server) handleActiveExecs(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"active": s.exec.ListActiveExecs()})
 }
 
-func (s *Server) handleSessionTranscript(w http.ResponseWriter, r *http.Request) {
-	if s.history == nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "history disabled"})
+func (s *Server) handleCancelExec(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID           string `json:"id"`
+		Target       string `json:"target"`
+		ElevatedOnly bool   `json:"elevated_only"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing session id"})
+	if id := strings.TrimSpace(body.ID); id != "" {
+		if err := s.exec.CancelExec(id); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "cancelled", "cancelled": 1, "ids": []string{id}})
 		return
 	}
-	sess, chunks, err := s.history.ReadTerminalTranscript(id, parseQueryInt(r, "limit", 200))
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"session": sess, "chunks": chunks})
+	ids := s.exec.CancelExecs(execx.CancelFilter{
+		Target:       strings.TrimSpace(body.Target),
+		ElevatedOnly: body.ElevatedOnly,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "cancelled", "cancelled": len(ids), "ids": ids})
+}
+
+func (s *Server) handleRefreshClientDNS(w http.ResponseWriter, _ *http.Request) {
+	queued := s.hub.RefreshClientDNS()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "queued": queued, "clients": s.hub.ListClients()})
 }
 
 func (s *Server) handleKillElevated(w http.ResponseWriter, _ *http.Request) {
 	n := s.exec.KillElevated()
-	s.hub.Log(telemetry.LevelWarn, "SEC", "Kill-elevated stopped %d session(s)", n)
+	s.hub.Log(telemetry.LevelWarn, "SEC", "Kill-elevated stopped %d execution(s)", n)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "stopped": n})
 }
 

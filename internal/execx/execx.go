@@ -22,7 +22,6 @@ import (
 	"cleanrelay/internal/telemetry"
 
 	"github.com/aymanbagabas/go-pty"
-	"github.com/charmbracelet/x/vt"
 )
 
 // StripANSI removes ANSI/VT100 escape sequences in a single linear pass.
@@ -98,28 +97,12 @@ const (
 type ProfileLookup func(name string) (config.SSHProfile, bool)
 
 type ExecParams struct {
-	Cmd        string   `json:"cmd,omitempty"`
-	Action     string   `json:"action,omitempty"` // run (default) | start | send | read | wait | resize | signal | list | kill | kill_elevated
-	ID         string   `json:"id,omitempty"`
-	Name       string   `json:"name,omitempty"`
-	Input      string   `json:"input,omitempty"`
-	Keys       []string `json:"keys,omitempty"`
-	Signal     string   `json:"signal,omitempty"`
-	Cols       int      `json:"cols,omitempty"`
-	Rows       int      `json:"rows,omitempty"`
-	View       string   `json:"view,omitempty"`    // screen | delta | tail | range | search
-	Since      uint64   `json:"since,omitempty"`   // monotonic byte sequence cursor for view=delta
-	Lines      int      `json:"lines,omitempty"`   // line count for view=tail
-	Start      int      `json:"start,omitempty"`   // 1-based start line for view=range
-	End        int      `json:"end,omitempty"`     // 1-based end line for view=range
-	Pattern    string   `json:"pattern,omitempty"` // regex/text query for view=search
-	IdleMs     int      `json:"idle_ms,omitempty"` // settle idle window for smart wait
-	WaitFor    string   `json:"wait_for,omitempty"`
-	Elevated   bool     `json:"elevated,omitempty"`
-	TimeoutSec int      `json:"timeout,omitempty"`
-	WaitMs     int      `json:"wait_ms,omitempty"`
-	PTY        *bool    `json:"pty,omitempty"`
-	Dir        string   `json:"dir,omitempty"`
+	Cmd        string `json:"cmd,omitempty"`
+	Action     string `json:"action,omitempty"` // run (default) | list | cancel (aliases: kill, kill_elevated)
+	ID         string `json:"id,omitempty"`
+	Elevated   bool   `json:"elevated,omitempty"`
+	TimeoutSec int    `json:"timeout,omitempty"`
+	Dir        string `json:"dir,omitempty"`
 	// Unified target ("local" or SSH profile name) or optional ad-hoc SSH target parameters
 	Target            string `json:"target,omitempty"`
 	Profile           string `json:"profile,omitempty"`
@@ -135,27 +118,40 @@ type ExecParams struct {
 	InsecureHostKey   bool   `json:"insecure_host_key,omitempty"`
 }
 
+// ActiveExec describes an in-flight command execution (local, elevated, batch, or SSH).
+type ActiveExec struct {
+	ID        string    `json:"id"`
+	Target    string    `json:"target"`
+	Command   string    `json:"command"`
+	Dir       string    `json:"dir,omitempty"`
+	Elevated  bool      `json:"elevated,omitempty"`
+	Remote    bool      `json:"remote,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+}
+
+// CancelFilter selects which in-flight executions to cancel.
+type CancelFilter struct {
+	ID           string
+	Target       string
+	ElevatedOnly bool
+}
+
+// SessionSnapshot describes a human WebUI interactive terminal tab (local PTY or SSH PTY).
 type SessionSnapshot struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name,omitempty"`
-	Kind        string    `json:"kind"` // pty | pipe | ssh
-	Profile     string    `json:"profile,omitempty"`
-	Command     string    `json:"command"`
-	Host        string    `json:"host,omitempty"`
-	CWD         string    `json:"cwd,omitempty"`
-	Title       string    `json:"title,omitempty"`
-	Status      string    `json:"status"` // running | exited | stopped
-	ShellState  string    `json:"shell_state,omitempty"`
-	Owner       string    `json:"owner,omitempty"`
-	HumanLocked bool      `json:"human_locked,omitempty"`
-	AltScreen   bool      `json:"alt_screen,omitempty"`
-	Cols        int       `json:"cols,omitempty"`
-	Rows        int       `json:"rows,omitempty"`
-	Seq         uint64    `json:"seq"`
-	Elevated    bool      `json:"elevated,omitempty"`
-	ExitCode    *int      `json:"exit_code,omitempty"`
-	StartedAt   time.Time `json:"started_at"`
-	LastAIAt    string    `json:"last_ai_at,omitempty"`
+	ID        string    `json:"id"`
+	Name      string    `json:"name,omitempty"`
+	Kind      string    `json:"kind"` // pty | pipe | ssh
+	Profile   string    `json:"profile,omitempty"`
+	Command   string    `json:"command"`
+	Host      string    `json:"host,omitempty"`
+	CWD       string    `json:"cwd,omitempty"`
+	Status    string    `json:"status"` // running | exited | stopped
+	Cols      int       `json:"cols,omitempty"`
+	Rows      int       `json:"rows,omitempty"`
+	Seq       uint64    `json:"seq"`
+	Elevated  bool      `json:"elevated,omitempty"`
+	ExitCode  *int      `json:"exit_code,omitempty"`
+	StartedAt time.Time `json:"started_at"`
 }
 
 type ringBuffer struct {
@@ -241,43 +237,6 @@ func (r *ringBuffer) TotalBytes() uint64 {
 	return r.totalBytes.Load()
 }
 
-func (r *ringBuffer) ReadFromSeq(since uint64) (string, uint64, uint64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	total := r.totalBytes.Load()
-	var dropped uint64
-	start := 0
-	if since < r.baseOffset {
-		dropped = r.baseOffset - since
-	} else if since >= total {
-		return "", total, 0
-	} else {
-		start = int(since - r.baseOffset)
-	}
-	count := r.size - start
-	if count <= 0 {
-		return "", total, dropped
-	}
-	out := make([]byte, count)
-	r.copyRangeLocked(out, start, count)
-	return string(out), total, dropped
-}
-
-func (r *ringBuffer) ReadFrom(offset int) (string, int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if offset < 0 || offset > r.size {
-		offset = 0
-	}
-	count := r.size - offset
-	if count <= 0 {
-		return "", r.size
-	}
-	out := make([]byte, count)
-	r.copyRangeLocked(out, offset, count)
-	return string(out), r.size
-}
-
 func (r *ringBuffer) Tail(n int) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -302,58 +261,32 @@ func (r *ringBuffer) Snapshot() []byte {
 }
 
 type sessionEntry struct {
-	mu          sync.Mutex
-	id          string
-	name        string
-	kind        string
-	profile     string
-	command     string
-	host        string
-	cwd         string
-	title       string
-	status      string
-	shellState  string
-	owner       string
-	humanLocked bool
-	cols        int
-	rows        int
-	elevated    bool
-	exitCode    *int
-	lastCmdExit *int
-	startedAt   time.Time
-	lastAIAt    time.Time
-	readPos     int
-	log         ringBuffer
-	emuMu       sync.Mutex
-	emu         *vt.SafeEmulator
-	altScreen   atomic.Bool
-	activityCh  chan struct{}
-	persistBuf  []byte
-	lastPersist time.Time
-	onOutput    func(se *sessionEntry)
-	stdin       io.WriteCloser
-	resizer     func(cols, rows int) error
-	signaler    func(sig string) error
-	closer      func()
-	subs        map[uint64]chan []byte
-	subSeq      uint64
+	mu        sync.Mutex
+	id        string
+	name      string
+	kind      string
+	profile   string
+	command   string
+	host      string
+	cwd       string
+	status    string
+	cols      int
+	rows      int
+	elevated  bool
+	exitCode  *int
+	startedAt time.Time
+	log       ringBuffer
+	stdin     io.WriteCloser
+	resizer   func(cols, rows int) error
+	signaler  func(sig string) error
+	closer    func()
+	subs      map[uint64]chan []byte
+	subSeq    uint64
 }
 
 func (se *sessionEntry) Write(p []byte) (int, error) {
 	_, _ = se.log.Write(p)
-	se.writeEmulator(p)
 	se.mu.Lock()
-	if se.onOutput != nil {
-		if len(se.persistBuf)+len(p) <= 64*1024 {
-			se.persistBuf = append(se.persistBuf, p...)
-		} else if len(p) >= 64*1024 {
-			se.persistBuf = append(se.persistBuf[:0], p[len(p)-64*1024:]...)
-		} else {
-			keep := 64*1024 - len(p)
-			copy(se.persistBuf, se.persistBuf[len(se.persistBuf)-keep:])
-			se.persistBuf = append(se.persistBuf[:keep], p...)
-		}
-	}
 	for _, ch := range se.subs {
 		cp := slices.Clone(p)
 		select {
@@ -361,20 +294,22 @@ func (se *sessionEntry) Write(p []byte) (int, error) {
 		default:
 		}
 	}
-	cb := se.onOutput
 	se.mu.Unlock()
-	se.signalActivity()
-	if cb != nil {
-		cb(se)
-	}
 	return len(p), nil
+}
+
+type activeExecEntry struct {
+	meta   ActiveExec
+	cancel context.CancelFunc
 }
 
 type Manager struct {
 	mu             sync.RWMutex
 	sessions       map[string]*sessionEntry
+	activeExecs    map[string]*activeExecEntry
 	runPrefix      string
 	seq            atomic.Uint64
+	execSeq        atomic.Uint64
 	onChange       func()
 	hub            *telemetry.Hub
 	profileLookup  ProfileLookup
@@ -384,10 +319,6 @@ type Manager struct {
 	defaultTimeout int
 	maxTimeout     int
 	termCfg        config.TerminalConfig
-	termPersist    TerminalPersistence
-	noticeMu       sync.Mutex
-	notices        []TerminalNotice
-	noticeCount    atomic.Int64
 }
 
 // ConfigureLimits applies command timeout defaults from config.ini.
@@ -479,15 +410,20 @@ func NewManager(onChange func()) *Manager {
 		b[0], b[1] = byte(pid>>8), byte(pid)
 	}
 	return &Manager{
-		sessions:  make(map[string]*sessionEntry),
-		runPrefix: hex.EncodeToString(b[:]),
-		onChange:  onChange,
-		pool:      newSSHPool(),
+		sessions:    make(map[string]*sessionEntry),
+		activeExecs: make(map[string]*activeExecEntry),
+		runPrefix:   hex.EncodeToString(b[:]),
+		onChange:    onChange,
+		pool:        newSSHPool(),
 	}
 }
 
 func (m *Manager) nextSessionID(prefix string) string {
 	return fmt.Sprintf("%s-%s-%d", prefix, m.runPrefix, m.seq.Add(1))
+}
+
+func (m *Manager) nextExecID() string {
+	return fmt.Sprintf("run-%s-%d", m.runPrefix, m.execSeq.Add(1))
 }
 
 // ConfigureSSH injects telemetry, saved SSH profile lookup, and app-local known_hosts storage.
@@ -526,23 +462,62 @@ func (m *Manager) Execute(ctx context.Context, p ExecParams, defaultDir string) 
 	if action == "" {
 		action = "run"
 	}
-	if action == "run" || action == "start" {
-		resolved, err := m.resolveSSHParams(p)
-		if err != nil {
+	switch action {
+	case "run":
+		return m.executeRun(ctx, p, defaultDir)
+	case "list":
+		return formatActiveExecListJSON(m.ListActiveExecs()), nil
+	case "cancel", "kill":
+		return m.executeCancelAction(p, false)
+	case "kill_elevated":
+		return m.executeCancelAction(p, true)
+	default:
+		return "", fmt.Errorf("unknown exec action %q (use run, list, cancel, or kill_elevated)", action)
+	}
+}
+
+func (m *Manager) executeRun(ctx context.Context, p ExecParams, defaultDir string) (string, error) {
+	resolved, err := m.resolveSSHParams(p)
+	if err != nil {
+		return "", err
+	}
+	if resolved.Host != "" {
+		if resolved.Elevated {
+			var wrapErr error
+			resolved.Cmd, wrapErr = m.wrapElevatedCommand(resolved.Cmd, resolved.AllowSudo, resolved.Profile)
+			if wrapErr != nil {
+				return "", wrapErr
+			}
+		}
+		return m.runSSHPooled(ctx, resolved)
+	}
+	return m.runOnce(ctx, p, defaultDir)
+}
+
+func (m *Manager) executeCancelAction(p ExecParams, elevatedOnly bool) (string, error) {
+	if id := strings.TrimSpace(p.ID); id != "" {
+		if err := m.CancelExec(id); err != nil {
 			return "", err
 		}
-		if resolved.Host != "" {
-			if resolved.Elevated {
-				var wrapErr error
-				resolved.Cmd, wrapErr = m.wrapElevatedCommand(resolved.Cmd, resolved.AllowSudo, resolved.Profile)
-				if wrapErr != nil {
-					return "", wrapErr
-				}
-			}
-			return m.execSSH(ctx, action, resolved)
-		}
+		b, _ := json.Marshal(map[string]any{"ok": true, "cancelled": 1, "ids": []string{id}})
+		return string(b), nil
 	}
-	return m.executeLocal(ctx, action, p, defaultDir)
+	target := strings.TrimSpace(p.Profile)
+	if target == "" && IsRemoteTarget(p.Target) {
+		target = strings.TrimSpace(p.Target)
+	}
+	if target == "" {
+		target = strings.TrimSpace(p.Host)
+	}
+	ids := m.CancelExecs(CancelFilter{
+		Target:       target,
+		ElevatedOnly: elevatedOnly || p.Elevated,
+	})
+	if elevatedOnly {
+		_ = m.killElevatedTerminals()
+	}
+	b, _ := json.Marshal(map[string]any{"ok": true, "cancelled": len(ids), "stopped": len(ids), "ids": ids})
+	return string(b), nil
 }
 
 func (m *Manager) wrapElevatedCommand(cmd string, profileAllowed bool, target string) (string, error) {
@@ -612,54 +587,51 @@ func mergeExecProfile(p ExecParams, prof config.SSHProfile) ExecParams {
 	return out
 }
 
-func (m *Manager) executeLocal(ctx context.Context, action string, p ExecParams, defaultDir string) (string, error) {
-	switch action {
-	case "run":
-		return m.runOnce(ctx, p, defaultDir)
-	case "start":
-		_, defCols, defRows, _, _ := m.terminalDefaults()
-		cols, rows := clampTermSizeWithDefault(p.Cols, p.Rows, defCols, defRows)
-		return m.startLocalSession(ctx, p, defaultDir, cols, rows)
-	case "send":
-		return m.sendToSession(ctx, p)
-	case "read":
-		return m.readSession(p)
-	case "wait":
-		return m.waitSession(ctx, p)
-	case "list":
-		return formatSessionListJSON(m.List()), nil
-	default:
-		return m.executeLocalControl(action, p)
+func (m *Manager) runOnce(ctx context.Context, p ExecParams, defaultDir string) (string, error) {
+	if strings.TrimSpace(p.Cmd) == "" {
+		return "", errors.New("cmd is required")
 	}
-}
+	rawCmd := p.Cmd
+	if p.Elevated {
+		var err error
+		rawCmd, err = m.wrapElevatedCommand(rawCmd, false, "")
+		if err != nil {
+			return "", err
+		}
+	}
+	dir := defaultDir
+	if p.Dir != "" {
+		dir = p.Dir
+	}
+	timeout := m.clampCmdTimeout(p.TimeoutSec)
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-func (m *Manager) executeLocalControl(action string, p ExecParams) (string, error) {
-	switch action {
-	case "resize":
-		if err := m.ResizeFromAI(p.ID, p.Cols, p.Rows); err != nil {
-			return "", err
-		}
-		b, _ := json.Marshal(map[string]any{"ok": true, "id": p.ID, "cols": p.Cols, "rows": p.Rows})
-		return string(b), nil
-	case "signal":
-		if err := m.SignalFromAI(p.ID, p.Signal); err != nil {
-			return "", err
-		}
-		b, _ := json.Marshal(map[string]any{"ok": true, "id": p.ID, "signal": normalizeSignalName(p.Signal)})
-		return string(b), nil
-	case "kill":
-		if err := m.KillFromAI(p.ID); err != nil {
-			return "", err
-		}
-		b, _ := json.Marshal(map[string]any{"ok": true, "id": p.ID, "status": "stopped"})
-		return string(b), nil
-	case "kill_elevated":
-		n := m.KillElevated()
-		b, _ := json.Marshal(map[string]any{"ok": true, "stopped": n})
-		return string(b), nil
-	default:
-		return "", fmt.Errorf("unknown exec action %q (use run, start, send, read, wait, resize, signal, list, kill, kill_elevated)", action)
+	execID := m.registerActiveExec(ActiveExec{
+		Target: "local", Command: p.Cmd, Dir: dir, Elevated: p.Elevated, Remote: false,
+	}, cancel)
+	defer m.unregisterActiveExec(execID)
+
+	_, _, _, ringCap, _ := m.terminalDefaults()
+	cmd := shellCommand(cctx, rawCmd, dir)
+	out := ringBuffer{capBytes: ringCap}
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		return "", err
 	}
+	err := cmd.Wait()
+	code := extractExitCode(err)
+	txt := strings.TrimSpace(out.Tail(ringCap))
+	if cctx.Err() == context.DeadlineExceeded {
+		txt += fmt.Sprintf("\n[timed out after %s]", timeout)
+	} else if cctx.Err() == context.Canceled && ctx.Err() == nil {
+		return "", fmt.Errorf("command cancelled (%s): %w", execID, context.Canceled)
+	}
+	if txt == "" {
+		txt = "(no output)"
+	}
+	return fmt.Sprintf("Exit code: %d\n\n%s", code, txt), nil
 }
 
 // StartWebSession starts an interactive local PTY or SSH profile shell for the WebUI terminal.
@@ -667,29 +639,121 @@ func (m *Manager) StartWebSession(ctx context.Context, target, profileName, dir 
 	defShell, defCols, defRows, _, _ := m.terminalDefaults()
 	cols, rows = clampTermSizeWithDefault(cols, rows, defCols, defRows)
 	if strings.EqualFold(target, "ssh") || profileName != "" {
-		p, err := m.resolveSSHParams(ExecParams{Profile: profileName, Action: "start"})
+		p, err := m.resolveSSHParams(ExecParams{Profile: profileName})
 		if err != nil {
 			return SessionSnapshot{}, err
 		}
 		if p.Host == "" {
 			return SessionSnapshot{}, errors.New("SSH profile is required")
 		}
-		se, _, err := m.dialAndStartSSHShell(ctx, p, cols, rows, 0)
+		se, _, err := m.dialAndStartSSHShell(ctx, p, cols, rows)
 		if err != nil {
 			return SessionSnapshot{}, err
 		}
 		return se.snapshot(), nil
 	}
 	command := defaultInteractiveShell(defShell)
-	snap, _, err := m.startPTYSession(command, dir, 0, cols, rows)
+	snap, err := m.startPTYSession(command, dir, cols, rows)
 	if err == nil {
 		return snap, nil
 	}
-	snap, _, err = m.startPipeSession(command, dir, 0)
-	return snap, err
+	return m.startPipeSession(command, dir)
 }
 
-// SubscribeSession replays buffered output and opens a live output stream for a session.
+func (m *Manager) startPTYSession(command, dir string, cols, rows int) (SessionSnapshot, error) {
+	pt, err := pty.New()
+	if err != nil {
+		return SessionSnapshot{}, err
+	}
+	cols, rows = clampTermSize(cols, rows)
+	_ = pt.Resize(cols, rows)
+	shell, args := shellArgs(command)
+	cmd := pt.Command(shell, args...)
+	cmd.Dir = dir
+	cmd.Env = append(sanitizedEnv(), "TERM=xterm-256color")
+	if err := cmd.Start(); err != nil {
+		_ = pt.Close()
+		return SessionSnapshot{}, err
+	}
+
+	var closePtyOnce sync.Once
+	closePty := func() { closePtyOnce.Do(func() { _ = pt.Close() }) }
+
+	_, _, _, ringCap, _ := m.terminalDefaults()
+	se := &sessionEntry{
+		id:        m.nextSessionID("term"),
+		kind:      "pty",
+		command:   command,
+		cwd:       dir,
+		status:    "running",
+		cols:      cols,
+		rows:      rows,
+		startedAt: time.Now(),
+		log:       ringBuffer{capBytes: ringCap},
+		stdin:     pt,
+		resizer:   func(c, r int) error { return pt.Resize(c, r) },
+		signaler:  func(sig string) error { return sendOSProcessSignal(cmd.Process, sig) },
+		closer: func() {
+			closePty()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		},
+	}
+	m.registerSession(se)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = io.Copy(se, pt)
+	}()
+	go func() {
+		err := cmd.Wait()
+		select {
+		case <-readDone:
+		case <-time.After(150 * time.Millisecond):
+		}
+		closePty()
+		m.finishSession(se, extractExitCode(err))
+	}()
+	return se.snapshot(), nil
+}
+
+func (m *Manager) startPipeSession(command, dir string) (SessionSnapshot, error) {
+	cmd := shellCommand(context.Background(), command, dir)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return SessionSnapshot{}, err
+	}
+	_, _, _, ringCap, _ := m.terminalDefaults()
+	se := &sessionEntry{
+		id:        m.nextSessionID("term"),
+		kind:      "pipe",
+		command:   command,
+		cwd:       dir,
+		status:    "running",
+		startedAt: time.Now(),
+		log:       ringBuffer{capBytes: ringCap},
+		stdin:     stdin,
+		signaler:  func(sig string) error { return sendOSProcessSignal(cmd.Process, sig) },
+		closer: func() {
+			_ = stdin.Close()
+			killProcessTree(cmd)
+		},
+	}
+	cmd.Stdout = se
+	cmd.Stderr = se
+	if err := cmd.Start(); err != nil {
+		return SessionSnapshot{}, err
+	}
+	m.registerSession(se)
+	go func() {
+		err := cmd.Wait()
+		m.finishSession(se, extractExitCode(err))
+	}()
+	return se.snapshot(), nil
+}
+
+// SubscribeSession replays buffered output and opens a live output stream for a WebUI terminal tab.
 func (m *Manager) SubscribeSession(id string) ([]byte, <-chan []byte, func(), SessionSnapshot, error) {
 	se, err := m.lookup(id)
 	if err != nil {
@@ -716,7 +780,7 @@ func (m *Manager) SubscribeSession(id string) ([]byte, <-chan []byte, func(), Se
 	return replay, ch, unsub, se.snapshot(), nil
 }
 
-// WriteInput forwards raw terminal keystrokes into a running session without delay.
+// WriteInput forwards raw terminal keystrokes into a running WebUI session without delay.
 func (m *Manager) WriteInput(id, data string) error {
 	se, err := m.lookup(id)
 	if err != nil {
@@ -739,47 +803,10 @@ func (m *Manager) Resize(id string, cols, rows int) error {
 	se.mu.Lock()
 	se.cols, se.rows = c, r
 	se.mu.Unlock()
-	se.resizeEmulator(c, r)
 	if se.resizer == nil {
 		return nil
 	}
 	return se.resizer(c, r)
-}
-
-// ResizeFromAI enforces Human Lock before allowing AI-driven terminal resizes.
-func (m *Manager) ResizeFromAI(id string, cols, rows int) error {
-	se, err := m.lookup(id)
-	if err != nil {
-		return err
-	}
-	if err := se.assertAIAllowed(); err != nil {
-		return err
-	}
-	return m.Resize(id, cols, rows)
-}
-
-// SignalFromAI enforces Human Lock before allowing AI-driven signals.
-func (m *Manager) SignalFromAI(id, sig string) error {
-	se, err := m.lookup(id)
-	if err != nil {
-		return err
-	}
-	if err := se.assertAIAllowed(); err != nil {
-		return err
-	}
-	return m.Signal(id, sig)
-}
-
-// KillFromAI enforces Human Lock before allowing AI-driven session kills.
-func (m *Manager) KillFromAI(id string) error {
-	se, err := m.lookup(id)
-	if err != nil {
-		return err
-	}
-	if err := se.assertAIAllowed(); err != nil {
-		return err
-	}
-	return m.Kill(id)
 }
 
 // Signal delivers a POSIX signal or terminal control sequence (SIGINT, EOF, SIGTERM, SIGKILL, SIGHUP).
@@ -830,305 +857,7 @@ func signalControlByte(norm string) (string, bool) {
 	}
 }
 
-// KillElevated stops all currently running elevated sessions and returns the count stopped.
-func (m *Manager) KillElevated() int {
-	m.mu.RLock()
-	var ids []string
-	for _, s := range m.sessions {
-		s.mu.Lock()
-		if s.elevated && s.status == "running" {
-			ids = append(ids, s.id)
-		}
-		s.mu.Unlock()
-	}
-	m.mu.RUnlock()
-	for _, id := range ids {
-		_ = m.Kill(id)
-	}
-	return len(ids)
-}
-
-func (m *Manager) runOnce(ctx context.Context, p ExecParams, defaultDir string) (string, error) {
-	if strings.TrimSpace(p.Cmd) == "" {
-		return "", errors.New("cmd is required")
-	}
-	rawCmd := p.Cmd
-	if p.Elevated {
-		var err error
-		rawCmd, err = m.wrapElevatedCommand(rawCmd, false, "")
-		if err != nil {
-			return "", err
-		}
-	}
-	dir := defaultDir
-	if p.Dir != "" {
-		dir = p.Dir
-	}
-	timeout := m.clampCmdTimeout(p.TimeoutSec)
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	_, _, _, ringCap, _ := m.terminalDefaults()
-	cmd := shellCommand(cctx, rawCmd, dir)
-	out := ringBuffer{capBytes: ringCap}
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
-	err := cmd.Wait()
-	code := extractExitCode(err)
-	txt := strings.TrimSpace(out.Tail(ringCap))
-	if cctx.Err() == context.DeadlineExceeded {
-		txt += fmt.Sprintf("\n[timed out after %s]", timeout)
-	}
-	if txt == "" {
-		txt = "(no output)"
-	}
-	return fmt.Sprintf("Exit code: %d\n\n%s", code, txt), nil
-}
-
-func (m *Manager) startLocalSession(ctx context.Context, p ExecParams, defaultDir string, cols, rows int) (string, error) {
-	se, err := m.launchLocalSession(p, defaultDir, cols, rows)
-	if err != nil {
-		return "", err
-	}
-	se.mu.Lock()
-	se.name = strings.TrimSpace(p.Name)
-	se.owner = "ai"
-	se.mu.Unlock()
-	m.persistSessionMeta(se)
-	matched, timedOut, wErr := m.waitForSession(ctx, se, 0, p.WaitMs, p.IdleMs, p.WaitFor)
-	if wErr != nil {
-		return "", wErr
-	}
-	return m.renderSessionView(se, ReadViewOpts{View: p.View, Lines: p.Lines, Start: p.Start, End: p.End, Pattern: p.Pattern}, matched, timedOut), nil
-}
-
-func (m *Manager) launchLocalSession(p ExecParams, defaultDir string, cols, rows int) (*sessionEntry, error) {
-	command, dir, err := m.prepareSessionCmd(p, defaultDir)
-	if err != nil {
-		return nil, err
-	}
-	snap, err := m.spawnLocalProcess(command, dir, cols, rows, p.PTY == nil || *p.PTY, p.Elevated)
-	if err != nil {
-		return nil, err
-	}
-	return m.lookup(snap.ID)
-}
-
-func (m *Manager) prepareSessionCmd(p ExecParams, defaultDir string) (string, string, error) {
-	defShell, _, _, _, _ := m.terminalDefaults()
-	command := strings.TrimSpace(p.Cmd)
-	if command == "" {
-		command = defaultInteractiveShell(defShell)
-	}
-	if p.Elevated {
-		var err error
-		if command, err = m.wrapElevatedCommand(p.Cmd, false, ""); err != nil {
-			return "", "", err
-		}
-	}
-	dir := defaultDir
-	if p.Dir != "" {
-		dir = p.Dir
-	}
-	return command, dir, nil
-}
-
-func (m *Manager) spawnLocalProcess(command, dir string, cols, rows int, usePTY, elevated bool) (SessionSnapshot, error) {
-	if usePTY {
-		if snap, _, err := m.startPTYSessionElevated(command, dir, -1, cols, rows, elevated); err == nil {
-			return snap, nil
-		}
-	}
-	snap, _, err := m.startPipeSessionElevated(command, dir, -1, elevated)
-	return snap, err
-}
-
-func (m *Manager) startPTYSession(command, dir string, waitMs, cols, rows int) (SessionSnapshot, string, error) {
-	return m.startPTYSessionElevated(command, dir, waitMs, cols, rows, false)
-}
-
-func (m *Manager) startPTYSessionElevated(command, dir string, waitMs, cols, rows int, elevated bool) (SessionSnapshot, string, error) {
-	pt, err := pty.New()
-	if err != nil {
-		return SessionSnapshot{}, "", err
-	}
-	cols, rows = clampTermSize(cols, rows)
-	_ = pt.Resize(cols, rows)
-	shell, args := shellArgs(command)
-	cmd := pt.Command(shell, args...)
-	cmd.Dir = dir
-	cmd.Env = append(sanitizedEnv(), "TERM=xterm-256color")
-	if err := cmd.Start(); err != nil {
-		_ = pt.Close()
-		return SessionSnapshot{}, "", err
-	}
-
-	_, _, _, ringCap, _ := m.terminalDefaults()
-	id := m.nextSessionID("sess")
-	se := &sessionEntry{
-		id:          id,
-		kind:        "pty",
-		command:     command,
-		cwd:         dir,
-		status:      "running",
-		owner:       "shared",
-		elevated:    elevated,
-		startedAt:   time.Now(),
-		lastPersist: time.Now(),
-		log:         ringBuffer{capBytes: ringCap},
-		onOutput:    func(e *sessionEntry) { m.flushTranscriptChunk(e, false) },
-		stdin:       pt,
-		resizer:     func(c, r int) error { return pt.Resize(c, r) },
-		signaler:    func(sig string) error { return sendOSProcessSignal(cmd.Process, sig) },
-		closer: func() {
-			_ = pt.Close()
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		},
-	}
-	initTerminalEmulator(se, cols, rows)
-	m.registerSession(se)
-	m.persistSessionMeta(se)
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		_, _ = io.Copy(se, pt)
-	}()
-	go func() {
-		err := cmd.Wait()
-		select {
-		case <-readDone:
-		case <-time.After(150 * time.Millisecond):
-		}
-		_ = pt.Close()
-		m.finishSession(se, extractExitCode(err))
-	}()
-
-	if waitMs >= 0 {
-		time.Sleep(clampWait(waitMs))
-		out, _ := m.drainNew(se)
-		return se.snapshot(), out, nil
-	}
-	return se.snapshot(), "", nil
-}
-
-func (m *Manager) startPipeSession(command, dir string, waitMs int) (SessionSnapshot, string, error) {
-	return m.startPipeSessionElevated(command, dir, waitMs, false)
-}
-
-func (m *Manager) startPipeSessionElevated(command, dir string, waitMs int, elevated bool) (SessionSnapshot, string, error) {
-	cmd := shellCommand(context.Background(), command, dir)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return SessionSnapshot{}, "", err
-	}
-	_, _, _, ringCap, _ := m.terminalDefaults()
-	id := m.nextSessionID("sess")
-	se := &sessionEntry{
-		id:          id,
-		kind:        "pipe",
-		command:     command,
-		cwd:         dir,
-		status:      "running",
-		owner:       "shared",
-		elevated:    elevated,
-		startedAt:   time.Now(),
-		lastPersist: time.Now(),
-		log:         ringBuffer{capBytes: ringCap},
-		activityCh:  make(chan struct{}, 1),
-		onOutput:    func(e *sessionEntry) { m.flushTranscriptChunk(e, false) },
-		stdin:       stdin,
-		signaler:    func(sig string) error { return sendOSProcessSignal(cmd.Process, sig) },
-		closer: func() {
-			_ = stdin.Close()
-			killProcessTree(cmd)
-		},
-	}
-	cmd.Stdout = se
-	cmd.Stderr = se
-	if err := cmd.Start(); err != nil {
-		return SessionSnapshot{}, "", err
-	}
-	m.registerSession(se)
-	m.persistSessionMeta(se)
-	go func() {
-		err := cmd.Wait()
-		m.finishSession(se, extractExitCode(err))
-	}()
-	if waitMs >= 0 {
-		time.Sleep(clampWait(waitMs))
-		out, _ := m.drainNew(se)
-		return se.snapshot(), out, nil
-	}
-	return se.snapshot(), "", nil
-}
-
-func (m *Manager) sendToSession(ctx context.Context, p ExecParams) (string, error) {
-	se, err := m.lookup(p.ID)
-	if err != nil {
-		return "", err
-	}
-	if err := se.assertAIAllowed(); err != nil {
-		return "", err
-	}
-	beforeSeq := se.log.TotalBytes()
-	payload := p.Input + EncodeKeys(p.Keys)
-	if payload != "" {
-		if err := writeToSessionRaw(se, payload); err != nil {
-			return "", err
-		}
-	}
-	matched, timedOut, err := m.waitForSession(ctx, se, beforeSeq, p.WaitMs, p.IdleMs, p.WaitFor)
-	if err != nil {
-		return "", err
-	}
-	view := p.View
-	since := p.Since
-	if view == "" && since == 0 && !se.snapshot().AltScreen {
-		view = "delta"
-		since = beforeSeq
-	}
-	return m.renderSessionView(se, ReadViewOpts{
-		View: view, Since: since, Lines: p.Lines, Start: p.Start, End: p.End, Pattern: p.Pattern,
-	}, matched, timedOut), nil
-}
-
-func (m *Manager) readSession(p ExecParams) (string, error) {
-	se, err := m.lookup(p.ID)
-	if err != nil {
-		return "", err
-	}
-	return m.renderSessionView(se, ReadViewOpts{
-		View: p.View, Since: p.Since, Lines: p.Lines, Start: p.Start, End: p.End, Pattern: p.Pattern,
-	}, false, false), nil
-}
-
-func (m *Manager) waitSession(ctx context.Context, p ExecParams) (string, error) {
-	se, err := m.lookup(p.ID)
-	if err != nil {
-		return "", err
-	}
-	since := p.Since
-	if since == 0 {
-		since = se.log.TotalBytes()
-	}
-	matched, timedOut, err := m.waitForSession(ctx, se, since, p.WaitMs, p.IdleMs, p.WaitFor)
-	if err != nil {
-		return "", err
-	}
-	view := p.View
-	if view == "" && !se.snapshot().AltScreen {
-		view = "delta"
-	}
-	return m.renderSessionView(se, ReadViewOpts{
-		View: view, Since: since, Lines: p.Lines, Start: p.Start, End: p.End, Pattern: p.Pattern,
-	}, matched, timedOut), nil
-}
-
+// Kill stops a WebUI terminal session cleanly.
 func (m *Manager) Kill(id string) error {
 	se, err := m.lookup(id)
 	if err != nil {
@@ -1137,13 +866,25 @@ func (m *Manager) Kill(id string) error {
 	if se.closer != nil {
 		se.closer()
 	}
-	se.closeEmulator()
 	se.mu.Lock()
 	se.status = "stopped"
 	se.mu.Unlock()
-	se.signalActivity()
-	m.flushTranscriptChunk(se, true)
-	m.persistSessionMeta(se)
+	m.notify()
+	return nil
+}
+
+// RemoveSession deletes an exited/stopped WebUI terminal tab from memory (killing it first if still running).
+func (m *Manager) RemoveSession(id string) error {
+	se, err := m.lookup(id)
+	if err != nil {
+		return err
+	}
+	if se.closer != nil {
+		se.closer()
+	}
+	m.mu.Lock()
+	delete(m.sessions, id)
+	m.mu.Unlock()
 	m.notify()
 	return nil
 }
@@ -1156,6 +897,7 @@ func (m *Manager) EvictSSHProfile(name string) {
 }
 
 func (m *Manager) StopAll() {
+	_ = m.CancelExecs(CancelFilter{})
 	m.mu.RLock()
 	list := make([]*sessionEntry, 0, len(m.sessions))
 	for _, s := range m.sessions {
@@ -1166,21 +908,18 @@ func (m *Manager) StopAll() {
 		if s.closer != nil {
 			s.closer()
 		}
-		s.closeEmulator()
 		s.mu.Lock()
 		if s.status == "running" {
 			s.status = "stopped"
 		}
 		s.mu.Unlock()
-		m.flushTranscriptChunk(s, true)
-		m.persistSessionMeta(s)
 	}
 	if m.pool != nil {
 		m.pool.closeAll()
 	}
 }
 
-// Count returns the number of tracked interactive sessions without cloning or sorting.
+// Count returns the number of tracked WebUI terminal sessions without cloning or sorting.
 func (m *Manager) Count() int {
 	m.mu.RLock()
 	n := len(m.sessions)
@@ -1225,38 +964,17 @@ func (m *Manager) evictStoppedSessionsLocked(maxTerms int) {
 		if oldestID == "" {
 			return
 		}
-		if evicted, ok := m.sessions[oldestID]; ok {
-			evicted.closeEmulator()
-		}
 		delete(m.sessions, oldestID)
 	}
 }
 
 func (m *Manager) finishSession(se *sessionEntry, code int) {
-	se.closeEmulator()
 	se.mu.Lock()
-	wasRunning := se.status == "running"
-	if wasRunning {
+	if se.status == "running" {
 		se.status = "exited"
 	}
 	se.exitCode = &code
-	id, name, kind, prof, status := se.id, se.name, se.kind, se.profile, se.status
 	se.mu.Unlock()
-	se.signalActivity()
-	m.flushTranscriptChunk(se, true)
-	m.persistSessionMeta(se)
-	if wasRunning {
-		m.pushNotice(TerminalNotice{
-			SessionID: id,
-			Name:      name,
-			Kind:      kind,
-			Profile:   prof,
-			Status:    status,
-			ExitCode:  code,
-			Seq:       se.log.TotalBytes(),
-			At:        time.Now().Format("15:04:05"),
-		})
-	}
 	m.notify()
 }
 
@@ -1270,50 +988,24 @@ func (m *Manager) lookup(id string) (*sessionEntry, error) {
 	return se, nil
 }
 
-func (m *Manager) drainNew(se *sessionEntry) (string, string) {
-	se.mu.Lock()
-	pos := se.readPos
-	status := se.status
-	se.mu.Unlock()
-	txt, nextPos := se.log.ReadFrom(pos)
-	se.mu.Lock()
-	se.readPos = nextPos
-	se.mu.Unlock()
-	if strings.TrimSpace(txt) == "" {
-		return "(no new output)", status
-	}
-	return txt, status
-}
-
 func (se *sessionEntry) snapshot() SessionSnapshot {
 	se.mu.Lock()
 	defer se.mu.Unlock()
-	alt := se.altScreen.Load()
-	lastAI := ""
-	if !se.lastAIAt.IsZero() {
-		lastAI = se.lastAIAt.Format("15:04:05")
-	}
 	return SessionSnapshot{
-		ID:          se.id,
-		Name:        se.name,
-		Kind:        se.kind,
-		Profile:     se.profile,
-		Command:     se.command,
-		Host:        se.host,
-		CWD:         se.cwd,
-		Title:       se.title,
-		Status:      se.status,
-		ShellState:  se.shellState,
-		Owner:       se.owner,
-		HumanLocked: se.humanLocked,
-		AltScreen:   alt,
-		Cols:        se.cols,
-		Rows:        se.rows,
-		Seq:         se.log.TotalBytes(),
-		Elevated:    se.elevated,
-		ExitCode:    se.exitCode,
-		StartedAt:   se.startedAt,
-		LastAIAt:    lastAI,
+		ID:        se.id,
+		Name:      se.name,
+		Kind:      se.kind,
+		Profile:   se.profile,
+		Command:   se.command,
+		Host:      se.host,
+		CWD:       se.cwd,
+		Status:    se.status,
+		Cols:      se.cols,
+		Rows:      se.rows,
+		Seq:       se.log.TotalBytes(),
+		Elevated:  se.elevated,
+		ExitCode:  se.exitCode,
+		StartedAt: se.startedAt,
 	}
 }
 
@@ -1336,6 +1028,9 @@ func defaultInteractiveShell(configured string) string {
 	}
 	if runtime.GOOS == "windows" {
 		return "cmd.exe"
+	}
+	if sh := strings.TrimSpace(os.Getenv("SHELL")); sh != "" {
+		return sh
 	}
 	return "/bin/sh"
 }
@@ -1389,26 +1084,6 @@ func extractExitCode(err error) int {
 	return -1
 }
 
-func clampTimeout(sec int) time.Duration {
-	if sec <= 0 {
-		sec = defaultTimeoutSec
-	}
-	if sec > maxTimeoutSec {
-		sec = maxTimeoutSec
-	}
-	return time.Duration(sec) * time.Second
-}
-
-func clampWait(ms int) time.Duration {
-	if ms <= 0 {
-		return 250 * time.Millisecond
-	}
-	if ms > 10_000 {
-		return 10 * time.Second
-	}
-	return time.Duration(ms) * time.Millisecond
-}
-
 func clampTermSize(cols, rows int) (int, int) {
 	return clampTermSizeWithDefault(cols, rows, defaultTermCols, defaultTermRows)
 }
@@ -1421,17 +1096,4 @@ func clampTermSizeWithDefault(cols, rows, defCols, defRows int) (int, int) {
 		rows = defRows
 	}
 	return cols, rows
-}
-
-func formatSessionListJSON(list []SessionSnapshot) string {
-	type listResp struct {
-		OK       bool              `json:"ok"`
-		Count    int               `json:"count"`
-		Sessions []SessionSnapshot `json:"sessions"`
-	}
-	if list == nil {
-		list = []SessionSnapshot{}
-	}
-	b, _ := json.Marshal(listResp{OK: true, Count: len(list), Sessions: list})
-	return string(b)
 }

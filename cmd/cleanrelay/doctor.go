@@ -56,50 +56,17 @@ func (a historyInboxAdapter) LoadMessages(limit int) []inbox.Message {
 	return out
 }
 
-type historyTerminalAdapter struct {
-	hist *history.Store
-}
-
-func (a historyTerminalAdapter) SaveTerminalSession(s execx.SessionSnapshot) {
-	_ = a.hist.UpsertTerminalSession(history.TerminalSessionRecord{
-		ID: s.ID, Name: s.Name, Kind: s.Kind, Profile: s.Profile, Host: s.Host,
-		Command: s.Command, CWD: s.CWD, Status: s.Status, ExitCode: s.ExitCode,
-		Cols: s.Cols, Rows: s.Rows,
-		StartedAt: s.StartedAt.UTC().Format(time.RFC3339),
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
-	})
-}
-
-func (a historyTerminalAdapter) SaveTerminalChunk(sessionID, tsUTC, text string) {
-	_ = a.hist.AppendTerminalChunk(sessionID, tsUTC, text)
-}
-
-func (a historyTerminalAdapter) LoadTerminalSession(id string) (execx.SessionSnapshot, bool) {
-	rec, ok, err := a.hist.GetTerminalSession(id)
-	if err != nil || !ok {
-		return execx.SessionSnapshot{}, false
-	}
-	started, _ := time.Parse(time.RFC3339, rec.StartedAt)
-	return execx.SessionSnapshot{
-		ID: rec.ID, Name: rec.Name, Kind: rec.Kind, Profile: rec.Profile,
-		Host: rec.Host, Command: rec.Command, CWD: rec.CWD, Status: rec.Status,
-		ExitCode: rec.ExitCode, Cols: rec.Cols, Rows: rec.Rows, StartedAt: started,
-	}, true
-}
-
-func initExecManager(store *config.Store, hub *telemetry.Hub, histStore *history.Store) *execx.Manager {
+func initExecManager(store *config.Store, hub *telemetry.Hub) *execx.Manager {
 	st := store.Get()
 	var execMgr *execx.Manager
 	execMgr = execx.NewManager(func() {
 		if hub.HasSubscribers() && execMgr != nil {
 			hub.Broadcast(telemetry.Event{Type: "execs_changed", Data: execMgr.List()})
+			hub.Broadcast(telemetry.Event{Type: "active_execs_changed", Data: execMgr.ListActiveExecs()})
 		}
 	})
 	execMgr.ConfigureLimits(st.DefaultCmdTimeoutSec, st.MaxCmdTimeoutSec)
 	execMgr.ConfigureTerminal(st.Terminal)
-	if histStore != nil && st.Terminal.RecordTranscripts {
-		execMgr.ConfigurePersistence(historyTerminalAdapter{hist: histStore})
-	}
 	execMgr.ConfigureSSH(hub, filepath.Join(store.HomeDir(), "known_hosts"), store.LookupSSHProfile)
 	execMgr.ConfigureSudo(func() (bool, string) {
 		cur := store.Get()
@@ -148,13 +115,13 @@ func doctorCheckHistory(homeDir string, cfg config.HistoryConfig) int {
 		return 1
 	}
 	if hs == nil {
-		fmt.Println("[INFO] History DB: SQLite driver unavailable on this platform")
+		fmt.Println("[INFO] History: disabled")
 		return 0
 	}
 	stats := hs.Stats()
 	_ = hs.Close()
-	fmt.Printf("[OK]   History DB: %s (%d entries, %d sessions, %d KB)\n",
-		stats.DBPath, stats.TotalEntries, stats.TotalSessions, stats.DBBytes/1024)
+	fmt.Printf("[OK]   History JSONL: %s (%d entries, %d sessions, %d segment(s), %d KB)\n",
+		stats.DBPath, stats.TotalEntries, stats.TotalSessions, stats.SegmentFiles, stats.DBBytes/1024)
 	return 0
 }
 

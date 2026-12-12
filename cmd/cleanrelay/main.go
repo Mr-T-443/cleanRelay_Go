@@ -263,7 +263,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	})
 
 	gateMgr := gate.NewManager(hub)
-	execMgr := initExecManager(store, hub, histStore)
+	execMgr := initExecManager(store, hub)
 	tunMgr := tunnel.NewManager(store.HomeDir(), port, st.CFToken, st.CFBin, func(ts tunnel.State) {
 		if ts.PublicURL != "" {
 			if !f.quiet && !f.stdio {
@@ -347,7 +347,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 func openHistoryStore(homeDir string, cfg config.HistoryConfig, scrub func(string) string, hub *telemetry.Hub, liveInbox *inbox.Queue) *history.Store {
 	hs, err := history.Open(homeDir, cfg, scrub)
 	if err != nil {
-		hub.Log(telemetry.LevelWarn, "HIST", "history db unavailable: %v", err)
+		hub.Log(telemetry.LevelWarn, "HIST", "history store unavailable: %v", err)
 		return nil
 	}
 	if hs == nil {
@@ -356,9 +356,6 @@ func openHistoryStore(homeDir string, cfg config.HistoryConfig, scrub func(strin
 	hs.SetErrorCallback(func(op string, hErr error) {
 		hub.Log(telemetry.LevelWarn, "HIST", "history %s failed: %v", op, hErr)
 	})
-	if n, rErr := hs.ReconcileStaleRunningSessions(); rErr == nil && n > 0 {
-		hub.Log(telemetry.LevelInfo, "HIST", "reconciled %d stale terminal session(s) from prior run", n)
-	}
 	liveInbox.AttachPersistence(historyInboxAdapter{hist: hs})
 	return hs
 }

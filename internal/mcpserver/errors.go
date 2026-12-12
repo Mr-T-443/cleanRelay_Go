@@ -98,7 +98,7 @@ func classifyError(tool, target string, err error) ToolError {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return ToolError{
 			Code: ErrCmdTimeout, Retryable: true, Tool: tool, Target: target,
-			Message: err.Error(), Hint: "Increase timeout or start a persistent terminal session via exec(action='start').",
+			Message: err.Error(), Hint: "Increase timeout (up to 600s) or split long work into smaller commands.",
 		}
 	}
 	if errors.Is(err, context.Canceled) {
@@ -169,8 +169,8 @@ type msgErrorRule struct {
 
 var runtimeArgRules = []msgErrorRule{
 	{ErrApprovalTimeout, true, "Retry and confirm in the WebUI Approvals tab.", []string{"approval timed out"}},
-	{ErrCmdTimeout, true, "Increase timeout or use exec(action='start') for long-running work.", []string{"timed out"}},
-	{ErrNotFound, false, "Check target path or session ID.", []string{"no such file", "not found"}},
+	{ErrCmdTimeout, true, "Increase timeout or cancel stuck commands via exec(action='cancel').", []string{"timed out"}},
+	{ErrNotFound, false, "Check target path or execution ID.", []string{"no such file", "not found"}},
 	{ErrInvalidArgs, false, "Check tool parameter names and required fields.", []string{"is required", "unknown op", "unknown exec action", "pass 'content'"}},
 }
 

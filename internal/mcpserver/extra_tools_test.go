@@ -93,29 +93,26 @@ func TestHistoryCapturesBlockedCallsRedactsAdHocPasswordAndQueriesAllTables(t *t
 		t.Fatalf("ad-hoc SSH password leaked into history arguments_json: %s", errHistText)
 	}
 
-	// 3. Terminal & Inbox history ops via MCP history tool
-	assertTerminalAndInboxHistoryOps(t, srv, hist, ctx)
+	// 3. JSONL stats, regex search & inbox history ops via MCP history tool
+	assertJSONLAndInboxHistoryOps(t, srv, hist, ctx)
 }
 
-func assertTerminalAndInboxHistoryOps(t *testing.T, srv *Server, hist *history.Store, ctx context.Context) {
+func assertJSONLAndInboxHistoryOps(t *testing.T, srv *Server, hist *history.Store, ctx context.Context) {
 	t.Helper()
-	_ = hist.UpsertTerminalSession(history.TerminalSessionRecord{
-		ID: "sess-ab12-1", Name: "build", Kind: "pty", Command: "make", Status: "exited",
-		Cols: 80, Rows: 24, StartedAt: "2026-12-11T10:00:00Z", UpdatedAt: "2026-12-11T10:01:00Z",
-	})
-	_ = hist.AppendTerminalChunk("sess-ab12-1", "2026-12-11T10:00:10Z", "compile complete unique_marker_42\n")
 	_ = hist.UpsertInboxMessage(history.InboxRecord{
 		ID: "msg-1", Text: "check memory usage", Category: "instruction", Priority: "high",
 		Status: "acknowledged", CreatedAt: "2026-12-11T10:00:00Z", AckNote: "verified",
 	})
 
-	termList := mustToolText(t, mustHistoryCall(t, srv, ctx, historyInput{Op: "terminals", Query: "unique_marker_42"}), nil)
-	if !strings.Contains(termList, "sess-ab12-1") {
-		t.Fatalf("expected terminal FTS hit, got: %s", termList)
+	searchText := mustToolText(t, mustHistoryCall(t, srv, ctx, historyInput{
+		Op: "search", Query: `blocked_readonly|ERR_READONLY`, Regex: true, ErrorsOnly: true,
+	}), nil)
+	if !strings.Contains(searchText, "ERR_READONLY_MODE") {
+		t.Fatalf("expected regex search hit on blocked_readonly, got: %s", searchText)
 	}
-	termRead := mustToolText(t, mustHistoryCall(t, srv, ctx, historyInput{Op: "terminal_read", TerminalID: "sess-ab12-1"}), nil)
-	if !strings.Contains(termRead, "unique_marker_42") {
-		t.Fatalf("expected terminal transcript chunk, got: %s", termRead)
+	statsText := mustToolText(t, mustHistoryCall(t, srv, ctx, historyInput{Op: "stats"}), nil)
+	if !strings.Contains(statsText, `"storage_format":"jsonl"`) || !strings.Contains(statsText, `"segments"`) {
+		t.Fatalf("expected jsonl stats with segments, got: %s", statsText)
 	}
 	inboxList := mustToolText(t, mustHistoryCall(t, srv, ctx, historyInput{Op: "inbox", Status: "acknowledged"}), nil)
 	if !strings.Contains(inboxList, "check memory usage") || !strings.Contains(inboxList, "verified") {

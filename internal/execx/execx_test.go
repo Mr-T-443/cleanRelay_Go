@@ -2,7 +2,9 @@ package execx
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -10,7 +12,7 @@ import (
 	"cleanrelay/internal/config"
 )
 
-func TestRunOnceAndInteractiveSession(t *testing.T) {
+func TestRunOnceAndUnifiedCancel(t *testing.T) {
 	m := NewManager(nil)
 	defer m.StopAll()
 	dir := t.TempDir()
@@ -19,29 +21,53 @@ func TestRunOnceAndInteractiveSession(t *testing.T) {
 	if err != nil || !strings.Contains(out, "hello-exec") || !strings.Contains(out, "Exit code: 0") {
 		t.Fatalf("RunOnce got %q err=%v", out, err)
 	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	assertCancelRunningCommand(t, m, dir)
+}
 
-	// Persistent session (PTY or pipe fallback) preserves cwd/env across send calls
-	startOut, err := m.Execute(context.Background(), ExecParams{Action: "start", WaitMs: 200}, dir)
-	if err != nil {
-		t.Fatalf("Start session failed: %v", err)
+func assertCancelRunningCommand(t *testing.T, m *Manager, dir string) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := m.Execute(context.Background(), ExecParams{Cmd: "sleep 30", TimeoutSec: 60}, dir)
+		done <- runErr
+	}()
+	activeID := waitForActiveExecID(t, m, dir)
+	cancelOut, err := m.Execute(context.Background(), ExecParams{Action: "cancel", ID: activeID}, dir)
+	if err != nil || !strings.Contains(cancelOut, activeID) {
+		t.Fatalf("cancel failed: out=%q err=%v", cancelOut, err)
 	}
-	list := m.List()
-	if len(list) != 1 {
-		t.Fatalf("expected 1 session, got %d", len(list))
+	select {
+	case runErr := <-done:
+		if runErr == nil {
+			t.Fatal("expected error from cancelled command")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled command did not exit promptly")
 	}
-	sid := list[0].ID
-	_ = startOut
+}
 
-	sendOut, err := m.Execute(context.Background(), ExecParams{
-		Action: "send", ID: sid, Input: "export W2P_VAR=ok42 && echo $W2P_VAR\n", WaitMs: 250,
-	}, dir)
-	if err != nil || !strings.Contains(sendOut, "ok42") {
-		t.Fatalf("Send session got %q err=%v", sendOut, err)
+func waitForActiveExecID(t *testing.T, m *Manager, dir string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		listRaw, lErr := m.Execute(context.Background(), ExecParams{Action: "list"}, dir)
+		if lErr != nil {
+			t.Fatalf("list failed: %v", lErr)
+		}
+		var parsed struct {
+			Count  int          `json:"count"`
+			Active []ActiveExec `json:"active"`
+		}
+		if json.Unmarshal([]byte(listRaw), &parsed) == nil && parsed.Count == 1 {
+			return parsed.Active[0].ID
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-
-	if _, err := m.Execute(context.Background(), ExecParams{Action: "kill", ID: sid}, dir); err != nil {
-		t.Fatalf("Kill failed: %v", err)
-	}
+	t.Fatal("expected running command in action=list")
+	return ""
 }
 
 func TestWrapRemoteCommandAndSessionEviction(t *testing.T) {

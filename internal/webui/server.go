@@ -324,13 +324,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/approvals/rules/clear", s.handleClearApprovalRules)
 	mux.HandleFunc("POST /api/sessions/start", s.handleStartSession)
 	mux.HandleFunc("POST /api/sessions/kill", s.handleKillSession)
+	mux.HandleFunc("POST /api/sessions/remove", s.handleRemoveSession)
+	mux.HandleFunc("POST /api/sessions/rename", s.handleRenameSession)
 	mux.HandleFunc("POST /api/sessions/signal", s.handleSignalSession)
 	mux.HandleFunc("POST /api/sessions/resize", s.handleResizeSession)
-	mux.HandleFunc("POST /api/sessions/lock", s.handleLockSession)
 	mux.HandleFunc("POST /api/sessions/respawn", s.handleRespawnSession)
-	mux.HandleFunc("GET /api/sessions/history", s.handleSessionsHistory)
-	mux.HandleFunc("GET /api/sessions/history/{id}", s.handleSessionTranscript)
 	mux.HandleFunc("POST /api/sessions/kill-elevated", s.handleKillElevated)
+	mux.HandleFunc("GET /api/execs/active", s.handleActiveExecs)
+	mux.HandleFunc("POST /api/execs/cancel", s.handleCancelExec)
+	mux.HandleFunc("POST /api/clients/refresh-dns", s.handleRefreshClientDNS)
 	mux.HandleFunc("GET /api/ws/terminal", s.handleTerminalWS)
 	mux.HandleFunc("GET /ws/terminals/{id}", s.handleTerminalWS)
 	mux.HandleFunc("GET /api/audit/{id}", s.handleGetAudit)
@@ -524,9 +526,10 @@ type stateResponse struct {
 	Clients           []telemetry.ClientRecord  `json:"clients"`
 	Tools             []mcpserver.ToolDescriptor `json:"tools"`
 	ToolMetrics       []telemetry.ToolMetric    `json:"tool_metrics"`
-	Sessions          int                       `json:"sessions"`
-	Execs             []execx.SessionSnapshot   `json:"execs"`
-	Pending           []gate.PendingRequest     `json:"pending"`
+	Sessions          int                        `json:"sessions"`
+	Execs             []execx.SessionSnapshot    `json:"execs"`
+	ActiveExecs       []execx.ActiveExec         `json:"active_execs"`
+	Pending           []gate.PendingRequest      `json:"pending"`
 	ApprovalRules     []gate.SessionRule        `json:"approval_rules"`
 	Audit             []telemetry.AuditEntry    `json:"audit"`
 	SafetyEvents      []telemetry.SafetyEvent   `json:"safety_events"`
@@ -722,6 +725,7 @@ func (s *Server) buildStateResponse(ver string, tun tunnel.State, histStats hist
 		ToolMetrics:       s.hub.ListToolMetrics(),
 		Sessions:          s.mcp.ActiveSessions(),
 		Execs:             s.exec.List(),
+		ActiveExecs:       s.exec.ListActiveExecs(),
 		Pending:           s.gate.ListPending(),
 		ApprovalRules:     s.gate.ListRules(),
 		Audit:             s.hub.ListAudit(),

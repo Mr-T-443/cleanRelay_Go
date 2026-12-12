@@ -32,9 +32,9 @@ func TestSignalAndKillElevated(t *testing.T) {
 	mgr := NewManager(nil)
 	defer mgr.StopAll()
 	dir := t.TempDir()
-	out, err := mgr.Execute(context.Background(), ExecParams{Action: "start", Cmd: "sleep 30", WaitMs: 50}, dir)
-	if err != nil || !strings.Contains(out, "sess-") {
-		t.Fatalf("start session failed: %q err=%v", out, err)
+	snap, err := mgr.StartWebSession(context.Background(), "local", "", dir, 80, 24)
+	if err != nil || !strings.HasPrefix(snap.ID, "term-") {
+		t.Fatalf("StartWebSession failed: %+v err=%v", snap, err)
 	}
 	list := mgr.List()
 	if len(list) != 1 {

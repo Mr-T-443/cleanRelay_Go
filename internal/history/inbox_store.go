@@ -1,14 +1,22 @@
 package history
 
 import (
-	"database/sql"
+	"bufio"
+	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 )
 
-// InboxRecord mirrors a persisted live user guidance message in SQLite.
+const (
+	compactThreshold = 256
+)
+
+// InboxRecord mirrors a persisted live user guidance message in inbox.jsonl.
 type InboxRecord struct {
 	ID             string `json:"id"`
 	Text           string `json:"text"`
@@ -24,80 +32,296 @@ type InboxRecord struct {
 	AckNote        string `json:"ack_note,omitempty"`
 }
 
-func initInboxSchema(db *sql.DB) error {
-	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS inbox_messages (
-		id TEXT PRIMARY KEY,
-		text TEXT NOT NULL,
-		category TEXT NOT NULL DEFAULT 'instruction',
-		priority TEXT NOT NULL DEFAULT 'normal',
-		status TEXT NOT NULL DEFAULT 'pending',
-		target_session TEXT NOT NULL DEFAULT '',
-		created_at TEXT NOT NULL,
-		delivered_at TEXT NOT NULL DEFAULT '',
-		acknowledged_at TEXT NOT NULL DEFAULT '',
-		session_id TEXT NOT NULL DEFAULT '',
-		delivered_tool TEXT NOT NULL DEFAULT '',
-		ack_note TEXT NOT NULL DEFAULT ''
-	);`)
+type inboxOpLog struct {
+	Op     string      `json:"op"` // upsert | delete | clear_ack | clear_all
+	ID     string      `json:"id,omitempty"`
+	Record InboxRecord `json:"record,omitempty"`
+}
+
+func (s *Store) sessionsPath() string {
+	return filepath.Join(s.dir, "sessions.jsonl")
+}
+
+func (s *Store) inboxPath() string {
+	return filepath.Join(s.dir, "inbox.jsonl")
+}
+
+func (s *Store) loadSessionsFile() error {
+	path := s.sessionsPath()
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil
+	}
+	if _, err := recoverJSONLTail(path); err != nil {
+		return err
+	}
+	f, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("init inbox schema: %w", err)
+		return err
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 32*1024)
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			s.applySessionLine(line)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
 	}
 	return nil
 }
 
-// UpsertInboxMessage persists a live guidance message into history.db.
-func (s *Store) UpsertInboxMessage(r InboxRecord) error {
-	if s == nil {
+func (s *Store) applySessionLine(line []byte) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return
+	}
+	var rec SessionRecord
+	if err := json.Unmarshal(trimmed, &rec); err != nil || rec.SessionID == "" {
+		return
+	}
+	s.mergeSessionLocked(rec)
+}
+
+func (s *Store) mergeSessionLocked(rec SessionRecord) SessionRecord {
+	existing, ok := s.sessions[rec.SessionID]
+	if !ok {
+		cp := rec
+		s.sessions[rec.SessionID] = &cp
+		return cp
+	}
+	mergeSessionFields(existing, rec)
+	return *existing
+}
+
+func mergeSessionFields(dst *SessionRecord, src SessionRecord) {
+	if src.ClientName != "" {
+		dst.ClientName = src.ClientName
+	}
+	if src.ClientVersion != "" {
+		dst.ClientVersion = src.ClientVersion
+	}
+	if src.Hostname != "" {
+		dst.Hostname = src.Hostname
+	}
+	if src.InitialCWD != "" {
+		dst.InitialCWD = src.InitialCWD
+	}
+	if dst.CreatedAt == "" && src.CreatedAt != "" {
+		dst.CreatedAt = src.CreatedAt
+	}
+	if src.LastSeenAt != "" && src.LastSeenAt >= dst.LastSeenAt {
+		dst.LastSeenAt = src.LastSeenAt
+	}
+	if src.CallCount > dst.CallCount {
+		dst.CallCount = src.CallCount
+	}
+}
+
+// UpsertSession inserts or updates AI client session metadata in sessions.jsonl.
+func (s *Store) UpsertSession(rec SessionRecord) error {
+	if s == nil || strings.TrimSpace(rec.SessionID) == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
+	now := time.Now().UTC().Format(time.RFC3339)
+	if rec.CreatedAt == "" {
+		rec.CreatedAt = now
 	}
-	_, err := s.db.Exec(`
-		INSERT INTO inbox_messages (id, text, category, priority, status, target_session, created_at, delivered_at, acknowledged_at, session_id, delivered_tool, ack_note)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			status = excluded.status,
-			target_session = excluded.target_session,
-			delivered_at = excluded.delivered_at,
-			acknowledged_at = excluded.acknowledged_at,
-			session_id = excluded.session_id,
-			delivered_tool = excluded.delivered_tool,
-			ack_note = excluded.ack_note
-	`, r.ID, r.Text, r.Category, r.Priority, r.Status, r.TargetSession, r.CreatedAt, r.DeliveredAt, r.AcknowledgedAt, r.SessionID, r.DeliveredTool, r.AckNote)
+	if rec.LastSeenAt == "" {
+		rec.LastSeenAt = now
+	}
+
+	s.idxMu.Lock()
+	merged := s.mergeSessionLocked(rec)
+	totalSess := int64(len(s.sessions))
+	s.idxMu.Unlock()
+	s.totalSessions.Store(totalSess)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.appendSessionLineLocked(merged)
+}
+
+func (s *Store) appendSessionLineLocked(rec SessionRecord) error {
+	raw, err := marshalCompactJSONLine(rec)
 	if err != nil {
-		s.reportError("upsert_inbox", err)
 		return err
 	}
-	var n int64
-	if s.db.QueryRow(`SELECT COUNT(*) FROM inbox_messages`).Scan(&n) == nil {
-		s.inboxMessages.Store(n)
+	if s.sessFile == nil {
+		f, oErr := os.OpenFile(s.sessionsPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if oErr != nil {
+			s.reportError("open_sessions", oErr)
+			return oErr
+		}
+		_ = os.Chmod(s.sessionsPath(), 0o600)
+		s.sessFile = f
+	}
+	if _, err := s.sessFile.Write(raw); err != nil {
+		s.reportError("write_session", err)
+		return err
+	}
+	s.totalBytes.Add(int64(len(raw)))
+	s.sessWrites++
+	if s.sessWrites >= compactThreshold {
+		s.sessWrites = 0
+		_ = s.compactSessionsLocked()
 	}
 	return nil
+}
+
+func (s *Store) compactSessionsLocked() error {
+	s.idxMu.RLock()
+	recs := make([]SessionRecord, 0, len(s.sessions))
+	for _, sr := range s.sessions {
+		recs = append(recs, *sr)
+	}
+	s.idxMu.RUnlock()
+	slices.SortFunc(recs, func(a, b SessionRecord) int {
+		return strings.Compare(a.CreatedAt, b.CreatedAt)
+	})
+	if s.sessFile != nil {
+		_ = s.sessFile.Close()
+		s.sessFile = nil
+	}
+	return writeCompactedJSONL(s.sessionsPath(), func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		for _, r := range recs {
+			if err := enc.Encode(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) loadInboxFile() error {
+	path := s.inboxPath()
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil
+	}
+	if _, err := recoverJSONLTail(path); err != nil {
+		return err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 32*1024)
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			s.applyInboxLine(line)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+	return nil
+}
+
+func (s *Store) applyInboxLine(line []byte) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return
+	}
+	var op inboxOpLog
+	if err := json.Unmarshal(trimmed, &op); err == nil && op.Op != "" {
+		s.applyInboxOpLocked(op)
+		return
+	}
+	// Fallback: accept raw InboxRecord JSONL lines directly
+	var rec InboxRecord
+	if err := json.Unmarshal(trimmed, &rec); err == nil && rec.ID != "" {
+		s.upsertInboxMapLocked(rec)
+	}
+}
+
+func (s *Store) applyInboxOpLocked(op inboxOpLog) {
+	switch op.Op {
+	case "upsert":
+		if op.Record.ID != "" {
+			s.upsertInboxMapLocked(op.Record)
+		}
+	case "delete":
+		s.deleteInboxMapLocked(op.ID)
+	case "clear_ack":
+		s.clearInboxMapLocked(true)
+	case "clear_all":
+		s.clearInboxMapLocked(false)
+	}
+}
+
+func (s *Store) upsertInboxMapLocked(r InboxRecord) {
+	if _, exists := s.inbox[r.ID]; !exists {
+		s.inboxOrder = append(s.inboxOrder, r.ID)
+	}
+	s.inbox[r.ID] = r
+}
+
+func (s *Store) deleteInboxMapLocked(id string) {
+	if _, exists := s.inbox[id]; !exists {
+		return
+	}
+	delete(s.inbox, id)
+	s.inboxOrder = slices.DeleteFunc(s.inboxOrder, func(v string) bool { return v == id })
+}
+
+func (s *Store) clearInboxMapLocked(onlyAck bool) {
+	if !onlyAck {
+		clear(s.inbox)
+		s.inboxOrder = s.inboxOrder[:0]
+		return
+	}
+	s.inboxOrder = slices.DeleteFunc(s.inboxOrder, func(id string) bool {
+		if r, ok := s.inbox[id]; ok && r.Status == "acknowledged" {
+			delete(s.inbox, id)
+			return true
+		}
+		return false
+	})
+}
+
+// UpsertInboxMessage persists a live guidance message into inbox.jsonl.
+func (s *Store) UpsertInboxMessage(r InboxRecord) error {
+	if s == nil || strings.TrimSpace(r.ID) == "" {
+		return nil
+	}
+	s.idxMu.Lock()
+	s.upsertInboxMapLocked(r)
+	n := int64(len(s.inbox))
+	s.idxMu.Unlock()
+	s.inboxMessages.Store(n)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.appendInboxOpLocked(inboxOpLog{Op: "upsert", Record: r})
 }
 
 // DeleteInboxMessage removes a persisted guidance message by ID.
 func (s *Store) DeleteInboxMessage(id string) error {
-	if s == nil {
+	if s == nil || strings.TrimSpace(id) == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
-	}
-	_, err := s.db.Exec(`DELETE FROM inbox_messages WHERE id = ?`, id)
-	if err != nil {
-		s.reportError("delete_inbox", err)
-		return err
-	}
-	var n int64
-	if s.db.QueryRow(`SELECT COUNT(*) FROM inbox_messages`).Scan(&n) == nil {
-		s.inboxMessages.Store(n)
-	}
-	return nil
+	s.idxMu.Lock()
+	s.deleteInboxMapLocked(id)
+	n := int64(len(s.inbox))
+	s.idxMu.Unlock()
+	s.inboxMessages.Store(n)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.appendInboxOpLocked(inboxOpLog{Op: "delete", ID: id})
 }
 
 // ClearInboxMessages deletes acknowledged (or all) persisted guidance messages.
@@ -105,84 +329,110 @@ func (s *Store) ClearInboxMessages(onlyAcknowledged bool) error {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
-	}
-	var err error
+	s.idxMu.Lock()
+	s.clearInboxMapLocked(onlyAcknowledged)
+	n := int64(len(s.inbox))
+	s.idxMu.Unlock()
+	s.inboxMessages.Store(n)
+
+	op := "clear_all"
 	if onlyAcknowledged {
-		_, err = s.db.Exec(`DELETE FROM inbox_messages WHERE status = 'acknowledged'`)
-	} else {
-		_, err = s.db.Exec(`DELETE FROM inbox_messages`)
+		op = "clear_ack"
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.appendInboxOpLocked(inboxOpLog{Op: op})
+}
+
+func (s *Store) appendInboxOpLocked(op inboxOpLog) error {
+	raw, err := marshalCompactJSONLine(op)
 	if err != nil {
-		s.reportError("clear_inbox", err)
 		return err
 	}
-	var n int64
-	if s.db.QueryRow(`SELECT COUNT(*) FROM inbox_messages`).Scan(&n) == nil {
-		s.inboxMessages.Store(n)
+	if s.inboxFile == nil {
+		f, oErr := os.OpenFile(s.inboxPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if oErr != nil {
+			s.reportError("open_inbox", oErr)
+			return oErr
+		}
+		_ = os.Chmod(s.inboxPath(), 0o600)
+		s.inboxFile = f
+	}
+	if _, err := s.inboxFile.Write(raw); err != nil {
+		s.reportError("write_inbox", err)
+		return err
+	}
+	s.totalBytes.Add(int64(len(raw)))
+	s.inboxWrites++
+	if s.inboxWrites >= compactThreshold {
+		s.inboxWrites = 0
+		_ = s.compactInboxLocked()
 	}
 	return nil
 }
 
-// ListInboxHistory returns persisted guidance messages and acknowledgements newest-first with optional filters.
+func (s *Store) compactInboxLocked() error {
+	s.idxMu.RLock()
+	recs := make([]InboxRecord, 0, len(s.inboxOrder))
+	for _, id := range s.inboxOrder {
+		if r, ok := s.inbox[id]; ok {
+			recs = append(recs, r)
+		}
+	}
+	s.idxMu.RUnlock()
+	if s.inboxFile != nil {
+		_ = s.inboxFile.Close()
+		s.inboxFile = nil
+	}
+	return writeCompactedJSONL(s.inboxPath(), func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		for _, r := range recs {
+			if err := enc.Encode(inboxOpLog{Op: "upsert", Record: r}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ListInboxHistory returns persisted guidance messages newest-first with optional filters.
 func (s *Store) ListInboxHistory(status, sessionID, query string, limit int) ([]InboxRecord, error) {
 	if s == nil {
 		return []InboxRecord{}, nil
 	}
 	limit = clampLimit(limit)
-	conds, args := buildInboxFilterConds(status, sessionID, query)
-	q := `SELECT id, text, category, priority, status, target_session, created_at, delivered_at, acknowledged_at, session_id, delivered_tool, ack_note FROM inbox_messages`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY rowid DESC LIMIT ?"
-	args = append(args, limit)
-	s.closeMu.RLock()
-	defer s.closeMu.RUnlock()
-	if s.closed || s.readDB == nil {
-		return []InboxRecord{}, nil
-	}
-	rows, err := s.queryReadCached(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanInboxRecords(rows, limit)
-}
+	st := strings.TrimSpace(status)
+	sid := strings.TrimSpace(sessionID)
+	qLow := strings.ToLower(strings.TrimSpace(query))
 
-func buildInboxFilterConds(status, sessionID, query string) ([]string, []any) {
-	var conds []string
-	var args []any
-	if v := strings.TrimSpace(status); v != "" {
-		conds = append(conds, "status = ?")
-		args = append(args, v)
-	}
-	if v := strings.TrimSpace(sessionID); v != "" {
-		conds = append(conds, "(session_id = ? OR target_session = ?)")
-		args = append(args, v, v)
-	}
-	if v := strings.TrimSpace(query); v != "" {
-		like := "%" + strings.ToLower(v) + "%"
-		conds = append(conds, "(LOWER(text) LIKE ? OR LOWER(ack_note) LIKE ? OR LOWER(category) LIKE ? OR LOWER(delivered_tool) LIKE ?)")
-		args = append(args, like, like, like, like)
-	}
-	return conds, args
-}
-
-func scanInboxRecords(rows *sql.Rows, limit int) ([]InboxRecord, error) {
-	out := make([]InboxRecord, 0, min(limit, 32))
-	for rows.Next() {
-		var r InboxRecord
-		if err := rows.Scan(&r.ID, &r.Text, &r.Category, &r.Priority, &r.Status, &r.TargetSession,
-			&r.CreatedAt, &r.DeliveredAt, &r.AcknowledgedAt, &r.SessionID, &r.DeliveredTool, &r.AckNote); err != nil {
-			return nil, err
+	s.idxMu.RLock()
+	defer s.idxMu.RUnlock()
+	out := make([]InboxRecord, 0, min(limit, len(s.inboxOrder)))
+	for i := len(s.inboxOrder) - 1; i >= 0 && len(out) < limit; i-- {
+		r, ok := s.inbox[s.inboxOrder[i]]
+		if !ok || !inboxMatchesFilter(r, st, sid, qLow) {
+			continue
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	return out, nil
+}
+
+func inboxMatchesFilter(r InboxRecord, status, sessionID, qLow string) bool {
+	if status != "" && r.Status != status {
+		return false
+	}
+	if sessionID != "" && r.SessionID != sessionID && r.TargetSession != sessionID {
+		return false
+	}
+	if qLow == "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Text), qLow) ||
+		strings.Contains(strings.ToLower(r.AckNote), qLow) ||
+		strings.Contains(strings.ToLower(r.Category), qLow) ||
+		strings.Contains(strings.ToLower(r.DeliveredTool), qLow)
 }
 
 // LoadInboxMessages loads up to limit persisted guidance messages ordered oldest-first.
@@ -193,169 +443,45 @@ func (s *Store) LoadInboxMessages(limit int) ([]InboxRecord, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	s.closeMu.RLock()
-	defer s.closeMu.RUnlock()
-	if s.closed || s.readDB == nil {
-		return nil, nil
-	}
-	rows, err := s.queryReadCached(`
-		SELECT id, text, category, priority, status, target_session, created_at, delivered_at, acknowledged_at, session_id, delivered_tool, ack_note
-		FROM inbox_messages ORDER BY rowid ASC LIMIT ?
-	`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []InboxRecord
-	for rows.Next() {
-		var r InboxRecord
-		if err := rows.Scan(&r.ID, &r.Text, &r.Category, &r.Priority, &r.Status, &r.TargetSession,
-			&r.CreatedAt, &r.DeliveredAt, &r.AcknowledgedAt, &r.SessionID, &r.DeliveredTool, &r.AckNote); err != nil {
-			return nil, err
+	s.idxMu.RLock()
+	defer s.idxMu.RUnlock()
+	out := make([]InboxRecord, 0, min(limit, len(s.inboxOrder)))
+	for _, id := range s.inboxOrder {
+		if r, ok := s.inbox[id]; ok {
+			out = append(out, r)
+			if len(out) >= limit {
+				break
+			}
 		}
-		out = append(out, r)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// SearchFiltered runs FTS5 full-text search combined with optional session, tool, target, and error filters.
-func (s *Store) SearchFiltered(rawQuery, sessionID, toolName, target string, errorsOnly bool, limit int) ([]EntrySummary, error) {
-	if s == nil {
-		return []EntrySummary{}, nil
-	}
-	s.Flush()
-	ftsExpr := SanitizeFTS(rawQuery)
-	if ftsExpr == "" {
-		return s.RecentFiltered(sessionID, toolName, target, errorsOnly, limit)
-	}
-	limit = clampLimit(limit)
-	query, args := buildFilteredSearchQuery(ftsExpr, sessionID, toolName, target, errorsOnly, limit)
-	s.closeMu.RLock()
-	defer s.closeMu.RUnlock()
-	if s.closed || s.readDB == nil {
-		return []EntrySummary{}, nil
-	}
-	rows, err := s.queryReadCached(query, args...)
+func writeCompactedJSONL(target string, writeFn func(io.Writer) error) error {
+	tmp := target + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer rows.Close()
-	return scanEntrySummaries(rows, limit)
-}
-
-// RecentFiltered lists recent entries with optional session_id, tool_name, target, and errorsOnly filters.
-func (s *Store) RecentFiltered(sessionID, toolName, target string, errorsOnly bool, limit int) ([]EntrySummary, error) {
-	if s == nil {
-		return []EntrySummary{}, nil
+	bw := bufio.NewWriterSize(f, 32*1024)
+	if err := writeFn(bw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
 	}
-	s.Flush()
-	limit = clampLimit(limit)
-	query, args := buildFilteredRecentQuery(sessionID, toolName, target, errorsOnly, limit)
-	s.closeMu.RLock()
-	defer s.closeMu.RUnlock()
-	if s.closed || s.readDB == nil {
-		return []EntrySummary{}, nil
+	if err := bw.Flush(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
 	}
-	rows, err := s.queryReadCached(query, args...)
-	if err != nil {
-		return nil, err
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
 	}
-	defer rows.Close()
-	return scanEntrySummaries(rows, limit)
-}
-
-func buildFilteredSearchQuery(ftsExpr, sessionID, toolName, target string, errorsOnly bool, limit int) (string, []any) {
-	conds := []string{"entries_fts MATCH ?"}
-	args := []any{ftsExpr}
-	conds, args = appendEntryFilterConds(conds, args, "e.", sessionID, toolName, target, errorsOnly)
-	q := `SELECT e.id, e.session_id, e.timestamp_utc, e.tool_name, e.target, e.arguments_json,
-		snippet(entries_fts, -1, '[', ']', '...', 24), e.is_error, e.duration_ms, e.elevated,
-		e.status, e.decision, e.error_code, e.working_dir, e.cache_hit
-		FROM entries_fts CROSS JOIN entries e ON e.id = entries_fts.rowid WHERE ` +
-		strings.Join(conds, " AND ") + ` ORDER BY entries_fts.rowid DESC LIMIT ?`
-	args = append(args, limit)
-	return q, args
-}
-
-func buildFilteredRecentQuery(sessionID, toolName, target string, errorsOnly bool, limit int) (string, []any) {
-	conds, args := appendEntryFilterConds(nil, nil, "", sessionID, toolName, target, errorsOnly)
-	q := `SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, substr(output_text, 1, 240), is_error, duration_ms, elevated, status, decision, error_code, working_dir, cache_hit FROM entries`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
-	q += " ORDER BY id DESC LIMIT ?"
-	args = append(args, limit)
-	return q, args
-}
-
-func appendEntryFilterConds(conds []string, args []any, prefix, sessionID, toolName, target string, errorsOnly bool) ([]string, []any) {
-	if v := strings.TrimSpace(sessionID); v != "" {
-		conds = append(conds, prefix+"session_id = ?")
-		args = append(args, v)
-	}
-	if v := strings.TrimSpace(toolName); v != "" {
-		conds = append(conds, prefix+"tool_name = ?")
-		args = append(args, v)
-	}
-	if v := strings.TrimSpace(target); v != "" {
-		conds = append(conds, prefix+"target = ?")
-		args = append(args, v)
-	}
-	if errorsOnly {
-		conds = append(conds, prefix+"is_error = 1")
-	}
-	return conds, args
-}
-
-// ExportJSONL streams full filtered history records as newline-delimited JSON.
-func (s *Store) ExportJSONL(w io.Writer, sessionID, toolName, target string, errorsOnly bool, limit int) (int, error) {
-	if s == nil {
-		return 0, nil
-	}
-	s.Flush()
-	if limit <= 0 || limit > 5000 {
-		limit = 1000
-	}
-	conds, args := appendEntryFilterConds(nil, nil, "", sessionID, toolName, target, errorsOnly)
-	q := `SELECT id, session_id, timestamp_utc, tool_name, target, arguments_json, output_text, is_error, duration_ms, elevated, status, decision, error_code, working_dir, cache_hit FROM entries`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY id DESC LIMIT ?"
-	args = append(args, limit)
-
-	s.closeMu.RLock()
-	defer s.closeMu.RUnlock()
-	if s.closed || s.readDB == nil {
-		return 0, nil
-	}
-	rows, err := s.readDB.Query(q, args...)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	return writeJSONLRows(w, rows)
-}
-
-func writeJSONLRows(w io.Writer, rows *sql.Rows) (int, error) {
-	enc := json.NewEncoder(w)
-	count := 0
-	for rows.Next() {
-		var r EntryRecord
-		var isErr, elev, cacheHit int
-		if err := rows.Scan(
-			&r.ID, &r.SessionID, &r.TimestampUTC, &r.ToolName, &r.Target, &r.ArgumentsJSON, &r.OutputText,
-			&isErr, &r.DurationMs, &elev, &r.Status, &r.Decision, &r.ErrorCode, &r.WorkingDir, &cacheHit,
-		); err != nil {
-			return count, err
-		}
-		r.IsError = isErr != 0
-		r.Elevated = elev != 0
-		r.CacheHit = cacheHit != 0
-		if err := enc.Encode(r); err != nil {
-			return count, err
-		}
-		count++
-	}
-	return count, rows.Err()
+	return os.Rename(tmp, target)
 }

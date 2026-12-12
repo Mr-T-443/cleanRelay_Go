@@ -107,18 +107,6 @@ type AuditEntry struct {
 	Usage         UsageMetrics `json:"usage,omitempty"`
 }
 
-type ClientRecord struct {
-	ID         string    `json:"id"`
-	Name       string    `json:"name"`
-	Version    string    `json:"version"`
-	Protocol   string    `json:"protocol"`
-	Transport  string    `json:"transport"`
-	Remote     string    `json:"remote"`
-	FirstSeen  time.Time `json:"first_seen"`
-	LastSeen   time.Time `json:"last_seen"`
-	Requests   int64     `json:"requests"`
-}
-
 type ToolMetric struct {
 	Name                 string `json:"name"`
 	Calls                int64  `json:"calls"`
@@ -172,12 +160,6 @@ type SafetyEvent struct {
 	Reason    string `json:"reason"`
 }
 
-type clientState struct {
-	rec        ClientRecord
-	lastSeenNs atomic.Int64
-	requests   atomic.Int64
-}
-
 type secClockCache struct {
 	sec int64
 	hms string
@@ -209,6 +191,7 @@ type Hub struct {
 	safety      []SafetyEvent
 	auditIdx    map[string]int
 	clients     map[string]*clientState
+	dnsCache    map[string]dnsCacheEntry
 	toolMetrics map[string]*ToolMetric
 	scrubFn     func(string) string
 
@@ -241,6 +224,7 @@ func NewHub(levelStr string, jsonLogs, stdioQuiet bool, logPath string) (*Hub, e
 		audit:       make([]AuditEntry, maxAuditEntries),
 		auditIdx:    make(map[string]int, maxAuditEntries),
 		clients:     make(map[string]*clientState),
+		dnsCache:    make(map[string]dnsCacheEntry),
 		toolMetrics: make(map[string]*ToolMetric),
 	}
 	h.SetLevel(levelStr)
@@ -548,96 +532,6 @@ func componentColor(comp, lvl string) string {
 	}
 }
 
-func (h *Hub) RecordClient(id, name, version, protocol, transport, remote string) {
-	if id == "" {
-		id = name + "@" + remote
-	}
-	now := time.Now()
-	nowNs := now.UnixNano()
-	if h.tryBumpClientFast(id, name, version, protocol, transport, remote, nowNs) {
-		return
-	}
-	h.mu.Lock()
-	st, ok := h.clients[id]
-	metaChanged := !ok
-	if !ok {
-		st = &clientState{
-			rec: ClientRecord{
-				ID: id, Name: name, Version: version, Protocol: protocol,
-				Transport: transport, Remote: remote, FirstSeen: now,
-			},
-		}
-		h.clients[id] = st
-	} else {
-		metaChanged = updateClientMeta(&st.rec, name, version, protocol, transport, remote)
-	}
-	st.lastSeenNs.Store(nowNs)
-	st.requests.Add(1)
-	h.mu.Unlock()
-	if metaChanged {
-		h.version.Add(1)
-		if h.subCount.Load() > 0 {
-			h.Broadcast(Event{Type: "clients_changed", Data: h.ListClients()})
-		}
-	}
-}
-
-func (h *Hub) tryBumpClientFast(id, name, version, protocol, transport, remote string, nowNs int64) bool {
-	h.mu.RLock()
-	st, ok := h.clients[id]
-	if !ok || clientMetaNeedsUpdate(st.rec, name, version, protocol, transport, remote) {
-		h.mu.RUnlock()
-		return false
-	}
-	st.lastSeenNs.Store(nowNs)
-	st.requests.Add(1)
-	h.mu.RUnlock()
-	return true
-}
-
-func clientMetaNeedsUpdate(rec ClientRecord, name, version, protocol, transport, remote string) bool {
-	return (name != "" && rec.Name != name) ||
-		(version != "" && rec.Version != version) ||
-		(protocol != "" && rec.Protocol != protocol) ||
-		(transport != "" && rec.Transport != transport) ||
-		(remote != "" && rec.Remote != remote)
-}
-
-func updateClientMeta(rec *ClientRecord, name, version, protocol, transport, remote string) bool {
-	c1 := setIfChanged(&rec.Name, name)
-	c2 := setIfChanged(&rec.Version, version)
-	c3 := setIfChanged(&rec.Protocol, protocol)
-	c4 := setIfChanged(&rec.Transport, transport)
-	c5 := setIfChanged(&rec.Remote, remote)
-	return c1 || c2 || c3 || c4 || c5
-}
-
-func setIfChanged(dst *string, val string) bool {
-	if val == "" || *dst == val {
-		return false
-	}
-	*dst = val
-	return true
-}
-
-func (h *Hub) ListClients() []ClientRecord {
-	h.mu.RLock()
-	out := make([]ClientRecord, 0, len(h.clients))
-	for _, st := range h.clients {
-		cp := st.rec
-		if ns := st.lastSeenNs.Load(); ns > 0 {
-			cp.LastSeen = time.Unix(0, ns)
-		}
-		cp.Requests = st.requests.Load()
-		out = append(out, cp)
-	}
-	h.mu.RUnlock()
-	slices.SortFunc(out, func(a, b ClientRecord) int {
-		return b.LastSeen.Compare(a.LastSeen)
-	})
-	return out
-}
-
 func (h *Hub) StartAudit(entry AuditEntry) string {
 	now := time.Now()
 	h.normalizeAuditStart(&entry, now)
@@ -749,6 +643,7 @@ func (h *Hub) UpdateAudit(id string, mutate func(*AuditEntry)) {
 	if prev != updated.Status && updated.Status != "running" && updated.Status != "waiting_approval" {
 		h.recordToolMetricLocked(updated)
 		h.recordCumulativeUsage(updated)
+		h.recordClientAuditLocked(updated)
 	}
 	h.mu.Unlock()
 	h.version.Add(1)
