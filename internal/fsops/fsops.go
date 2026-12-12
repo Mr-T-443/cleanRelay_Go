@@ -98,6 +98,11 @@ func (s *Service) Read(ctx context.Context, p ReadParams) (string, bool, error) 
 	if err != nil {
 		return "", false, err
 	}
+	return s.ReadResolved(ctx, p, resolved, st)
+}
+
+// ReadResolved reads a path that was already canonicalized and verified via Store.ResolvePathWithStat.
+func (s *Service) ReadResolved(ctx context.Context, p ReadParams, resolved string, st os.FileInfo) (string, bool, error) {
 	if p.Info {
 		txt, err := s.fileInfo(resolved)
 		return txt, false, err
@@ -107,6 +112,7 @@ func (s *Service) Read(ctx context.Context, p ReadParams) (string, bool, error) 
 		return txt, false, err
 	}
 	if st == nil {
+		var err error
 		st, err = os.Stat(resolved)
 		if err != nil {
 			return "", false, err
@@ -307,11 +313,19 @@ func (s *Service) Search(ctx context.Context, p SearchParams) (string, int, erro
 	if p.Query == "" {
 		return "", 0, errors.New("query is required")
 	}
-	resolved, _, err := s.store.ResolvePath(p.Path)
+	resolved, st, _, err := s.store.ResolvePathWithStat(p.Path)
 	if err != nil {
 		return "", 0, err
 	}
-	files, treeHit, err := s.walkWorkspace(resolved, p.Glob, p.Refresh)
+	return s.SearchResolved(ctx, p, resolved, st)
+}
+
+// SearchResolved executes a workspace search against an already canonicalized path/stat.
+func (s *Service) SearchResolved(ctx context.Context, p SearchParams, resolved string, st os.FileInfo) (string, int, error) {
+	if p.Query == "" {
+		return "", 0, errors.New("query is required")
+	}
+	files, treeHit, err := s.walkWorkspaceWithStat(resolved, st, p.Glob, p.Refresh)
 	if err != nil {
 		return "", 0, err
 	}
@@ -337,10 +351,13 @@ func (s *Service) Search(ctx context.Context, p SearchParams) (string, int, erro
 	return strings.Join(lines, "\n"), hits + fileHits, nil
 }
 
-func (s *Service) walkWorkspace(resolved, glob string, refresh bool) ([]string, bool, error) {
-	st, err := os.Stat(resolved)
-	if err != nil {
-		return nil, false, err
+func (s *Service) walkWorkspaceWithStat(resolved string, st os.FileInfo, glob string, refresh bool) ([]string, bool, error) {
+	if st == nil {
+		var err error
+		st, err = os.Stat(resolved)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	if !st.IsDir() {
 		return []string{resolved}, false, nil
@@ -409,10 +426,17 @@ type grepFileResult struct {
 	hit   bool
 }
 
+var fsLetterFreq = [26]uint8{
+	8, 2, 4, 4, 12, 2, 2, 5, 7, 1, 1, 5, 3, 7, 8, 3, 1, 7, 7, 9, 3, 1, 2, 1, 2, 1,
+}
+
 type searchMatcher struct {
 	literal     string
 	literalByte []byte
 	foldLower   []byte
+	anchorIdx   int
+	anchorLo    byte
+	anchorHi    byte
 	caseSens    bool
 	re          *regexp.Regexp
 }
@@ -422,13 +446,33 @@ func newSearchMatcher(query string, isRegex, caseSensitive bool) (searchMatcher,
 		return searchMatcher{literal: query, literalByte: []byte(query), caseSens: true}, nil
 	}
 	if !isRegex && !caseSensitive && isASCIIString(query) {
-		return searchMatcher{foldLower: []byte(strings.ToLower(query))}, nil
+		low := []byte(strings.ToLower(query))
+		idx, lo, hi := pickFoldAnchor(low)
+		return searchMatcher{foldLower: low, anchorIdx: idx, anchorLo: lo, anchorHi: hi}, nil
 	}
 	re, err := compileRegex(query, isRegex, caseSensitive)
 	if err != nil {
 		return searchMatcher{}, err
 	}
 	return searchMatcher{re: re}, nil
+}
+
+func pickFoldAnchor(lower []byte) (int, byte, byte) {
+	if len(lower) == 0 {
+		return 0, 0, 0
+	}
+	bestIdx := 0
+	bestRank := uint8(255)
+	for i, c := range lower {
+		if c < 'a' || c > 'z' {
+			return i, c, 0
+		}
+		if r := fsLetterFreq[c-'a']; r < bestRank {
+			bestRank = r
+			bestIdx = i
+		}
+	}
+	return bestIdx, lower[bestIdx], lower[bestIdx] - 32
 }
 
 func isASCIIString(s string) bool {
@@ -447,7 +491,7 @@ func (m searchMatcher) mayContain(raw []byte) bool {
 	if m.caseSens {
 		return bytes.Contains(raw, m.literalByte)
 	}
-	return containsASCIIFoldBytes(raw, m.foldLower)
+	return containsASCIIFoldBytesAnchored(raw, m.foldLower, m.anchorIdx, m.anchorLo, m.anchorHi)
 }
 
 func (m searchMatcher) matchLine(line string) bool {
@@ -457,39 +501,40 @@ func (m searchMatcher) matchLine(line string) bool {
 	if m.caseSens {
 		return strings.Contains(line, m.literal)
 	}
-	return containsASCIIFoldString(line, m.foldLower)
+	return containsASCIIFoldStringAnchored(line, m.foldLower, m.anchorIdx, m.anchorLo, m.anchorHi)
 }
 
-func containsASCIIFoldBytes(hay, lowerNeedle []byte) bool {
+func containsASCIIFoldBytesAnchored(hay, lowerNeedle []byte, anchor int, lo, hi byte) bool {
 	nLen := len(lowerNeedle)
 	if nLen == 0 || len(hay) < nLen {
 		return false
 	}
-	anchor := findNonAlphaByteIndex(lowerNeedle)
-	if anchor >= 0 {
-		return containsASCIIFoldBytesAnchored(hay, lowerNeedle, anchor)
+	if hi == 0 {
+		return containsASCIIFoldBytesSingle(hay, lowerNeedle, anchor, lo)
 	}
-	first := lowerNeedle[0]
-	last := lowerNeedle[nLen-1]
-	limit := len(hay) - nLen
-	_ = hay[len(hay)-1]
-	for i := 0; i <= limit; i++ {
-		if (hay[i]|0x20) != first || (hay[i+nLen-1]|0x20) != last {
-			continue
+	pos := anchor
+	maxPos := len(hay) - nLen + anchor
+	nextLo, nextHi := -2, -2
+	for pos <= maxPos {
+		nextLo = nextFoldBytePos(hay, pos, nextLo, lo)
+		nextHi = nextFoldBytePos(hay, pos, nextHi, hi)
+		hit := minValidFoldIdx(nextLo, nextHi)
+		if hit < 0 || hit > maxPos {
+			return false
 		}
-		if matchASCIIFoldBytesAt(hay[i+1:], lowerNeedle[1:]) {
+		if matchASCIIFoldBytesAt(hay[hit-anchor:], lowerNeedle) {
 			return true
 		}
+		pos = hit + 1
 	}
 	return false
 }
 
-func containsASCIIFoldBytesAnchored(hay, lowerNeedle []byte, anchor int) bool {
+func containsASCIIFoldBytesSingle(hay, lowerNeedle []byte, anchor int, ch byte) bool {
 	nLen := len(lowerNeedle)
-	anchorByte := lowerNeedle[anchor]
 	limit := len(hay) - nLen
 	for pos := 0; pos <= limit; {
-		rel := bytes.IndexByte(hay[pos+anchor:limit+anchor+1], anchorByte)
+		rel := bytes.IndexByte(hay[pos+anchor:limit+anchor+1], ch)
 		if rel < 0 {
 			return false
 		}
@@ -502,13 +547,34 @@ func containsASCIIFoldBytesAnchored(hay, lowerNeedle []byte, anchor int) bool {
 	return false
 }
 
-func findNonAlphaByteIndex(lower []byte) int {
-	for i, b := range lower {
-		if b < 'a' || b > 'z' {
-			return i
-		}
+func nextFoldBytePos(hay []byte, pos, cur int, ch byte) int {
+	if cur != -2 && (cur < 0 || cur >= pos) {
+		return cur
+	}
+	if rel := bytes.IndexByte(hay[pos:], ch); rel >= 0 {
+		return pos + rel
 	}
 	return -1
+}
+
+func nextFoldStrPos(hay string, pos, cur int, ch byte) int {
+	if cur != -2 && (cur < 0 || cur >= pos) {
+		return cur
+	}
+	if rel := strings.IndexByte(hay[pos:], ch); rel >= 0 {
+		return pos + rel
+	}
+	return -1
+}
+
+func minValidFoldIdx(a, b int) int {
+	if a < 0 {
+		return b
+	}
+	if b < 0 || a < b {
+		return a
+	}
+	return b
 }
 
 func matchASCIIFoldBytesAt(hay, lowerNeedle []byte) bool {
@@ -525,34 +591,37 @@ func matchASCIIFoldBytesAt(hay, lowerNeedle []byte) bool {
 	return true
 }
 
-func containsASCIIFoldString(hay string, lowerNeedle []byte) bool {
+func containsASCIIFoldStringAnchored(hay string, lowerNeedle []byte, anchor int, lo, hi byte) bool {
 	nLen := len(lowerNeedle)
 	if nLen == 0 || len(hay) < nLen {
 		return false
 	}
-	if anchor := findNonAlphaByteIndex(lowerNeedle); anchor >= 0 {
-		return containsASCIIFoldStringAnchored(hay, lowerNeedle, anchor)
+	if hi == 0 {
+		return containsASCIIFoldStringSingle(hay, lowerNeedle, anchor, lo)
 	}
-	first := lowerNeedle[0]
-	last := lowerNeedle[nLen-1]
-	limit := len(hay) - nLen
-	for i := 0; i <= limit; i++ {
-		if (hay[i]|0x20) != first || (hay[i+nLen-1]|0x20) != last {
-			continue
+	pos := anchor
+	maxPos := len(hay) - nLen + anchor
+	nextLo, nextHi := -2, -2
+	for pos <= maxPos {
+		nextLo = nextFoldStrPos(hay, pos, nextLo, lo)
+		nextHi = nextFoldStrPos(hay, pos, nextHi, hi)
+		hit := minValidFoldIdx(nextLo, nextHi)
+		if hit < 0 || hit > maxPos {
+			return false
 		}
-		if matchASCIIFoldStringAt(hay[i+1:], lowerNeedle[1:]) {
+		if matchASCIIFoldStringAt(hay[hit-anchor:], lowerNeedle) {
 			return true
 		}
+		pos = hit + 1
 	}
 	return false
 }
 
-func containsASCIIFoldStringAnchored(hay string, lowerNeedle []byte, anchor int) bool {
+func containsASCIIFoldStringSingle(hay string, lowerNeedle []byte, anchor int, ch byte) bool {
 	nLen := len(lowerNeedle)
-	anchorByte := lowerNeedle[anchor]
 	limit := len(hay) - nLen
 	for pos := 0; pos <= limit; {
-		rel := strings.IndexByte(hay[pos+anchor:limit+anchor+1], anchorByte)
+		rel := strings.IndexByte(hay[pos+anchor:limit+anchor+1], ch)
 		if rel < 0 {
 			return false
 		}
@@ -670,11 +739,15 @@ func (s *Service) grepOne(path string, m searchMatcher, ctxLines int, refresh bo
 }
 
 func formatMatchLine(rel string, lineNo int, text string) string {
+	return formatMatchLineSep(rel, ':', lineNo, text)
+}
+
+func formatMatchLineSep(rel string, sep byte, lineNo int, text string) string {
 	var buf [320]byte
 	b := append(buf[:0], rel...)
-	b = append(b, ':')
+	b = append(b, sep)
 	b = strconv.AppendInt(b, int64(lineNo), 10)
-	b = append(b, ':', ' ')
+	b = append(b, sep, ' ')
 	b = append(b, text...)
 	return string(b)
 }
@@ -683,11 +756,11 @@ func appendContextLines(matches []string, rel string, lines []string, idx, ctxLi
 	lo := max(0, idx-ctxLines)
 	hi := min(len(lines), idx+1+ctxLines)
 	for j := lo; j < hi; j++ {
-		sep := "-"
+		sep := byte('-')
 		if j == idx {
-			sep = ":"
+			sep = ':'
 		}
-		matches = append(matches, fmt.Sprintf("%s%s%d%s %s", rel, sep, j+1, sep, trimLine(lines[j], 200)))
+		matches = append(matches, formatMatchLineSep(rel, sep, j+1, trimLine(lines[j], 200)))
 	}
 	return matches
 }

@@ -232,25 +232,42 @@ func (s *Server) resolveDeviceAndCWD(target, profile, host, localRoot string) (s
 }
 
 func collectPaths(primary string, extra ...string) []string {
+	p := strings.TrimSpace(primary)
 	if len(extra) == 0 {
-		p := strings.TrimSpace(primary)
 		if p == "" {
 			return nil
 		}
 		return []string{p}
 	}
-	seen := make(map[string]struct{}, 1+len(extra))
-	var out []string
-	add := func(p string) {
-		p = strings.TrimSpace(p)
+	if len(extra) == 1 {
+		e := strings.TrimSpace(extra[0])
+		if p == "" && e == "" {
+			return nil
+		}
 		if p == "" {
+			return []string{e}
+		}
+		if e == "" || e == p {
+			return []string{p}
+		}
+		return []string{p, e}
+	}
+	return collectPathsMany(p, extra)
+}
+
+func collectPathsMany(primary string, extra []string) []string {
+	seen := make(map[string]struct{}, 1+len(extra))
+	out := make([]string, 0, min(1+len(extra), 24))
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
 			return
 		}
-		if _, dup := seen[p]; dup {
+		if _, dup := seen[s]; dup {
 			return
 		}
-		seen[p] = struct{}{}
-		out = append(out, p)
+		seen[s] = struct{}{}
+		out = append(out, s)
 	}
 	add(primary)
 	for _, e := range extra {

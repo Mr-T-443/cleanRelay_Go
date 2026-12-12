@@ -29,6 +29,11 @@ var windowBufPool = sync.Pool{
 	},
 }
 
+// asciiLetterFreq ranks English/JSON lowercase letter rarity (lower = rarer, better SIMD anchor).
+var asciiLetterFreq = [26]uint8{
+	8, 2, 4, 4, 12, 2, 2, 5, 7, 1, 1, 5, 3, 7, 8, 3, 1, 7, 7, 9, 3, 1, 2, 1, 2, 1,
+}
+
 // SearchOptions specifies advanced search options for JSONL history queries.
 type SearchOptions struct {
 	Query         string
@@ -39,6 +44,53 @@ type SearchOptions struct {
 	Regex         bool
 	CaseSensitive bool
 	Limit         int
+}
+
+type indexFilter struct {
+	sessID     uint32
+	toolID     uint16
+	tgtID      uint16
+	errorsOnly bool
+}
+
+func (s *Store) resolveIndexFilterLocked(sessionID, toolName, target string, errorsOnly bool) (indexFilter, bool) {
+	var f indexFilter
+	f.errorsOnly = errorsOnly
+	if sid := strings.TrimSpace(sessionID); sid != "" {
+		id, ok := s.sessIntern.lookup(sid)
+		if !ok {
+			return f, false
+		}
+		f.sessID = id
+	}
+	if tool := strings.TrimSpace(toolName); tool != "" {
+		id, ok := s.toolIntern.lookup(tool)
+		if !ok {
+			return f, false
+		}
+		f.toolID = id
+	}
+	if tgt := strings.TrimSpace(target); tgt != "" {
+		id, ok := s.tgtIntern.lookup(tgt)
+		if !ok {
+			return f, false
+		}
+		f.tgtID = id
+	}
+	return f, true
+}
+
+func indexEntryMatches(e callIndexEntry, f indexFilter) bool {
+	if f.sessID != 0 && e.sessID != f.sessID {
+		return false
+	}
+	if f.toolID != 0 && e.toolID != f.toolID {
+		return false
+	}
+	if f.tgtID != 0 && e.tgtID != f.tgtID {
+		return false
+	}
+	return !f.errorsOnly || e.isError()
 }
 
 // Sessions returns known sessions ordered most-recently-seen first.
@@ -71,74 +123,59 @@ func (s *Store) Recent(sessionID, toolName, target string, limit int) ([]EntrySu
 	return s.RecentFiltered(sessionID, toolName, target, false, limit)
 }
 
-// RecentFiltered lists recent entries newest-first using the in-memory index and windowed pread.
+// RecentFiltered lists recent entries newest-first using the pointer-free in-memory index and windowed pread.
 func (s *Store) RecentFiltered(sessionID, toolName, target string, errorsOnly bool, limit int) ([]EntrySummary, error) {
 	if s == nil {
 		return []EntrySummary{}, nil
 	}
 	s.Flush()
 	limit = clampLimit(limit)
-	candidates, segPaths := s.collectRecentCandidates(sessionID, toolName, target, errorsOnly, limit)
+	candidates, segs := s.collectRecentCandidates(sessionID, toolName, target, errorsOnly, limit)
 	if len(candidates) == 0 {
 		return []EntrySummary{}, nil
 	}
-	return readSummariesByIndex(candidates, segPaths), nil
+	return readSummariesByIndex(candidates, segs), nil
 }
 
-func (s *Store) collectRecentCandidates(sessionID, toolName, target string, errorsOnly bool, limit int) ([]callIndexEntry, map[int]string) {
-	sid := strings.TrimSpace(sessionID)
-	tool := strings.TrimSpace(toolName)
-	tgt := strings.TrimSpace(target)
-
+func (s *Store) collectRecentCandidates(sessionID, toolName, target string, errorsOnly bool, limit int) ([]callIndexEntry, map[int32]*segmentMeta) {
 	s.idxMu.RLock()
 	defer s.idxMu.RUnlock()
+	flt, ok := s.resolveIndexFilterLocked(sessionID, toolName, target, errorsOnly)
+	if !ok {
+		return nil, nil
+	}
 	out := make([]callIndexEntry, 0, min(limit, len(s.entries)))
-	segPaths := make(map[int]string, 4)
+	segs := make(map[int32]*segmentMeta, 4)
 	for i := len(s.entries) - 1; i >= 0 && len(out) < limit; i-- {
 		e := s.entries[i]
-		if !indexEntryMatchesFilter(e, sid, tool, tgt, errorsOnly) {
+		if !indexEntryMatches(e, flt) {
 			continue
 		}
 		out = append(out, e)
-		if _, ok := segPaths[e.segID]; !ok {
+		if _, seen := segs[e.segID]; !seen {
 			if seg := s.segments[e.segID]; seg != nil {
-				segPaths[e.segID] = seg.path
+				segs[e.segID] = seg
 			}
 		}
 	}
-	return out, segPaths
+	return out, segs
 }
 
-func indexEntryMatchesFilter(e callIndexEntry, sid, tool, tgt string, errorsOnly bool) bool {
-	if sid != "" && e.sessionID != sid {
-		return false
-	}
-	if tool != "" && e.toolName != tool {
-		return false
-	}
-	if tgt != "" && e.target != tgt {
-		return false
-	}
-	return !errorsOnly || e.isError
-}
-
-// segmentWindowReader reads slices from JSONL segment files using a pooled 256 KiB sliding window,
-// reducing thousands of reverse-chronological pread syscalls to a handful of sequential reads.
+// segmentWindowReader reads slices from JSONL segment files using a pooled 256 KiB sliding window
+// and persistent read-only segment file descriptors (lock-free pread64).
 type segmentWindowReader struct {
-	segPaths map[int]string
-	files    map[int]*os.File
+	segs     map[int32]*segmentMeta
 	bufPtr   *[]byte
 	buf      []byte
-	winSegID int
+	winSegID int32
 	winStart int64
 	winEnd   int64
 }
 
-func newSegmentWindowReader(segPaths map[int]string) *segmentWindowReader {
+func newSegmentWindowReader(segs map[int32]*segmentMeta) *segmentWindowReader {
 	bp := windowBufPool.Get().(*[]byte)
 	return &segmentWindowReader{
-		segPaths: segPaths,
-		files:    make(map[int]*os.File, len(segPaths)),
+		segs:     segs,
 		bufPtr:   bp,
 		buf:      *bp,
 		winSegID: -1,
@@ -146,11 +183,6 @@ func newSegmentWindowReader(segPaths map[int]string) *segmentWindowReader {
 }
 
 func (r *segmentWindowReader) close() {
-	for _, f := range r.files {
-		if f != nil {
-			_ = f.Close()
-		}
-	}
 	if r.bufPtr != nil {
 		windowBufPool.Put(r.bufPtr)
 		r.bufPtr = nil
@@ -158,36 +190,21 @@ func (r *segmentWindowReader) close() {
 	}
 }
 
-func (r *segmentWindowReader) openSeg(segID int) *os.File {
-	if f, ok := r.files[segID]; ok {
-		return f
-	}
-	p := r.segPaths[segID]
-	if p == "" {
-		return nil
-	}
-	f, err := os.Open(p)
-	if err != nil {
-		return nil
-	}
-	r.files[segID] = f
-	return f
-}
-
 func (r *segmentWindowReader) sliceEntry(e callIndexEntry) ([]byte, bool) {
-	if e.length <= 0 {
+	n := e.length()
+	if n <= 0 {
 		return nil, false
 	}
-	end := e.offset + int64(e.length)
+	end := e.offset + int64(n)
 	if r.winSegID == e.segID && e.offset >= r.winStart && end <= r.winEnd {
 		return r.buf[e.offset-r.winStart : end-r.winStart], true
 	}
-	f := r.openSeg(e.segID)
+	f := r.segs[e.segID].openRead()
 	if f == nil {
 		return nil, false
 	}
-	if int(e.length) > len(r.buf) {
-		return readFullEntryAt(f, e.offset, e.length)
+	if int(n) > len(r.buf) {
+		return readFullEntryAt(f, e.offset, n)
 	}
 	return r.loadWindowAndSlice(f, e, end)
 }
@@ -215,8 +232,8 @@ func (r *segmentWindowReader) loadWindowAndSlice(f *os.File, e callIndexEntry, e
 	return r.buf[e.offset-r.winStart : end-r.winStart], true
 }
 
-func readSummariesByIndex(entries []callIndexEntry, segPaths map[int]string) []EntrySummary {
-	rdr := newSegmentWindowReader(segPaths)
+func readSummariesByIndex(entries []callIndexEntry, segs map[int32]*segmentMeta) []EntrySummary {
+	rdr := newSegmentWindowReader(segs)
 	defer rdr.close()
 	out := make([]EntrySummary, 0, len(entries))
 	for _, e := range entries {
@@ -245,16 +262,15 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 		return EntryRecord{}, errors.New("invalid entry id")
 	}
 	s.Flush()
-	entry, path, ok := s.lookupEntryByID(id)
+	entry, seg, ok := s.lookupEntryByID(id)
 	if !ok {
 		return EntryRecord{}, fmt.Errorf("history entry %d not found", id)
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return EntryRecord{}, err
+	f := seg.openRead()
+	if f == nil {
+		return EntryRecord{}, fmt.Errorf("open history segment %s failed", seg.name)
 	}
-	defer f.Close()
-	buf := make([]byte, entry.length)
+	buf := make([]byte, entry.length())
 	if _, err := f.ReadAt(buf, entry.offset); err != nil && !errors.Is(err, io.EOF) {
 		return EntryRecord{}, err
 	}
@@ -268,7 +284,7 @@ func (s *Store) ReadEntry(id int64) (EntryRecord, error) {
 	return rec, nil
 }
 
-func (s *Store) lookupEntryByID(id int64) (callIndexEntry, string, bool) {
+func (s *Store) lookupEntryByID(id int64) (callIndexEntry, *segmentMeta, bool) {
 	s.idxMu.RLock()
 	defer s.idxMu.RUnlock()
 	idx, found := slices.BinarySearchFunc(s.entries, id, func(e callIndexEntry, target int64) int {
@@ -281,14 +297,14 @@ func (s *Store) lookupEntryByID(id int64) (callIndexEntry, string, bool) {
 		return 0
 	})
 	if !found {
-		return callIndexEntry{}, "", false
+		return callIndexEntry{}, nil, false
 	}
 	e := s.entries[idx]
 	seg := s.segments[e.segID]
 	if seg == nil {
-		return callIndexEntry{}, "", false
+		return callIndexEntry{}, nil, false
 	}
-	return e, seg.path, true
+	return e, seg, true
 }
 
 // Search performs case-insensitive multi-term search across JSONL history entries.
@@ -326,31 +342,22 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]EntrySummary, error) {
 	return s.scanMatchingEntries(opts, matcher, limit), nil
 }
 
-func (s *Store) copyEntryWindow(endIdx int, dst []callIndexEntry) (int, map[int]string) {
+func (s *Store) copyEntryWindow(endIdx int, dst []callIndexEntry) int {
 	s.idxMu.RLock()
-	defer s.idxMu.RUnlock()
 	if endIdx > len(s.entries) {
 		endIdx = len(s.entries)
 	}
-	startIdx := max(0, endIdx-cap(dst))
-	n := endIdx - startIdx
-	dst = dst[:n]
+	startIdx := max(0, endIdx-len(dst))
 	copy(dst, s.entries[startIdx:endIdx])
-	segPaths := make(map[int]string, 4)
-	for i := range dst {
-		if _, ok := segPaths[dst[i].segID]; !ok {
-			if seg := s.segments[dst[i].segID]; seg != nil {
-				segPaths[dst[i].segID] = seg.path
-			}
-		}
-	}
-	return startIdx, segPaths
+	s.idxMu.RUnlock()
+	return startIdx
 }
 
 type foldTerm struct {
-	lower     []byte
-	anchorIdx int
-	anchor    byte
+	lower      []byte
+	anchorIdx  int
+	anchorLow  byte
+	anchorHigh byte // 0 when anchorLow is non-alpha (exact single-byte SIMD anchor)
 }
 
 type searchMatcher struct {
@@ -398,14 +405,27 @@ func compileSearchMatcher(raw string, useRegex, caseSensitive bool) (*searchMatc
 }
 
 func buildFoldTerm(lower []byte) foldTerm {
-	ft := foldTerm{lower: lower, anchorIdx: -1}
+	ft := foldTerm{lower: lower}
+	if len(lower) == 0 {
+		return ft
+	}
+	bestIdx := 0
+	bestRank := uint8(255)
 	for i, c := range lower {
 		if c < 'a' || c > 'z' {
 			ft.anchorIdx = i
-			ft.anchor = c
+			ft.anchorLow = c
+			ft.anchorHigh = 0
 			return ft
 		}
+		if r := asciiLetterFreq[c-'a']; r < bestRank {
+			bestRank = r
+			bestIdx = i
+		}
 	}
+	ft.anchorIdx = bestIdx
+	ft.anchorLow = lower[bestIdx]
+	ft.anchorHigh = lower[bestIdx] - 32
 	return ft
 }
 
@@ -436,35 +456,51 @@ func (m *searchMatcher) matchesRecord(rec EntryRecord) (bool, string) {
 	if m == nil {
 		return true, truncateSnippet(rec.OutputText)
 	}
-	hay := rec.ToolName + "\n" + rec.Target + "\n" + rec.ArgumentsJSON + "\n" + rec.OutputText + "\n" + rec.ErrorCode + "\n" + rec.WorkingDir
+	fields := [6]string{rec.OutputText, rec.ArgumentsJSON, rec.ToolName, rec.Target, rec.ErrorCode, rec.WorkingDir}
 	if m.re != nil {
-		if !m.re.MatchString(hay) {
+		if !regexMatchesAny(m.re, fields[:]) {
 			return false, ""
 		}
-		return true, buildHighlightedSnippet(rec, m.re, nil, m.caseSensitive)
+		return true, buildHighlightedSnippet(rec, m)
 	}
-	targetHay := hay
-	if !m.caseSensitive {
-		targetHay = strings.ToLower(hay)
-	}
-	for _, term := range m.terms {
-		if !strings.Contains(targetHay, term) {
+	for i := range m.terms {
+		if !m.termMatchesAny(i, fields[:]) {
 			return false, ""
 		}
 	}
-	return true, buildHighlightedSnippet(rec, nil, m.terms, m.caseSensitive)
+	return true, buildHighlightedSnippet(rec, m)
 }
 
-func (r *segmentWindowReader) mergePaths(paths map[int]string) {
-	for k, v := range paths {
-		if _, ok := r.segPaths[k]; !ok {
-			r.segPaths[k] = v
+func regexMatchesAny(re *regexp.Regexp, fields []string) bool {
+	for _, s := range fields {
+		if s != "" && re.MatchString(s) {
+			return true
 		}
 	}
+	return false
 }
 
-func (r *segmentWindowReader) windowContainsMatch(e callIndexEntry, m *searchMatcher, skipSeg *int, skipStart, skipEnd *int64) ([]byte, bool) {
-	end := e.offset + int64(e.length)
+func (m *searchMatcher) termMatchesAny(idx int, fields []string) bool {
+	if m.caseSensitive {
+		term := m.terms[idx]
+		for _, s := range fields {
+			if s != "" && strings.Contains(s, term) {
+				return true
+			}
+		}
+		return false
+	}
+	ft := m.foldTerms[idx]
+	for _, s := range fields {
+		if s != "" && indexFoldString(s, ft) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *segmentWindowReader) windowContainsMatch(e callIndexEntry, m *searchMatcher, skipSeg *int32, skipStart, skipEnd *int64) ([]byte, bool) {
+	end := e.offset + int64(e.length())
 	if *skipSeg == e.segID && e.offset >= *skipStart && end <= *skipEnd {
 		return nil, false
 	}
@@ -486,40 +522,44 @@ func (r *segmentWindowReader) windowContainsMatch(e callIndexEntry, m *searchMat
 }
 
 type scanState struct {
-	sid        string
-	tool       string
-	tgt        string
-	errorsOnly bool
-	limit      int
-	scanned    int
-	skipSeg    int
-	skipStart  int64
-	skipEnd    int64
-	rdr        *segmentWindowReader
-	matcher    *searchMatcher
-	out        []EntrySummary
+	flt       indexFilter
+	limit     int
+	scanned   int
+	skipSeg   int32
+	skipStart int64
+	skipEnd   int64
+	rdr       *segmentWindowReader
+	matcher   *searchMatcher
+	out       []EntrySummary
 }
 
 func (s *Store) scanMatchingEntries(opts SearchOptions, m *searchMatcher, limit int) []EntrySummary {
 	s.idxMu.RLock()
 	cursor := len(s.entries)
+	flt, ok := s.resolveIndexFilterLocked(opts.SessionID, opts.ToolName, opts.Target, opts.ErrorsOnly)
+	var segs map[int32]*segmentMeta
+	if ok && cursor > 0 {
+		segs = make(map[int32]*segmentMeta, len(s.segments))
+		for id, seg := range s.segments {
+			segs[id] = seg
+		}
+	}
 	s.idxMu.RUnlock()
-	if cursor == 0 {
+	if !ok || cursor == 0 {
 		return []EntrySummary{}
 	}
 	st := &scanState{
-		sid: strings.TrimSpace(opts.SessionID), tool: strings.TrimSpace(opts.ToolName),
-		tgt: strings.TrimSpace(opts.Target), errorsOnly: opts.ErrorsOnly,
-		limit: limit, skipSeg: -1,
-		rdr:     newSegmentWindowReader(make(map[int]string, 4)),
+		flt:     flt,
+		limit:   limit,
+		skipSeg: -1,
+		rdr:     newSegmentWindowReader(segs),
 		matcher: m,
 		out:     make([]EntrySummary, 0, min(limit, 32)),
 	}
 	defer st.rdr.close()
-	batch := make([]callIndexEntry, 512)
+	var batch [512]callIndexEntry
 	for cursor > 0 && len(st.out) < st.limit && st.scanned < searchScanLimit {
-		startIdx, paths := s.copyEntryWindow(cursor, batch)
-		st.rdr.mergePaths(paths)
+		startIdx := s.copyEntryWindow(cursor, batch[:])
 		st.scanChunk(batch[:cursor-startIdx])
 		cursor = startIdx
 	}
@@ -529,7 +569,7 @@ func (s *Store) scanMatchingEntries(opts SearchOptions, m *searchMatcher, limit 
 func (st *scanState) scanChunk(chunk []callIndexEntry) {
 	for i := len(chunk) - 1; i >= 0 && len(st.out) < st.limit && st.scanned < searchScanLimit; i-- {
 		e := chunk[i]
-		if !indexEntryMatchesFilter(e, st.sid, st.tool, st.tgt, st.errorsOnly) {
+		if !indexEntryMatches(e, st.flt) {
 			continue
 		}
 		st.scanned++
@@ -558,53 +598,147 @@ func (st *scanState) matchEntry(e callIndexEntry) (EntrySummary, bool) {
 }
 
 func containsFoldTerm(hay []byte, ft foldTerm) bool {
-	n := len(ft.lower)
-	if n == 0 {
-		return true
-	}
-	if len(hay) < n {
-		return false
-	}
-	if ft.anchorIdx >= 0 {
-		return containsFoldAnchored(hay, ft)
-	}
-	return containsFoldAlpha(hay, ft.lower)
+	return indexFoldBytes(hay, ft) >= 0
 }
 
-func containsFoldAnchored(hay []byte, ft foldTerm) bool {
+func indexFoldBytes(hay []byte, ft foldTerm) int {
+	n := len(ft.lower)
+	if n == 0 {
+		return 0
+	}
+	if len(hay) < n {
+		return -1
+	}
+	if ft.anchorHigh == 0 {
+		return indexFoldSingleAnchorBytes(hay, ft)
+	}
+	return indexFoldDualAnchorBytes(hay, ft)
+}
+
+func indexFoldSingleAnchorBytes(hay []byte, ft foldTerm) int {
 	n := len(ft.lower)
 	pos := ft.anchorIdx
-	maxStart := len(hay) - n
-	for pos <= maxStart+ft.anchorIdx {
-		rel := bytes.IndexByte(hay[pos:], ft.anchor)
+	maxPos := len(hay) - n + ft.anchorIdx
+	for pos <= maxPos {
+		rel := bytes.IndexByte(hay[pos:], ft.anchorLow)
 		if rel < 0 {
-			return false
+			return -1
 		}
 		start := pos + rel - ft.anchorIdx
-		if start <= maxStart && matchFoldFull(hay[start:start+n], ft.lower) {
-			return true
+		if start+n <= len(hay) && matchFoldFullBytes(hay[start:start+n], ft.lower) {
+			return start
 		}
 		pos += rel + 1
 	}
-	return false
+	return -1
 }
 
-func containsFoldAlpha(hay, needleLower []byte) bool {
-	n := len(needleLower)
-	first := needleLower[0]
-	upper := first - 32
-	limit := len(hay) - n
-	for i := 0; i <= limit; i++ {
-		if hay[i]|0x20 == first || hay[i] == upper {
-			if matchFoldFull(hay[i:i+n], needleLower) {
-				return true
-			}
-		}
+func nextBytePos(hay []byte, pos, cur int, ch byte) int {
+	if cur != -2 && (cur < 0 || cur >= pos) {
+		return cur
 	}
-	return false
+	if rel := bytes.IndexByte(hay[pos:], ch); rel >= 0 {
+		return pos + rel
+	}
+	return -1
 }
 
-func matchFoldFull(seg, needleLower []byte) bool {
+func nextStrPos(hay string, pos, cur int, ch byte) int {
+	if cur != -2 && (cur < 0 || cur >= pos) {
+		return cur
+	}
+	if rel := strings.IndexByte(hay[pos:], ch); rel >= 0 {
+		return pos + rel
+	}
+	return -1
+}
+
+// indexFoldDualAnchorBytes uses stdlib AVX2/NEON bytes.IndexByte on both cases of the rarest letter.
+func indexFoldDualAnchorBytes(hay []byte, ft foldTerm) int {
+	n := len(ft.lower)
+	pos := ft.anchorIdx
+	maxPos := len(hay) - n + ft.anchorIdx
+	nextLo, nextHi := -2, -2
+	for pos <= maxPos {
+		nextLo = nextBytePos(hay, pos, nextLo, ft.anchorLow)
+		nextHi = nextBytePos(hay, pos, nextHi, ft.anchorHigh)
+		hit := minValidIdx(nextLo, nextHi)
+		if hit < 0 || hit > maxPos {
+			return -1
+		}
+		start := hit - ft.anchorIdx
+		if matchFoldFullBytes(hay[start:start+n], ft.lower) {
+			return start
+		}
+		pos = hit + 1
+	}
+	return -1
+}
+
+func indexFoldString(hay string, ft foldTerm) int {
+	n := len(ft.lower)
+	if n == 0 {
+		return 0
+	}
+	if len(hay) < n {
+		return -1
+	}
+	if ft.anchorHigh == 0 {
+		return indexFoldSingleAnchorString(hay, ft)
+	}
+	return indexFoldDualAnchorString(hay, ft)
+}
+
+func indexFoldSingleAnchorString(hay string, ft foldTerm) int {
+	n := len(ft.lower)
+	pos := ft.anchorIdx
+	maxPos := len(hay) - n + ft.anchorIdx
+	for pos <= maxPos {
+		rel := strings.IndexByte(hay[pos:], ft.anchorLow)
+		if rel < 0 {
+			return -1
+		}
+		start := pos + rel - ft.anchorIdx
+		if start+n <= len(hay) && matchFoldFullString(hay[start:start+n], ft.lower) {
+			return start
+		}
+		pos += rel + 1
+	}
+	return -1
+}
+
+func indexFoldDualAnchorString(hay string, ft foldTerm) int {
+	n := len(ft.lower)
+	pos := ft.anchorIdx
+	maxPos := len(hay) - n + ft.anchorIdx
+	nextLo, nextHi := -2, -2
+	for pos <= maxPos {
+		nextLo = nextStrPos(hay, pos, nextLo, ft.anchorLow)
+		nextHi = nextStrPos(hay, pos, nextHi, ft.anchorHigh)
+		hit := minValidIdx(nextLo, nextHi)
+		if hit < 0 || hit > maxPos {
+			return -1
+		}
+		start := hit - ft.anchorIdx
+		if matchFoldFullString(hay[start:start+n], ft.lower) {
+			return start
+		}
+		pos = hit + 1
+	}
+	return -1
+}
+
+func minValidIdx(a, b int) int {
+	if a < 0 {
+		return b
+	}
+	if b < 0 || a < b {
+		return a
+	}
+	return b
+}
+
+func matchFoldFullBytes(seg, needleLower []byte) bool {
 	for j := range needleLower {
 		c := seg[j]
 		if c >= 'A' && c <= 'Z' {
@@ -617,33 +751,49 @@ func matchFoldFull(seg, needleLower []byte) bool {
 	return true
 }
 
-func buildHighlightedSnippet(rec EntryRecord, re *regexp.Regexp, terms []string, caseSensitive bool) string {
-	for _, src := range []string{rec.OutputText, rec.ArgumentsJSON, rec.ErrorCode} {
+func matchFoldFullString(seg string, needleLower []byte) bool {
+	for j := range needleLower {
+		c := seg[j]
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		if c != needleLower[j] {
+			return false
+		}
+	}
+	return true
+}
+
+func buildHighlightedSnippet(rec EntryRecord, m *searchMatcher) string {
+	for _, src := range [3]string{rec.OutputText, rec.ArgumentsJSON, rec.ErrorCode} {
 		if src == "" {
 			continue
 		}
-		if start, end, ok := findSnippetSpan(src, re, terms, caseSensitive); ok {
+		if start, end, ok := findSnippetSpan(src, m); ok {
 			return formatSnippetWindow(src, start, end)
 		}
 	}
 	return truncateSnippet(rec.OutputText)
 }
 
-func findSnippetSpan(src string, re *regexp.Regexp, terms []string, caseSensitive bool) (int, int, bool) {
-	if re != nil {
-		loc := re.FindStringIndex(src)
-		if loc != nil {
+func findSnippetSpan(src string, m *searchMatcher) (int, int, bool) {
+	if m.re != nil {
+		if loc := m.re.FindStringIndex(src); loc != nil {
 			return loc[0], loc[1], true
 		}
 		return 0, 0, false
 	}
-	probe := src
-	if !caseSensitive {
-		probe = strings.ToLower(src)
+	if m.caseSensitive {
+		for _, term := range m.terms {
+			if idx := strings.Index(src, term); idx >= 0 {
+				return idx, min(len(src), idx+len(term)), true
+			}
+		}
+		return 0, 0, false
 	}
-	for _, term := range terms {
-		if idx := strings.Index(probe, term); idx >= 0 {
-			return idx, min(len(src), idx+len(term)), true
+	for i := range m.foldTerms {
+		if idx := indexFoldString(src, m.foldTerms[i]); idx >= 0 {
+			return idx, min(len(src), idx+len(m.foldTerms[i].lower)), true
 		}
 	}
 	return 0, 0, false
@@ -699,11 +849,11 @@ func (s *Store) ExportJSONL(w io.Writer, sessionID, toolName, target string, err
 	if limit <= 0 || limit > 5000 {
 		limit = 1000
 	}
-	candidates, segPaths := s.collectRecentCandidates(sessionID, toolName, target, errorsOnly, limit)
+	candidates, segs := s.collectRecentCandidates(sessionID, toolName, target, errorsOnly, limit)
 	if len(candidates) == 0 {
 		return 0, nil
 	}
-	rdr := newSegmentWindowReader(segPaths)
+	rdr := newSegmentWindowReader(segs)
 	defer rdr.close()
 	bw := bufio.NewWriterSize(w, 32*1024)
 	enc := json.NewEncoder(bw)

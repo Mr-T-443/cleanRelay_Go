@@ -169,7 +169,7 @@ func stringFieldNeedsUpdate(cur, next string) bool {
 }
 
 func applyClientUpdate(rec *ClientRecord, u ClientUpdate) bool {
-	pairs := [][2]*string{
+	pairs := [12][2]*string{
 		{&rec.Name, &u.Name}, {&rec.Version, &u.Version}, {&rec.Protocol, &u.Protocol},
 		{&rec.Transport, &u.Transport}, {&rec.PeerAddr, &u.PeerAddr}, {&rec.Ingress, &u.Ingress},
 		{&rec.UserAgent, &u.UserAgent}, {&rec.Origin, &u.Origin}, {&rec.Country, &u.Country},
@@ -201,7 +201,7 @@ func setIfChanged(dst *string, val string) bool {
 	return true
 }
 
-func (h *Hub) recordClientAuditLocked(entry AuditEntry) {
+func (h *Hub) recordClientAuditLocked(entry AuditEntry, nowNs int64) {
 	if entry.SessionID == "" {
 		return
 	}
@@ -225,7 +225,7 @@ func (h *Hub) recordClientAuditLocked(entry AuditEntry) {
 	if entry.Tool != "" {
 		st.rec.LastTool = entry.Tool
 	}
-	st.lastSeenNs.Store(time.Now().UnixNano())
+	st.lastSeenNs.Store(nowNs)
 }
 
 func isAuditFailureStatus(status string) bool {

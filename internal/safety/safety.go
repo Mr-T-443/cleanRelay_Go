@@ -271,7 +271,8 @@ func isDestructiveGitOp(args []string) bool {
 }
 
 func (e *Evaluator) evalPaths(in Input, mutating bool) Verdict {
-	for _, p := range []string{in.ResolvedPath, in.ResolvedDest} {
+	paths := [2]string{in.ResolvedPath, in.ResolvedDest}
+	for _, p := range paths {
 		if p == "" {
 			continue
 		}
@@ -283,7 +284,7 @@ func (e *Evaluator) evalPaths(in Input, mutating bool) Verdict {
 }
 
 func (e *Evaluator) checkOnePath(resolved string, mutating bool) Verdict {
-	clean := filepath.Clean(resolved)
+	clean := cleanPathFast(resolved)
 	slash := toLowerSlash(clean)
 
 	if e.policy.BlockCredentials {
@@ -298,6 +299,14 @@ func (e *Evaluator) checkOnePath(resolved string, mutating bool) Verdict {
 		}
 	}
 	return Verdict{Action: ActionAllow}
+}
+
+func cleanPathFast(p string) string {
+	if filepath.Separator == '/' && len(p) > 1 && p[0] == '/' && p[len(p)-1] != '/' &&
+		!strings.Contains(p, "//") && !strings.Contains(p, "/.") {
+		return p
+	}
+	return filepath.Clean(p)
 }
 
 func (e *Evaluator) checkCredentialPath(clean, slash string, mutating bool) Verdict {
@@ -387,6 +396,9 @@ var sensitiveCredMarkers = []struct {
 }
 
 func isSensitiveCredentialPath(slash string) bool {
+	if !strings.Contains(slash, "/.") && !strings.Contains(slash, "/etc/") {
+		return false
+	}
 	for _, m := range sensitiveCredMarkers {
 		if strings.Contains(slash, m.needle) || (m.suffix != m.needle && strings.HasSuffix(slash, m.suffix)) {
 			return true
@@ -396,9 +408,17 @@ func isSensitiveCredentialPath(slash string) bool {
 }
 
 func isEnvOrKeyFile(base string) bool {
-	return base == ".env" || strings.HasPrefix(base, ".env.") ||
-		strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") ||
-		strings.HasSuffix(base, ".p12")
+	if len(base) < 4 {
+		return false
+	}
+	if base[0] == '.' {
+		return base == ".env" || strings.HasPrefix(base, ".env.")
+	}
+	last := base[len(base)-1]
+	if last != 'm' && last != 'y' && last != '2' {
+		return false
+	}
+	return strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".p12")
 }
 
 var systemPathPrefixes = []string{

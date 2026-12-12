@@ -49,10 +49,14 @@ func (s *Server) handleRead(ctx context.Context, in readInput) (*mcp.CallToolRes
 			Path: in.Path, Start: in.Start, End: in.End, Numbered: in.Numbered,
 			Tree: in.Tree, Depth: in.Depth, Info: in.Info, DiffWith: in.DiffWith, Refresh: in.Refresh,
 		}
-		return s.runTool(ctx, "read", in.Path, in, false, nil, func() (string, bool, error) {
+		var hint resolvedPathHint
+		return s.runToolWithHint(ctx, "read", in.Path, in, false, nil, &hint, func() (string, bool, error) {
 			if execx.IsRemoteTarget(in.Target) {
 				num := in.Numbered == nil || *in.Numbered
 				return s.remoteReadCached(ctx, in.Target, in.Path, in.Start, in.End, num, in.Tree, in.Depth, in.Info, in.Refresh)
+			}
+			if hint.ok && hint.raw == in.Path {
+				return s.fs.ReadResolved(ctx, p, hint.resolved, hint.stat)
 			}
 			return s.fs.Read(ctx, p)
 		})
@@ -88,7 +92,12 @@ func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolR
 			out, hit, err := s.fs.Read(c, rp)
 			return itemRes{path: p, out: out, hit: hit, err: err}
 		})
+		totalLen := 64
+		for _, r := range res {
+			totalLen += len(r.path) + len(r.out) + 24
+		}
 		var sb strings.Builder
+		sb.Grow(totalLen)
 		anyHit, errs := false, 0
 		for _, r := range res {
 			if r.hit {
@@ -96,10 +105,18 @@ func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolR
 			}
 			if r.err != nil {
 				errs++
-				fmt.Fprintf(&sb, "=== %s [ERR] ===\n%s\n\n", r.path, r.err.Error())
+				sb.WriteString("=== ")
+				sb.WriteString(r.path)
+				sb.WriteString(" [ERR] ===\n")
+				sb.WriteString(r.err.Error())
+				sb.WriteString("\n\n")
 				continue
 			}
-			fmt.Fprintf(&sb, "=== %s ===\n%s\n", r.path, r.out)
+			sb.WriteString("=== ")
+			sb.WriteString(r.path)
+			sb.WriteString(" ===\n")
+			sb.WriteString(r.out)
+			sb.WriteByte('\n')
 		}
 		s.hub.Log(telemetry.LevelDebug, "CONC", "read batch done count=%d errs=%d (%dms)", len(in.Paths), errs, time.Since(t0).Milliseconds())
 		body := formatBatchHeader("read", len(in.Paths), errs) + sb.String()
@@ -116,19 +133,24 @@ func (s *Server) handleWrite(ctx context.Context, in writeInput) (*mcp.CallToolR
 			Path: in.Path, Content: in.Content, Old: in.Old, New: in.New,
 			Edits: in.Edits, Start: in.Start, End: in.End, Append: in.Append, DryRun: in.DryRun, Diff: in.Diff,
 		}
-		return s.runTool(ctx, "write", in.Path, in, !in.DryRun,
+		var hint resolvedPathHint
+		return s.runToolWithHint(ctx, "write", in.Path, in, !in.DryRun,
 			func() (string, string, string, error) {
 				if execx.IsRemoteTarget(in.Target) {
 					return in.Path, fmt.Sprintf("Remote write [%s] %s", in.Target, in.Path), "", nil
 				}
 				return s.fs.PreviewWrite(p)
-			},
+			}, &hint,
 			func() (string, bool, error) {
 				if execx.IsRemoteTarget(in.Target) {
 					out, err := s.writeRemoteFile(ctx, in.Target, p)
 					return out, false, err
 				}
-				unlock := s.pathLock.Lock(s.resolveForSafety(in.Path))
+				lockPath := hint.resolved
+				if !hint.ok || hint.raw != in.Path {
+					lockPath = s.resolveForSafety(in.Path)
+				}
+				unlock := s.pathLock.Lock(lockPath)
 				defer unlock()
 				out, err := s.fs.Write(p)
 				return out, false, err

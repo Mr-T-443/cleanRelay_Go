@@ -682,20 +682,44 @@ func (c *WorkspaceCache) Stats() Metrics {
 }
 
 func (c *WorkspaceCache) topHotLocked(limit int) []HotFile {
-	out := make([]HotFile, 0, len(c.files))
+	if limit <= 0 || len(c.files) == 0 {
+		return []HotFile{}
+	}
+	out := make([]HotFile, 0, min(limit, len(c.files)))
+	prefixLen := len(c.watchRoot)
 	for _, el := range c.files {
 		n := el.Value.(*fileNode)
-		rel := n.key
-		if c.watchRoot != "" && strings.HasPrefix(rel, c.watchRoot+string(filepath.Separator)) {
-			rel = rel[len(c.watchRoot)+1:]
-		} else {
-			rel = filepath.Base(rel)
+		hits := n.hits.Load()
+		if len(out) == limit && hits <= out[limit-1].Hits {
+			continue
 		}
-		out = append(out, HotFile{Path: filepath.ToSlash(rel), Hits: n.hits.Load(), Bytes: n.snap.Size})
+		item := HotFile{Path: hotRelPath(n.key, c.watchRoot, prefixLen), Hits: hits, Bytes: n.snap.Size}
+		out = insertTopHot(out, item, limit)
 	}
-	slices.SortFunc(out, func(a, b HotFile) int { return int(b.Hits - a.Hits) })
-	if len(out) > limit {
-		out = out[:limit]
+	return out
+}
+
+func hotRelPath(full, watchRoot string, prefixLen int) string {
+	rel := full
+	if prefixLen > 0 && len(rel) > prefixLen && rel[prefixLen] == filepath.Separator && strings.HasPrefix(rel, watchRoot) {
+		rel = rel[prefixLen+1:]
+	} else {
+		rel = filepath.Base(rel)
+	}
+	if filepath.Separator == '/' {
+		return rel
+	}
+	return filepath.ToSlash(rel)
+}
+
+func insertTopHot(out []HotFile, item HotFile, limit int) []HotFile {
+	if len(out) < limit {
+		out = append(out, item)
+	} else {
+		out[limit-1] = item
+	}
+	for i := len(out) - 1; i > 0 && out[i].Hits > out[i-1].Hits; i-- {
+		out[i], out[i-1] = out[i-1], out[i]
 	}
 	return out
 }

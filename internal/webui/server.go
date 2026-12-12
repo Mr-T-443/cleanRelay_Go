@@ -46,9 +46,17 @@ var (
 	hdrNoSniff       = []string{"nosniff"}
 	hdrNoReferrer    = []string{"no-referrer"}
 	hdrAdminCSP      = []string{"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:"}
+	hdrCORSOrigin    = []string{"*"}
+	hdrCORSMethods   = []string{"GET, POST, OPTIONS, DELETE, HEAD"}
+	hdrCORSHeaders   = []string{"Content-Type, Authorization, Mcp-Session-Id, x-cleanrelay-token, x-web2pc-token, MCP-Protocol-Version"}
+	hdrCORSExpose    = []string{"Mcp-Session-Id"}
+	hdrCORSMaxAge    = []string{"86400"}
+	respNotFoundJSON = []byte("{\"error\":\"not found\"}\n")
+	respUnauthJSON   = []byte("{\"error\":\"unauthorized\"}\n")
 	hdrKeyPNA        = http.CanonicalHeaderKey("Access-Control-Request-Private-Network")
 	hdrKeySecFetch   = http.CanonicalHeaderKey("Sec-Fetch-Site")
 	hdrKeyAdmin      = http.CanonicalHeaderKey("X-Web2Pc-Admin")
+	hdrKeyAcceptEnc  = http.CanonicalHeaderKey("Accept-Encoding")
 	hdrTunnelKeys    = []string{
 		http.CanonicalHeaderKey("Cf-Connecting-Ip"),
 		http.CanonicalHeaderKey("Cf-Ray"),
@@ -60,6 +68,22 @@ var (
 	tailscaleV4Prefix = netip.MustParsePrefix("100.64.0.0/10")
 	tailscaleV6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 )
+
+type cachedLANPrefixes struct {
+	exp      time.Time
+	prefixes []netip.Prefix
+}
+
+type cachedStateSnap struct {
+	key    stateCacheKey
+	ver    string
+	verHdr []string
+	at     time.Time
+	raw    []byte
+	rawLen []string
+	gz     []byte
+	gzLen  []string
+}
 
 type Server struct {
 	port         int
@@ -88,18 +112,12 @@ type Server struct {
 	picking atomic.Bool
 	series  seriesRing
 
-	lanNetsMu  sync.Mutex
-	lanNetsExp time.Time
-	lanNets    []*net.IPNet
+	lanNetsMu sync.Mutex
+	lanCache  atomic.Pointer[cachedLANPrefixes]
 
 	uiVer        atomic.Uint64
 	stateBuildMu sync.Mutex
-	stateCacheMu sync.RWMutex
-	stateKey     stateCacheKey
-	stateVerStr  string
-	stateAt      time.Time
-	stateBody    []byte
-	stateGzip    []byte
+	stateCache   atomic.Pointer[cachedStateSnap]
 }
 
 const stateCacheTTL = 250 * time.Millisecond
@@ -413,17 +431,24 @@ func (s *Server) securityPreflight(w http.ResponseWriter, r *http.Request) bool 
 
 func applyCORS(w http.ResponseWriter, p string) {
 	if p == "/mcp" || p == "/sse" || p == "/messages" || strings.HasPrefix(p, "/.well-known/") {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS, DELETE, HEAD")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, x-cleanrelay-token, x-web2pc-token, MCP-Protocol-Version")
-		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
-		w.Header().Set("Access-Control-Max-Age", "86400")
+		h := w.Header()
+		h["Access-Control-Allow-Origin"] = hdrCORSOrigin
+		h["Access-Control-Allow-Methods"] = hdrCORSMethods
+		h["Access-Control-Allow-Headers"] = hdrCORSHeaders
+		h["Access-Control-Expose-Headers"] = hdrCORSExpose
+		h["Access-Control-Max-Age"] = hdrCORSMaxAge
 	}
 }
 
 func isAdminPath(p string) bool {
 	return p == "/" || strings.HasPrefix(p, "/assets/") || p == "/favicon.svg" ||
 		strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/ws/") || strings.HasPrefix(p, "/debug/")
+}
+
+func writeStaticJSON(w http.ResponseWriter, code int, body []byte) {
+	w.Header()["Content-Type"] = hdrJSONContent
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
 }
 
 func (s *Server) authorizeRequest(w http.ResponseWriter, r *http.Request, pathToken string) bool {
@@ -435,7 +460,7 @@ func (s *Server) authorizeRequest(w http.ResponseWriter, r *http.Request, pathTo
 		if p == "/mcp" {
 			w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.BaseURL(r)))
 		}
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		writeStaticJSON(w, http.StatusUnauthorized, respUnauthJSON)
 		return false
 	}
 	return true
@@ -443,7 +468,7 @@ func (s *Server) authorizeRequest(w http.ResponseWriter, r *http.Request, pathTo
 
 func (s *Server) authorizeAdminAPI(w http.ResponseWriter, r *http.Request, p string) bool {
 	if !s.isLocalAdmin(r) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		writeStaticJSON(w, http.StatusNotFound, respNotFoundJSON)
 		return false
 	}
 	h := w.Header()
@@ -459,7 +484,7 @@ func (s *Server) authorizeAdminAPI(w http.ResponseWriter, r *http.Request, p str
 		sec = r.URL.Query().Get("admin")
 	}
 	if !s.auth.CheckAdmin(sec) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		writeStaticJSON(w, http.StatusUnauthorized, respUnauthJSON)
 		return false
 	}
 	return true
@@ -611,28 +636,28 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		tunnelURL:   tun.PublicURL,
 	}
 	sinceVer := extractSinceVer(r.URL.RawQuery)
-	wantsGzip := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
-	if raw, gz, ver, ok := s.getCachedState(key); ok {
-		w.Header().Set("X-State-Ver", ver)
-		if sinceVer != "" && sinceVer == ver {
+	wantsGzip := strings.Contains(firstHeaderVal(r.Header, hdrKeyAcceptEnc), "gzip")
+	if snap := s.getCachedState(key); snap != nil {
+		w.Header()["X-State-Ver"] = snap.verHdr
+		if sinceVer != "" && sinceVer == snap.ver {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		writeStateJSON(w, raw, gz, wantsGzip)
+		writeStateSnap(w, snap, wantsGzip)
 		return
 	}
 	ver := key.tag()
-	w.Header().Set("X-State-Ver", ver)
+	w.Header()["X-State-Ver"] = []string{ver}
 	if sinceVer != "" && sinceVer == ver {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	raw, gz, err := s.rebuildStateSingleflight(key, ver, tun, histStats)
+	snap, err := s.rebuildStateSingleflight(key, ver, tun, histStats)
 	if err != nil {
 		http.Error(w, `{"error":"encode failed"}`, http.StatusInternalServerError)
 		return
 	}
-	writeStateJSON(w, raw, gz, wantsGzip)
+	writeStateSnap(w, snap, wantsGzip)
 }
 
 func extractSinceVer(rawQuery string) string {
@@ -649,38 +674,54 @@ func extractSinceVer(rawQuery string) string {
 	return strings.TrimSpace(q.Get("since_ver"))
 }
 
-func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) ([]byte, []byte, error) {
+func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) (*cachedStateSnap, error) {
 	s.stateBuildMu.Lock()
 	defer s.stateBuildMu.Unlock()
-	if raw, gz, _, ok := s.getCachedState(key); ok {
-		return raw, gz, nil
+	if snap := s.getCachedState(key); snap != nil {
+		return snap, nil
 	}
-	b, err := json.Marshal(s.buildStateResponse(ver, tun, histStats))
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(s.buildStateResponse(ver, tun, histStats))
 	if err != nil {
-		return nil, nil, err
+		if buf.Cap() <= 1024*1024 {
+			jsonBufPool.Put(buf)
+		}
+		return nil, err
+	}
+	rawSlice := buf.Bytes()
+	if len(rawSlice) > 0 && rawSlice[len(rawSlice)-1] == '\n' {
+		rawSlice = rawSlice[:len(rawSlice)-1]
+	}
+	b := bytes.Clone(rawSlice)
+	if buf.Cap() <= 1024*1024 {
+		jsonBufPool.Put(buf)
 	}
 	gz := compressGzipFast(b)
-	s.putCachedState(key, ver, b, gz)
-	return b, gz, nil
-}
-
-func (s *Server) getCachedState(key stateCacheKey) ([]byte, []byte, string, bool) {
-	s.stateCacheMu.RLock()
-	defer s.stateCacheMu.RUnlock()
-	if s.stateBody != nil && s.stateKey == key && time.Since(s.stateAt) < stateCacheTTL {
-		return s.stateBody, s.stateGzip, s.stateVerStr, true
+	snap := &cachedStateSnap{
+		key:    key,
+		ver:    ver,
+		verHdr: []string{ver},
+		at:     time.Now(),
+		raw:    b,
+		rawLen: []string{strconv.Itoa(len(b))},
+		gz:     gz,
 	}
-	return nil, nil, "", false
+	if len(gz) > 0 {
+		snap.gzLen = []string{strconv.Itoa(len(gz))}
+	}
+	s.stateCache.Store(snap)
+	return snap, nil
 }
 
-func (s *Server) putCachedState(key stateCacheKey, ver string, body, gz []byte) {
-	s.stateCacheMu.Lock()
-	s.stateKey = key
-	s.stateVerStr = ver
-	s.stateAt = time.Now()
-	s.stateBody = body
-	s.stateGzip = gz
-	s.stateCacheMu.Unlock()
+func (s *Server) getCachedState(key stateCacheKey) *cachedStateSnap {
+	snap := s.stateCache.Load()
+	if snap != nil && snap.key == key && time.Since(snap.at) < stateCacheTTL {
+		return snap
+	}
+	return nil
 }
 
 func (s *Server) buildStateResponse(ver string, tun tunnel.State, histStats history.Stats) stateResponse {
@@ -1063,14 +1104,59 @@ type logsResponse struct {
 }
 
 func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	limit := parseQueryIntFromValues(q, "limit", 500)
-	entries := s.hub.FilterLogs(q.Get("level"), q.Get("component"), q.Get("device"), q.Get("session_id"), q.Get("tool"), q.Get("q"), limit)
+	level, comp, dev, sid, tool, qStr, limit := parseLogFilterQuery(r.URL.RawQuery)
+	entries := s.hub.FilterLogs(level, comp, dev, sid, tool, qStr, limit)
 	writeJSON(w, http.StatusOK, logsResponse{
 		Logs:       entries,
 		Level:      s.hub.Level(),
 		MaxEntries: s.hub.MaxLogs(),
 	})
+}
+
+func parseLogFilterQuery(raw string) (level, comp, dev, sid, tool, qStr string, limit int) {
+	limit = 500
+	if raw == "" {
+		return
+	}
+	if strings.IndexByte(raw, '%') >= 0 || strings.IndexByte(raw, '+') >= 0 {
+		q, err := url.ParseQuery(raw)
+		if err != nil {
+			return
+		}
+		return q.Get("level"), q.Get("component"), q.Get("device"), q.Get("session_id"), q.Get("tool"), q.Get("q"), parseQueryIntFromValues(q, "limit", 500)
+	}
+	rest := raw
+	for rest != "" {
+		var pair string
+		pair, rest, _ = strings.Cut(rest, "&")
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		assignLogQueryField(k, v, &level, &comp, &dev, &sid, &tool, &qStr, &limit)
+	}
+	return
+}
+
+func assignLogQueryField(k, v string, level, comp, dev, sid, tool, qStr *string, limit *int) {
+	switch k {
+	case "level":
+		*level = v
+	case "component":
+		*comp = v
+	case "device":
+		*dev = v
+	case "session_id":
+		*sid = v
+	case "tool":
+		*tool = v
+	case "q":
+		*qStr = v
+	case "limit":
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			*limit = n
+		}
+	}
 }
 
 func (s *Server) handleClearAudit(w http.ResponseWriter, _ *http.Request) {
@@ -1167,36 +1253,52 @@ func parseRemoteAddr(remoteAddr string) (netip.Addr, bool) {
 }
 
 func (s *Server) inLocalInterfaceSubnet(addr netip.Addr) bool {
-	nets := s.cachedLocalNets()
-	ip := net.IP(addr.AsSlice())
-	for _, ipNet := range nets {
-		if ipNet.Contains(ip) {
+	for _, pfx := range s.cachedLocalPrefixes() {
+		if pfx.Contains(addr) {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Server) cachedLocalNets() []*net.IPNet {
+func (s *Server) cachedLocalPrefixes() []netip.Prefix {
 	now := time.Now()
+	if cur := s.lanCache.Load(); cur != nil && now.Before(cur.exp) {
+		return cur.prefixes
+	}
 	s.lanNetsMu.Lock()
 	defer s.lanNetsMu.Unlock()
-	if now.Before(s.lanNetsExp) && s.lanNets != nil {
-		return s.lanNets
+	if cur := s.lanCache.Load(); cur != nil && now.Before(cur.exp) {
+		return cur.prefixes
 	}
+	out, ok := collectLocalInterfacePrefixes()
+	if !ok {
+		if cur := s.lanCache.Load(); cur != nil {
+			return cur.prefixes
+		}
+		return nil
+	}
+	s.lanCache.Store(&cachedLANPrefixes{exp: now.Add(15 * time.Second), prefixes: out})
+	return out
+}
+
+func collectLocalInterfacePrefixes() ([]netip.Prefix, bool) {
 	ifaces, err := net.InterfaceAddrs()
 	if err != nil {
-		return s.lanNets
+		return nil, false
 	}
-	out := make([]*net.IPNet, 0, len(ifaces))
+	out := make([]netip.Prefix, 0, len(ifaces))
 	for _, ifa := range ifaces {
-		if ipNet, ok := ifa.(*net.IPNet); ok && !ipNet.IP.IsLoopback() {
-			out = append(out, ipNet)
+		ipNet, ok := ifa.(*net.IPNet)
+		if !ok || ipNet.IP.IsLoopback() {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(ipNet.IP); ok {
+			ones, _ := ipNet.Mask.Size()
+			out = append(out, netip.PrefixFrom(addr.Unmap(), ones))
 		}
 	}
-	s.lanNets = out
-	s.lanNetsExp = now.Add(15 * time.Second)
-	return out
+	return out, true
 }
 
 func (s *Server) hostAllowed(r *http.Request) bool {
@@ -1284,20 +1386,20 @@ func compressGzipFast(raw []byte) []byte {
 	return buf.Bytes()
 }
 
-func writeStateJSON(w http.ResponseWriter, raw, gz []byte, wantsGzip bool) {
+func writeStateSnap(w http.ResponseWriter, snap *cachedStateSnap, wantsGzip bool) {
 	h := w.Header()
 	h["Content-Type"] = hdrJSONContent
 	h["Vary"] = hdrVaryAcceptEncoding
-	if wantsGzip && len(gz) > 0 {
+	if wantsGzip && len(snap.gz) > 0 {
 		h["Content-Encoding"] = hdrGzipEncoding
-		h["Content-Length"] = []string{strconv.Itoa(len(gz))}
+		h["Content-Length"] = snap.gzLen
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(gz)
+		_, _ = w.Write(snap.gz)
 		return
 	}
-	h["Content-Length"] = []string{strconv.Itoa(len(raw))}
+	h["Content-Length"] = snap.rawLen
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
+	_, _ = w.Write(snap.raw)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

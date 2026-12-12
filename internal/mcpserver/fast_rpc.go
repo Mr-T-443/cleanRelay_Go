@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"cleanrelay/internal/history"
 	"cleanrelay/internal/telemetry"
@@ -29,16 +30,17 @@ var (
 )
 
 type directCallMeta struct {
+	remote  remoteMeta
 	meta    map[string]any
 	header  http.Header
 	rawArgs json.RawMessage
 }
 
-type fastRPCRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params"`
+type fastRPCEnvelope struct {
+	JSONRPC string             `json:"jsonrpc"`
+	ID      json.RawMessage    `json:"id"`
+	Method  string             `json:"method"`
+	Params  fastCallToolParams `json:"params"`
 }
 
 type fastCallToolParams struct {
@@ -47,22 +49,6 @@ type fastCallToolParams struct {
 	Meta           map[string]any  `json:"_meta"`
 	InputResponses json.RawMessage `json:"inputResponses"`
 	RequestState   string          `json:"requestState"`
-}
-
-type fastRPCResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  fastCallResult  `json:"result"`
-}
-
-type fastCallResult struct {
-	Content []fastTextContent `json:"content"`
-	IsError bool              `json:"isError,omitempty"`
-}
-
-type fastTextContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
 }
 
 type fastToolFn func(*Server, context.Context, remoteMeta, []byte) (*mcp.CallToolResult, bool, error)
@@ -78,9 +64,9 @@ var fastToolHandlers = map[string]fastToolFn{
 }
 
 // tryFastMCPPost serves stateless single JSON-RPC 2.0 tools/call requests directly using
-// stdlib encoding/json and pooled buffers, avoiding per-request ephemeral SDK session/transport
-// setup and 32 KiB decoder allocations. Returns false (with r.Body restored) on any non-fast
-// method, batch array, invalid header, or parse/validation edge case so go-sdk handles it identically.
+// single-pass envelope decoding, pooled buffers, and zero-reflection JSON-RPC encoding.
+// Returns false (with r.Body restored) on any non-fast method, batch array, invalid header,
+// or parse/validation edge case so go-sdk handles it identically.
 func (s *Server) tryFastMCPPost(w http.ResponseWriter, r *http.Request) bool {
 	if !fastRPCHeadersOK(r) {
 		return false
@@ -91,24 +77,24 @@ func (s *Server) tryFastMCPPost(w http.ResponseWriter, r *http.Request) bool {
 	}
 	defer recycleRPCBuf(buf)
 
-	env, params, ok := parseFastToolEnvelope(buf.Bytes())
+	env, ok := parseFastToolEnvelope(buf.Bytes())
 	if !ok {
 		restoreRequestBody(r, bytes.Clone(buf.Bytes()))
 		return false
 	}
-	handler, ok := fastToolHandlers[params.Name]
+	handler, ok := fastToolHandlers[env.Params.Name]
 	if !ok {
 		restoreRequestBody(r, bytes.Clone(buf.Bytes()))
 		return false
 	}
 	meta := extractRemoteMeta(r, "streamable-http")
-	ctx := context.WithValue(r.Context(), remoteCtxKey, meta)
-	ctx = context.WithValue(ctx, directMetaCtxKey, directCallMeta{
-		meta:    params.Meta,
+	ctx := context.WithValue(r.Context(), directMetaCtxKey, directCallMeta{
+		remote:  meta,
+		meta:    env.Params.Meta,
 		header:  r.Header,
-		rawArgs: params.Arguments,
+		rawArgs: env.Params.Arguments,
 	})
-	res, handled, err := handler(s, ctx, meta, normalizeFastArgs(params.Arguments))
+	res, handled, err := handler(s, ctx, meta, normalizeFastArgs(env.Params.Arguments))
 	if !handled || err != nil {
 		restoreRequestBody(r, bytes.Clone(buf.Bytes()))
 		return false
@@ -117,20 +103,19 @@ func (s *Server) tryFastMCPPost(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func parseFastToolEnvelope(raw []byte) (fastRPCRequest, fastCallToolParams, bool) {
+func parseFastToolEnvelope(raw []byte) (fastRPCEnvelope, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) < 2 || trimmed[0] != '{' {
-		return fastRPCRequest{}, fastCallToolParams{}, false
+		return fastRPCEnvelope{}, false
 	}
-	var env fastRPCRequest
-	if err := json.Unmarshal(trimmed, &env); err != nil || !isFastToolCall(env) {
-		return fastRPCRequest{}, fastCallToolParams{}, false
+	var env fastRPCEnvelope
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return fastRPCEnvelope{}, false
 	}
-	var params fastCallToolParams
-	if err := json.Unmarshal(env.Params, &params); err != nil || !isFastCallParams(params) {
-		return fastRPCRequest{}, fastCallToolParams{}, false
+	if !isFastToolCall(env) || !isFastCallParams(env.Params) {
+		return fastRPCEnvelope{}, false
 	}
-	return env, params, true
+	return env, true
 }
 
 func fastHandleRead(s *Server, ctx context.Context, meta remoteMeta, args []byte) (*mcp.CallToolResult, bool, error) {
@@ -233,7 +218,10 @@ func readBoundedFastBody(r *http.Request) (*bytes.Buffer, bool) {
 	}
 	buf := rpcBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	n, err := io.Copy(buf, io.LimitReader(r.Body, maxFastRPCBodyBytes+1))
+	if r.ContentLength > 0 {
+		buf.Grow(int(r.ContentLength) + 1)
+	}
+	n, err := buf.ReadFrom(io.LimitReader(r.Body, maxFastRPCBodyBytes+1))
 	if err != nil || n > maxFastRPCBodyBytes {
 		data := bytes.Clone(buf.Bytes())
 		recycleRPCBuf(buf)
@@ -248,7 +236,7 @@ func restoreRequestBody(r *http.Request, raw []byte) {
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 }
 
-func isFastToolCall(env fastRPCRequest) bool {
+func isFastToolCall(env fastRPCEnvelope) bool {
 	if env.JSONRPC != "2.0" || env.Method != "tools/call" || len(env.ID) == 0 {
 		return false
 	}
@@ -290,31 +278,103 @@ func (s *Server) recordFastToolSession(meta remoteMeta, toolName string) {
 }
 
 func writeFastRPCResult(w http.ResponseWriter, id json.RawMessage, res *mcp.CallToolResult) {
-	content := make([]fastTextContent, 0, len(res.Content))
-	for _, c := range res.Content {
-		if tc, ok := c.(*mcp.TextContent); ok {
-			content = append(content, fastTextContent{Type: "text", Text: tc.Text})
-		}
-	}
 	buf := rpcBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	enc := json.NewEncoder(buf)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(fastRPCResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Result:  fastCallResult{Content: content, IsError: res.IsError},
-	})
-	b := buf.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
-	}
+	out := encodeFastRPCResponse(buf.AvailableBuffer(), id, res)
 	h := w.Header()
 	h["Content-Type"] = hdrJSONBytes
-	h["Content-Length"] = []string{strconv.Itoa(len(b))}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(b)
+	if len(out) > 2048 {
+		h["Content-Length"] = []string{strconv.Itoa(len(out))}
+		w.WriteHeader(http.StatusOK)
+	}
+	_, _ = w.Write(out)
+	buf.Write(out[:0])
 	recycleRPCBuf(buf)
+}
+
+func encodeFastRPCResponse(dst []byte, id json.RawMessage, res *mcp.CallToolResult) []byte {
+	dst = append(dst, `{"jsonrpc":"2.0","id":`...)
+	dst = append(dst, bytes.TrimSpace(id)...)
+	dst = append(dst, `,"result":{"content":[`...)
+	first := true
+	for _, c := range res.Content {
+		tc, ok := c.(*mcp.TextContent)
+		if !ok {
+			continue
+		}
+		if !first {
+			dst = append(dst, ',')
+		}
+		first = false
+		dst = append(dst, `{"type":"text","text":`...)
+		dst = appendFastJSONString(dst, tc.Text)
+		dst = append(dst, '}')
+	}
+	dst = append(dst, ']')
+	if res.IsError {
+		dst = append(dst, `,"isError":true`...)
+	}
+	return append(dst, "}}"...)
+}
+
+const rpcHexDigits = "0123456789abcdef"
+
+func appendFastJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b >= 0x20 && b < utf8.RuneSelf && b != '"' && b != '\\' {
+			i++
+			continue
+		}
+		if start < i {
+			dst = append(dst, s[start:i]...)
+		}
+		var step int
+		dst, step = appendFastJSONSpecial(dst, s, i, b)
+		i += step
+		start = i
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+func appendFastJSONSpecial(dst []byte, s string, i int, b byte) ([]byte, int) {
+	if b < utf8.RuneSelf {
+		return appendFastJSONEscapeByte(dst, b), 1
+	}
+	r, size := utf8.DecodeRuneInString(s[i:])
+	if r == utf8.RuneError && size == 1 {
+		return append(dst, `\ufffd`...), 1
+	}
+	if r == '\u2028' || r == '\u2029' {
+		return append(dst, '\\', 'u', '2', '0', '2', rpcHexDigits[r&0xF]), size
+	}
+	return append(dst, s[i:i+size]...), size
+}
+
+func appendFastJSONEscapeByte(dst []byte, b byte) []byte {
+	switch b {
+	case '"':
+		return append(dst, `\"`...)
+	case '\\':
+		return append(dst, `\\`...)
+	case '\b':
+		return append(dst, `\b`...)
+	case '\f':
+		return append(dst, `\f`...)
+	case '\n':
+		return append(dst, `\n`...)
+	case '\r':
+		return append(dst, `\r`...)
+	case '\t':
+		return append(dst, `\t`...)
+	default:
+		return append(dst, '\\', 'u', '0', '0', rpcHexDigits[b>>4], rpcHexDigits[b&0xF])
+	}
 }
 
 func recycleRPCBuf(buf *bytes.Buffer) {

@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -157,8 +158,18 @@ func (s *Server) handleManageStatus() (string, error) {
 		hs := s.history.Stats()
 		payload.History = &hs
 	}
-	b, err := json.Marshal(payload)
-	return string(b), err
+	buf := rpcBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(&payload)
+	b := buf.Bytes()
+	if len(b) > 0 && b[len(b)-1] == '\n' {
+		b = b[:len(b)-1]
+	}
+	out := string(b)
+	recycleRPCBuf(buf)
+	return out, err
 }
 
 func (s *Server) handleManageAck(idOrAll, note string) string {

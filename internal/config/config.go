@@ -812,24 +812,24 @@ func (s *Store) SetProject(path string) error {
 
 // ResolvePath resolves raw against ProjectRoot, enforcing FolderJail and ProtectDataDir.
 func (s *Store) ResolvePath(raw string) (string, bool, error) {
-	p, _, outside, err := s.ResolvePathWithStat(raw)
+	p, _, outside, err := s.resolvePathFromInternal("", raw, false)
 	return p, outside, err
 }
 
 // ResolvePathWithStat resolves raw against ProjectRoot and returns any non-symlink os.FileInfo
 // already obtained during canonicalization, avoiding a redundant stat syscall on hot reads.
 func (s *Store) ResolvePathWithStat(raw string) (string, os.FileInfo, bool, error) {
-	return s.resolvePathFromInternal("", raw)
+	return s.resolvePathFromInternal("", raw, true)
 }
 
 // ResolvePathFrom resolves raw against baseDir (or ProjectRoot if blank),
 // canonicalizing symlinks and enforcing FolderJail and ProtectDataDir.
 func (s *Store) ResolvePathFrom(baseDir, raw string) (string, bool, error) {
-	p, _, outside, err := s.resolvePathFromInternal(baseDir, raw)
+	p, _, outside, err := s.resolvePathFromInternal(baseDir, raw, false)
 	return p, outside, err
 }
 
-func (s *Store) resolvePathFromInternal(baseDir, raw string) (string, os.FileInfo, bool, error) {
+func (s *Store) resolvePathFromInternal(baseDir, raw string, needStat bool) (string, os.FileInfo, bool, error) {
 	root, jail, protect := s.pathSettings()
 	base := root
 	if strings.TrimSpace(baseDir) != "" {
@@ -840,7 +840,7 @@ func (s *Store) resolvePathFromInternal(baseDir, raw string) (string, os.FileInf
 		p = "."
 	}
 	p = expandHome(p)
-	resolved, st, err := resolveCanonicalPath(root, base, p)
+	resolved, st, err := resolveCanonicalPath(root, base, p, needStat)
 	if err != nil {
 		return "", nil, false, err
 	}
@@ -854,10 +854,10 @@ func (s *Store) resolvePathFromInternal(baseDir, raw string) (string, os.FileInf
 	return resolved, st, outside, nil
 }
 
-func resolveCanonicalPath(root, base, p string) (string, os.FileInfo, error) {
+func resolveCanonicalPath(root, base, p string, needStat bool) (string, os.FileInfo, error) {
 	if !filepath.IsAbs(p) {
 		if base == root && root != "" {
-			if fast, st, ok := tryFastResolveUnderRoot(root, p); ok {
+			if fast, st, ok := tryFastResolveUnderRoot(root, p, needStat); ok {
 				return fast, st, nil
 			}
 		}
@@ -880,7 +880,7 @@ func resolveCanonicalPath(root, base, p string) (string, os.FileInfo, error) {
 // tryFastResolveUnderRoot resolves a clean relative path under an already-canonicalized
 // project root by lstat-ing only the components below root using zero-alloc subslices.
 // Falls back to full EvalSymlinks if any component is a symlink, missing, or traverses upward.
-func tryFastResolveUnderRoot(root, rel string) (string, os.FileInfo, bool) {
+func tryFastResolveUnderRoot(root, rel string, needStat bool) (string, os.FileInfo, bool) {
 	if rel == "." {
 		return root, nil, true
 	}
@@ -892,7 +892,7 @@ func tryFastResolveUnderRoot(root, rel string) (string, os.FileInfo, bool) {
 		return "", nil, false
 	}
 	full := root + string(filepath.Separator) + clean
-	st, ok := lstatNoSymlinkChain(full, len(root)+1, clean)
+	st, ok := lstatNoSymlinkChain(full, len(root)+1, clean, needStat)
 	if !ok {
 		return "", nil, false
 	}
@@ -903,21 +903,16 @@ func isUpwardOrAbs(clean string) bool {
 	return clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean)
 }
 
-func lstatNoSymlinkChain(full string, baseLen int, clean string) (os.FileInfo, bool) {
+func lstatNoSymlinkChain(full string, baseLen int, clean string, needStat bool) (os.FileInfo, bool) {
 	for i := 0; i < len(clean); i++ {
 		if clean[i] != filepath.Separator {
 			continue
 		}
-		st, err := os.Lstat(full[:baseLen+i])
-		if err != nil || st.Mode()&os.ModeSymlink != 0 {
+		if !lstatNotSymlink(full[:baseLen+i]) {
 			return nil, false
 		}
 	}
-	st, err := os.Lstat(full)
-	if err != nil || st.Mode()&os.ModeSymlink != 0 {
-		return nil, false
-	}
-	return st, true
+	return lstatFinalNotSymlink(full, needStat)
 }
 
 func cleanRelativeFast(rel string) string {

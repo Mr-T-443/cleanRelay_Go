@@ -23,15 +23,17 @@ import (
 )
 
 const (
-	defaultQueryLimit  = 25
-	maxQueryLimit      = 200
-	defaultMaxOutBytes = 256 * 1024
-	maxSegmentBytes    = 16 * 1024 * 1024
-	pruneEveryNInserts = 500
-	asyncQueueCap      = 2048
-	asyncMaxBatch      = 256
-	asyncCoalesceWait  = 4 * time.Millisecond
-	maxLineScanBytes   = 8 * 1024 * 1024
+	defaultQueryLimit   = 25
+	maxQueryLimit       = 200
+	defaultMaxOutBytes  = 256 * 1024
+	maxSegmentBytes     = 16 * 1024 * 1024
+	pruneEveryNInserts  = 500
+	sessionFlushEveryN  = 64
+	asyncQueueCap       = 2048
+	asyncMaxBatch       = 256
+	asyncCoalesceWait   = 4 * time.Millisecond
+	maxLineScanBytes    = 8 * 1024 * 1024
+	initialTailScanSize = 64 * 1024
 )
 
 // SessionRecord captures metadata for an AI client session.
@@ -99,30 +101,43 @@ type Stats struct {
 	DBBytes       int64  `json:"db_bytes"`
 }
 
-type callIndexEntry struct {
-	id           int64
-	segID        int
-	offset       int64
-	length       int32
-	sessionID    string
-	timestampUTC string
-	toolName     string
-	target       string
-	isError      bool
-	durationMs   int64
-	elevated     bool
-	status       string
-	decision     string
-	errorCode    string
-	cacheHit     bool
+type segmentMeta struct {
+	id       int32
+	name     string
+	path     string
+	day      string
+	size     int64
+	readMu   sync.Mutex
+	readFile *os.File
 }
 
-type segmentMeta struct {
-	id   int
-	name string
-	path string
-	day  string
-	size int64
+func (seg *segmentMeta) openRead() *os.File {
+	if seg == nil {
+		return nil
+	}
+	seg.readMu.Lock()
+	defer seg.readMu.Unlock()
+	if seg.readFile != nil {
+		return seg.readFile
+	}
+	f, err := os.Open(seg.path)
+	if err != nil {
+		return nil
+	}
+	seg.readFile = f
+	return f
+}
+
+func (seg *segmentMeta) closeRead() {
+	if seg == nil {
+		return
+	}
+	seg.readMu.Lock()
+	if seg.readFile != nil {
+		_ = seg.readFile.Close()
+		seg.readFile = nil
+	}
+	seg.readMu.Unlock()
 }
 
 type asyncWriteItem struct {
@@ -130,30 +145,50 @@ type asyncWriteItem struct {
 	flush chan struct{}
 }
 
-// Store manages append-only JSONL history files with micro-batched commits and an in-memory index.
+type pendingIndexItem struct {
+	id       int64
+	offset   int64
+	length   int32
+	segID    int32
+	sess     string
+	tool     string
+	target   string
+	ts       string
+	isError  bool
+	elevated bool
+}
+
+// Store manages append-only JSONL history files with micro-batched commits and a pointer-free in-memory index.
 type Store struct {
 	dir     string
 	cfg     config.HistoryConfig
 	scrubFn func(string) string
 
-	writeMu     sync.Mutex
-	activeFile  *os.File
-	activeBW    *bufio.Writer
-	activeSegID int
-	activeDay   string
-	activeSize  int64
-	sessFile    *os.File
-	inboxFile   *os.File
-	sessWrites  int
-	inboxWrites int
-	inserts     int64
+	writeMu      sync.Mutex
+	activeFile   *os.File
+	activeBW     *bufio.Writer
+	activeSegID  int32
+	activeDay    string
+	activeSize   int64
+	nextID       int64
+	encodeBuf    []byte
+	pendingItems []pendingIndexItem
+	dirtySess    map[string]struct{}
+	sessDirtyCnt int
+	sessFile     *os.File
+	inboxFile    *os.File
+	sessWrites   int
+	inboxWrites  int
+	inserts      int64
 
 	idxMu      sync.RWMutex
-	segments   map[int]*segmentMeta
-	segOrder   []int
-	nextSegID  int
+	segments   map[int32]*segmentMeta
+	segOrder   []int32
+	nextSegID  int32
 	entries    []callIndexEntry
-	nextID     int64
+	sessIntern strIntern32
+	toolIntern strIntern16
+	tgtIntern  strIntern16
 	sessions   map[string]*SessionRecord
 	inbox      map[string]InboxRecord
 	inboxOrder []string
@@ -187,14 +222,20 @@ func Open(homeDir string, cfg config.HistoryConfig, scrubFn func(string) string)
 	_ = os.Chmod(dir, 0o700)
 
 	s := &Store{
-		dir:        dir,
-		cfg:        cfg,
-		scrubFn:    scrubFn,
-		segments:   make(map[int]*segmentMeta),
-		sessions:   make(map[string]*SessionRecord),
-		inbox:      make(map[string]InboxRecord),
-		writeCh:    make(chan asyncWriteItem, asyncQueueCap),
-		writerDone: make(chan struct{}),
+		dir:          dir,
+		cfg:          cfg,
+		scrubFn:      scrubFn,
+		encodeBuf:    make([]byte, 0, 8192),
+		pendingItems: make([]pendingIndexItem, 0, 64),
+		dirtySess:    make(map[string]struct{}, 8),
+		segments:     make(map[int32]*segmentMeta),
+		sessIntern:   newStrIntern32(),
+		toolIntern:   newStrIntern16(),
+		tgtIntern:    newStrIntern16(),
+		sessions:     make(map[string]*SessionRecord),
+		inbox:        make(map[string]InboxRecord),
+		writeCh:      make(chan asyncWriteItem, asyncQueueCap),
+		writerDone:   make(chan struct{}),
 	}
 	if err := s.loadAllFromDisk(); err != nil {
 		return nil, err
@@ -272,6 +313,13 @@ func (s *Store) Close() error {
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	s.flushDirtySessionsLocked()
+	s.closeOpenWriteFilesLocked()
+	s.closeAllReadFiles()
+	return nil
+}
+
+func (s *Store) closeOpenWriteFilesLocked() {
 	if s.activeBW != nil {
 		_ = s.activeBW.Flush()
 	}
@@ -291,7 +339,18 @@ func (s *Store) Close() error {
 		_ = s.inboxFile.Close()
 		s.inboxFile = nil
 	}
-	return nil
+}
+
+func (s *Store) closeAllReadFiles() {
+	s.idxMu.RLock()
+	segs := make([]*segmentMeta, 0, len(s.segments))
+	for _, seg := range s.segments {
+		segs = append(segs, seg)
+	}
+	s.idxMu.RUnlock()
+	for _, seg := range segs {
+		seg.closeRead()
+	}
 }
 
 // Dir returns the directory path holding JSONL history files.
@@ -344,12 +403,32 @@ func (s *Store) loadCallSegments() error {
 		}
 	}
 	slices.Sort(names)
+	sessCounts := make(map[string]int64, 8)
+	sessLastTS := make(map[string]string, 8)
 	for _, name := range names {
-		if err := s.indexSegmentFile(name); err != nil {
+		if err := s.indexSegmentFile(name, sessCounts, sessLastTS); err != nil {
 			s.reportError("load_segment", err)
 		}
 	}
+	s.reconcileLoadedSessions(sessCounts, sessLastTS)
 	return nil
+}
+
+func (s *Store) reconcileLoadedSessions(counts map[string]int64, lastTS map[string]string) {
+	for sid, cnt := range counts {
+		ts := lastTS[sid]
+		sess, ok := s.sessions[sid]
+		if !ok {
+			s.sessions[sid] = &SessionRecord{SessionID: sid, CreatedAt: ts, LastSeenAt: ts, CallCount: cnt}
+			continue
+		}
+		if cnt > sess.CallCount {
+			sess.CallCount = cnt
+		}
+		if ts != "" && ts > sess.LastSeenAt {
+			sess.LastSeenAt = ts
+		}
+	}
 }
 
 func isCallSegmentName(name string) bool {
@@ -364,7 +443,7 @@ func extractDayFromSegment(name string) string {
 	return ""
 }
 
-func (s *Store) indexSegmentFile(name string) error {
+func (s *Store) indexSegmentFile(name string, sessCounts map[string]int64, sessLastTS map[string]string) error {
 	path := filepath.Join(s.dir, name)
 	size, err := recoverJSONLTail(path)
 	if err != nil {
@@ -384,10 +463,11 @@ func (s *Store) indexSegmentFile(name string) error {
 
 	r := bufio.NewReaderSize(f, 64*1024)
 	var offset int64
+	var lineBuf []byte
 	for {
-		line, readErr := r.ReadBytes('\n')
+		line, readErr := readLineInto(r, &lineBuf)
 		if len(line) > 0 {
-			s.indexCallLine(segID, offset, line)
+			s.indexCallLine(segID, offset, line, sessCounts, sessLastTS)
 			offset += int64(len(line))
 		}
 		if readErr == io.EOF {
@@ -400,7 +480,21 @@ func (s *Store) indexSegmentFile(name string) error {
 	return nil
 }
 
-func (s *Store) indexCallLine(segID int, offset int64, line []byte) {
+func readLineInto(r *bufio.Reader, scratch *[]byte) ([]byte, error) {
+	frag, err := r.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		return frag, err
+	}
+	buf := append((*scratch)[:0], frag...)
+	for err == bufio.ErrBufferFull {
+		frag, err = r.ReadSlice('\n')
+		buf = append(buf, frag...)
+	}
+	*scratch = buf
+	return buf, err
+}
+
+func (s *Store) indexCallLine(segID int32, offset int64, line []byte, sessCounts map[string]int64, sessLastTS map[string]string) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
 		return
@@ -415,26 +509,19 @@ func (s *Store) indexCallLine(segID int, offset int64, line []byte) {
 	} else if rec.ID > s.nextID {
 		s.nextID = rec.ID
 	}
-	s.entries = append(s.entries, toCallIndexEntry(rec, segID, offset, int32(len(line))))
-}
-
-func toCallIndexEntry(rec EntryRecord, segID int, offset int64, length int32) callIndexEntry {
-	return callIndexEntry{
-		id:           rec.ID,
-		segID:        segID,
-		offset:       offset,
-		length:       length,
-		sessionID:    rec.SessionID,
-		timestampUTC: rec.TimestampUTC,
-		toolName:     rec.ToolName,
-		target:       rec.Target,
-		isError:      rec.IsError,
-		durationMs:   rec.DurationMs,
-		elevated:     rec.Elevated,
-		status:       rec.Status,
-		decision:     rec.Decision,
-		errorCode:    rec.ErrorCode,
-		cacheHit:     rec.CacheHit,
+	e := makeCallIndexEntry(
+		rec.ID, offset, int32(len(line)), segID,
+		s.sessIntern.intern(rec.SessionID),
+		s.toolIntern.intern(rec.ToolName),
+		s.tgtIntern.intern(rec.Target),
+		rec.IsError, rec.Elevated,
+	)
+	s.entries = append(s.entries, e)
+	if rec.SessionID != "" {
+		sessCounts[rec.SessionID]++
+		if rec.TimestampUTC > sessLastTS[rec.SessionID] {
+			sessLastTS[rec.SessionID] = rec.TimestampUTC
+		}
 	}
 }
 
@@ -455,13 +542,16 @@ func recoverJSONLTail(path string) (int64, error) {
 	}
 	defer f.Close()
 
-	win := min(size, int64(maxLineScanBytes))
-	buf := make([]byte, win)
-	start := size - win
-	if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+	validEnd, ok, err := tryTailRecoverWindow(f, size, initialTailScanSize)
+	if err != nil {
 		return size, err
 	}
-	validEnd := findValidTailEnd(buf, start, size)
+	if !ok && size > initialTailScanSize {
+		validEnd, _, err = tryTailRecoverWindow(f, size, maxLineScanBytes)
+		if err != nil {
+			return size, err
+		}
+	}
 	if validEnd < size {
 		if err := f.Truncate(validEnd); err != nil {
 			return size, err
@@ -472,7 +562,21 @@ func recoverJSONLTail(path string) (int64, error) {
 	return size, nil
 }
 
-func findValidTailEnd(buf []byte, start, total int64) int64 {
+func tryTailRecoverWindow(f *os.File, size, maxWin int64) (int64, bool, error) {
+	win := min(size, maxWin)
+	buf := make([]byte, win)
+	start := size - win
+	if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+		return size, true, err
+	}
+	validEnd, found := findValidTailEnd(buf, start)
+	if found || start == 0 {
+		return validEnd, true, nil
+	}
+	return start, false, nil
+}
+
+func findValidTailEnd(buf []byte, start int64) (int64, bool) {
 	end := len(buf)
 	for end > 0 {
 		hasNL := buf[end-1] == '\n'
@@ -481,16 +585,19 @@ func findValidTailEnd(buf []byte, start, total int64) int64 {
 			lineEnd--
 		}
 		prevNL := bytes.LastIndexByte(buf[:lineEnd], '\n')
+		if prevNL < 0 && start > 0 {
+			return start, false
+		}
 		line := bytes.TrimSpace(buf[prevNL+1 : lineEnd])
 		if hasNL && (len(line) == 0 || json.Valid(line)) {
-			return start + int64(end)
+			return start + int64(end), true
 		}
 		if prevNL < 0 {
-			return start
+			return start, true
 		}
 		end = prevNL + 1
 	}
-	return start
+	return start, true
 }
 
 // RecordCallAsync enqueues a tool execution record for batched JSONL persistence.
@@ -524,8 +631,9 @@ func (s *Store) RecordCall(rec EntryRecord) (int64, error) {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	id, err := s.appendCallBatchLocked([]EntryRecord{rec})
-	return id, err
+	var single [1]EntryRecord
+	single[0] = rec
+	return s.appendCallBatchLocked(single[:])
 }
 
 func (s *Store) asyncWriterLoop() {
@@ -601,9 +709,9 @@ func (s *Store) flushBatch(batch []EntryRecord, flushes []chan struct{}) {
 	}
 }
 
-func (s *Store) prepareEntry(rec *EntryRecord) {
+func (s *Store) prepareEntry(rec *EntryRecord, fallbackTS string) {
 	if rec.TimestampUTC == "" {
-		rec.TimestampUTC = time.Now().UTC().Format(time.RFC3339Nano)
+		rec.TimestampUTC = fallbackTS
 	}
 	if rec.SessionID == "" {
 		rec.SessionID = "default"
@@ -632,44 +740,40 @@ func (s *Store) prepareEntry(rec *EntryRecord) {
 }
 
 func (s *Store) appendCallBatchLocked(recs []EntryRecord) (int64, error) {
-	var lastID int64
-	var added []callIndexEntry
-	var errDelta, elevDelta int64
-	sessionCounts := make(map[string]int64, 4)
-	sessionLastTS := make(map[string]string, 4)
+	var lastID, errDelta, elevDelta, addedBytes int64
+	s.pendingItems = s.pendingItems[:0]
+	batchTS := time.Now().UTC().Format(time.RFC3339Nano)
 
 	for i := range recs {
 		rec := recs[i]
-		s.prepareEntry(&rec)
+		s.prepareEntry(&rec, batchTS)
 		day := dayFromTimestamp(rec.TimestampUTC)
 		if err := s.ensureActiveSegmentLocked(day); err != nil {
 			return lastID, err
 		}
-		s.idxMu.Lock()
 		s.nextID++
 		rec.ID = s.nextID
-		s.idxMu.Unlock()
 
-		raw, err := marshalCompactJSONLine(rec)
-		if err != nil {
-			return lastID, err
-		}
+		s.encodeBuf = appendEntryRecordJSON(s.encodeBuf[:0], rec)
 		offset := s.activeSize
-		n, err := s.activeBW.Write(raw)
+		n, err := s.activeBW.Write(s.encodeBuf)
 		if err != nil {
 			return lastID, err
 		}
 		s.activeSize += int64(n)
+		addedBytes += int64(n)
 		lastID = rec.ID
-		added = append(added, toCallIndexEntry(rec, s.activeSegID, offset, int32(n)))
+		s.pendingItems = append(s.pendingItems, pendingIndexItem{
+			id: rec.ID, offset: offset, length: int32(n), segID: s.activeSegID,
+			sess: rec.SessionID, tool: rec.ToolName, target: rec.Target, ts: rec.TimestampUTC,
+			isError: rec.IsError, elevated: rec.Elevated,
+		})
 		if rec.IsError {
 			errDelta++
 		}
 		if rec.Elevated {
 			elevDelta++
 		}
-		sessionCounts[rec.SessionID]++
-		sessionLastTS[rec.SessionID] = rec.TimestampUTC
 	}
 
 	if s.activeBW != nil {
@@ -677,37 +781,42 @@ func (s *Store) appendCallBatchLocked(recs []EntryRecord) (int64, error) {
 			return lastID, err
 		}
 	}
-	s.commitCallIndexAndSessionsLocked(added, errDelta, elevDelta, sessionCounts, sessionLastTS)
+	s.commitPendingIndexLocked(errDelta, elevDelta, addedBytes)
 	s.inserts += int64(len(recs))
 	if s.inserts >= pruneEveryNInserts {
 		s.inserts = 0
-		s.pruneLocked()
-		s.refreshCounters()
+		if s.pruneLocked() {
+			s.refreshCounters()
+		}
 	}
 	return lastID, nil
 }
 
-func (s *Store) commitCallIndexAndSessionsLocked(
-	added []callIndexEntry, errDelta, elevDelta int64,
-	sessionCounts map[string]int64, sessionLastTS map[string]string,
-) {
-	var updatedSessions []SessionRecord
+func (s *Store) commitPendingIndexLocked(errDelta, elevDelta, addedBytes int64) {
+	var newSessions []SessionRecord
 	s.idxMu.Lock()
 	if seg := s.segments[s.activeSegID]; seg != nil {
 		seg.size = s.activeSize
 	}
-	s.entries = append(s.entries, added...)
-	for sid, delta := range sessionCounts {
-		ts := sessionLastTS[sid]
-		sess, ok := s.sessions[sid]
+	for i := range s.pendingItems {
+		p := &s.pendingItems[i]
+		s.entries = append(s.entries, makeCallIndexEntry(
+			p.id, p.offset, p.length, p.segID,
+			s.sessIntern.intern(p.sess),
+			s.toolIntern.intern(p.tool),
+			s.tgtIntern.intern(p.target),
+			p.isError, p.elevated,
+		))
+		sess, ok := s.sessions[p.sess]
 		if !ok {
-			sess = &SessionRecord{SessionID: sid, CreatedAt: ts, LastSeenAt: ts, CallCount: delta}
-			s.sessions[sid] = sess
+			sess = &SessionRecord{SessionID: p.sess, CreatedAt: p.ts, LastSeenAt: p.ts, CallCount: 1}
+			s.sessions[p.sess] = sess
+			newSessions = append(newSessions, *sess)
 		} else {
-			sess.CallCount += delta
-			sess.LastSeenAt = ts
+			sess.CallCount++
+			sess.LastSeenAt = p.ts
+			s.dirtySess[p.sess] = struct{}{}
 		}
-		updatedSessions = append(updatedSessions, *sess)
 	}
 	totalSess := int64(len(s.sessions))
 	totalEnt := int64(len(s.entries))
@@ -721,12 +830,31 @@ func (s *Store) commitCallIndexAndSessionsLocked(
 	if elevDelta > 0 {
 		s.elevatedCount.Add(elevDelta)
 	}
-	var addedBytes int64
-	for _, a := range added {
-		addedBytes += int64(a.length)
-	}
 	s.totalBytes.Add(addedBytes)
-	for _, sr := range updatedSessions {
+	for _, sr := range newSessions {
+		_ = s.appendSessionLineLocked(sr)
+	}
+	s.sessDirtyCnt += len(s.pendingItems)
+	if s.sessDirtyCnt >= sessionFlushEveryN {
+		s.sessDirtyCnt = 0
+		s.flushDirtySessionsLocked()
+	}
+}
+
+func (s *Store) flushDirtySessionsLocked() {
+	if len(s.dirtySess) == 0 {
+		return
+	}
+	s.idxMu.RLock()
+	recs := make([]SessionRecord, 0, len(s.dirtySess))
+	for sid := range s.dirtySess {
+		if sess, ok := s.sessions[sid]; ok {
+			recs = append(recs, *sess)
+		}
+	}
+	s.idxMu.RUnlock()
+	clear(s.dirtySess)
+	for _, sr := range recs {
 		_ = s.appendSessionLineLocked(sr)
 	}
 }
@@ -768,7 +896,6 @@ func (s *Store) findOrCreateSegmentLocked(day string) *segmentMeta {
 	s.idxMu.Lock()
 	defer s.idxMu.Unlock()
 
-	// Reuse the newest segment for this day if it is still below maxSegmentBytes.
 	for i := len(s.segOrder) - 1; i >= 0; i-- {
 		seg := s.segments[s.segOrder[i]]
 		if seg != nil && seg.day == day && seg.size < maxSegmentBytes {
@@ -811,17 +938,18 @@ func (s *Store) segmentNameExistsLocked(name string) bool {
 	return false
 }
 
-func (s *Store) pruneLocked() {
-	s.pruneByRetentionDaysLocked()
-	s.pruneByMaxEntriesLocked()
+func (s *Store) pruneLocked() bool {
+	p1 := s.pruneByRetentionDaysLocked()
+	p2 := s.pruneByMaxEntriesLocked()
+	return p1 || p2
 }
 
-func (s *Store) pruneByRetentionDaysLocked() {
+func (s *Store) pruneByRetentionDaysLocked() bool {
 	if s.cfg.RetentionDays <= 0 {
-		return
+		return false
 	}
 	cutoffDay := time.Now().UTC().AddDate(0, 0, -s.cfg.RetentionDays).Format("2006-01-02")
-	var dropIDs []int
+	var dropIDs []int32
 	s.idxMu.RLock()
 	for _, segID := range s.segOrder {
 		if segID == s.activeSegID {
@@ -835,24 +963,26 @@ func (s *Store) pruneByRetentionDaysLocked() {
 	s.idxMu.RUnlock()
 	if len(dropIDs) > 0 {
 		s.dropSegmentsLocked(dropIDs)
+		return true
 	}
+	return false
 }
 
-func (s *Store) pruneByMaxEntriesLocked() {
+func (s *Store) pruneByMaxEntriesLocked() bool {
 	if s.cfg.MaxEntries <= 0 {
-		return
+		return false
 	}
 	s.idxMu.RLock()
 	total := len(s.entries)
 	segCount := len(s.segOrder)
 	s.idxMu.RUnlock()
 	if total <= s.cfg.MaxEntries || segCount <= 1 {
-		return
+		return false
 	}
 	excess := total - s.cfg.MaxEntries
-	var dropIDs []int
+	var dropIDs []int32
 	s.idxMu.RLock()
-	counts := make(map[int]int, len(s.segOrder))
+	counts := make(map[int32]int, len(s.segOrder))
 	for _, e := range s.entries {
 		counts[e.segID]++
 	}
@@ -866,23 +996,25 @@ func (s *Store) pruneByMaxEntriesLocked() {
 	s.idxMu.RUnlock()
 	if len(dropIDs) > 0 {
 		s.dropSegmentsLocked(dropIDs)
+		return true
 	}
+	return false
 }
 
-func (s *Store) dropSegmentsLocked(dropIDs []int) {
-	dropSet := make(map[int]struct{}, len(dropIDs))
+func (s *Store) dropSegmentsLocked(dropIDs []int32) {
+	dropSet := make(map[int32]struct{}, len(dropIDs))
 	for _, id := range dropIDs {
 		dropSet[id] = struct{}{}
 	}
-	var paths []string
+	var dropped []*segmentMeta
 	s.idxMu.Lock()
 	for _, id := range dropIDs {
 		if seg := s.segments[id]; seg != nil {
-			paths = append(paths, seg.path)
+			dropped = append(dropped, seg)
 			delete(s.segments, id)
 		}
 	}
-	s.segOrder = slices.DeleteFunc(s.segOrder, func(id int) bool {
+	s.segOrder = slices.DeleteFunc(s.segOrder, func(id int32) bool {
 		_, ok := dropSet[id]
 		return ok
 	})
@@ -891,8 +1023,9 @@ func (s *Store) dropSegmentsLocked(dropIDs []int) {
 		return ok
 	})
 	s.idxMu.Unlock()
-	for _, p := range paths {
-		_ = os.Remove(p)
+	for _, seg := range dropped {
+		seg.closeRead()
+		_ = os.Remove(seg.path)
 	}
 }
 
@@ -900,11 +1033,12 @@ func (s *Store) refreshCounters() {
 	var errCount, elevCount, segBytes int64
 	s.idxMu.RLock()
 	totalEnt := int64(len(s.entries))
-	for _, e := range s.entries {
-		if e.isError {
+	for i := range s.entries {
+		lf := s.entries[i].lenFlags
+		if lf&entryFlagError != 0 {
 			errCount++
 		}
-		if e.elevated {
+		if lf&entryFlagElevated != 0 {
 			elevCount++
 		}
 	}

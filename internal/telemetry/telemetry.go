@@ -161,8 +161,9 @@ type SafetyEvent struct {
 }
 
 type secClockCache struct {
-	sec int64
-	hms string
+	sec    int64
+	hms    string
+	logPfx string // "2006-01-02 15:04:05."
 }
 
 type Hub struct {
@@ -193,7 +194,7 @@ type Hub struct {
 	clients     map[string]*clientState
 	dnsCache    map[string]dnsCacheEntry
 	toolMetrics map[string]*ToolMetric
-	scrubFn     func(string) string
+	scrubFn     atomic.Pointer[func(string) string]
 
 	totalCalls     atomic.Int64
 	totalErrors    atomic.Int64
@@ -248,29 +249,22 @@ func (h *Hub) Close() {
 }
 
 func (h *Hub) SetRedactor(fn func(string) string) {
-	h.mu.Lock()
-	h.scrubFn = fn
-	h.mu.Unlock()
-}
-
-func (h *Hub) scrubLocked(s string) string {
-	if s == "" || h.scrubFn == nil {
-		return s
+	if fn == nil {
+		h.scrubFn.Store(nil)
+		return
 	}
-	return h.scrubFn(s)
+	h.scrubFn.Store(&fn)
 }
 
 func (h *Hub) scrub(s string) string {
 	if s == "" {
 		return s
 	}
-	h.mu.RLock()
-	fn := h.scrubFn
-	h.mu.RUnlock()
-	if fn == nil {
+	fn := h.scrubFn.Load()
+	if fn == nil || *fn == nil {
 		return s
 	}
-	return fn(s)
+	return (*fn)(s)
 }
 
 // Version returns a monotonically increasing revision bumped on hub state changes.
@@ -357,15 +351,35 @@ func (h *Hub) WaitForSubscribers(ctx context.Context) bool {
 	}
 }
 
-func (h *Hub) cachedHMS(now time.Time) string {
+func (h *Hub) cachedClock(now time.Time) *secClockCache {
 	sec := now.Unix()
 	if cur := h.secClock.Load(); cur != nil && cur.sec == sec {
-		return cur.hms
+		return cur
 	}
-	var buf [12]byte
-	hms := string(now.AppendFormat(buf[:0], "15:04:05"))
-	h.secClock.Store(&secClockCache{sec: sec, hms: hms})
-	return hms
+	var buf [24]byte
+	full := now.AppendFormat(buf[:0], "2006-01-02 15:04:05.")
+	c := &secClockCache{
+		sec:    sec,
+		hms:    string(full[11:19]),
+		logPfx: string(full),
+	}
+	h.secClock.Store(c)
+	return c
+}
+
+func (h *Hub) cachedHMS(now time.Time) string {
+	return h.cachedClock(now).hms
+}
+
+func (h *Hub) formatLogTimestamp(now time.Time) string {
+	pfx := h.cachedClock(now).logPfx
+	ms := now.Nanosecond() / 1_000_000
+	var buf [24]byte
+	n := copy(buf[:], pfx)
+	buf[n] = byte('0' + ms/100)
+	buf[n+1] = byte('0' + (ms/10)%10)
+	buf[n+2] = byte('0' + ms%10)
+	return string(buf[:n+3])
 }
 
 // HasSubscribers reports whether any live SSE/dashboard client is listening.
@@ -410,9 +424,12 @@ func (h *Hub) LogCtx(lvl Level, component string, lctx LogContext, format string
 	if len(args) > 0 {
 		msg = fmt.Sprintf(format, args...)
 	}
+	h.logPreformatted(lvl, component, lctx, msg)
+}
+
+func (h *Hub) logPreformatted(lvl Level, component string, lctx LogContext, msg string) {
 	msg = h.scrub(msg)
-	var tsBuf [32]byte
-	ts := string(time.Now().AppendFormat(tsBuf[:0], "2006-01-02 15:04:05.000"))
+	ts := h.formatLogTimestamp(time.Now())
 	entry := LogEntry{
 		Seq:        h.logSeq.Add(1),
 		Timestamp:  ts,
@@ -446,12 +463,11 @@ func (h *Hub) scrubFields(in map[string]string) map[string]string {
 	if len(in) == 0 {
 		return nil
 	}
-	h.mu.RLock()
-	fn := h.scrubFn
-	h.mu.RUnlock()
-	if fn == nil {
+	fnPtr := h.scrubFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
 		return in
 	}
+	fn := *fnPtr
 	for k, v := range in {
 		if s := fn(v); s != v {
 			in[k] = s
@@ -627,6 +643,7 @@ func buildAuditStartFields(e AuditEntry) map[string]string {
 }
 
 func (h *Hub) UpdateAudit(id string, mutate func(*AuditEntry)) {
+	nowNs := time.Now().UnixNano()
 	h.mu.Lock()
 	slot, ok := h.auditIdx[id]
 	if !ok {
@@ -635,15 +652,15 @@ func (h *Hub) UpdateAudit(id string, mutate func(*AuditEntry)) {
 	}
 	prev := h.audit[slot].Status
 	mutate(&h.audit[slot])
-	h.audit[slot].Result = h.scrubLocked(h.audit[slot].Result)
+	h.audit[slot].Result = h.scrub(h.audit[slot].Result)
 	h.audit[slot].ResultLen = len(h.audit[slot].Result)
-	h.audit[slot].Error = h.scrubLocked(h.audit[slot].Error)
+	h.audit[slot].Error = h.scrub(h.audit[slot].Error)
 	PopulateEstimatedTokens(&h.audit[slot].Usage, h.audit[slot].Args, h.audit[slot].Result)
 	updated := h.audit[slot]
 	if prev != updated.Status && updated.Status != "running" && updated.Status != "waiting_approval" {
 		h.recordToolMetricLocked(updated)
 		h.recordCumulativeUsage(updated)
-		h.recordClientAuditLocked(updated)
+		h.recordClientAuditLocked(updated, nowNs)
 	}
 	h.mu.Unlock()
 	h.version.Add(1)
@@ -893,31 +910,84 @@ func (h *Hub) logAuditCompletion(u AuditEntry) {
 	tgt := Truncate(strings.TrimSpace(u.Target), 72)
 	switch u.Status {
 	case "allowed", "approved":
-		suffix := fmt.Sprintf("%dms", u.DurationMs)
-		if u.CacheHit {
-			suffix += " · cache"
-		}
-		if u.GateWaitMs > 0 {
-			suffix += fmt.Sprintf(" · wait=%dms", u.GateWaitMs)
-		}
-		h.LogCtx(LevelInfo, "OK", lctx, "✓ %-6s %-8s %s (%s)", u.Tool, u.Device, tgt, suffix)
+		h.logPreformatted(LevelInfo, "OK", lctx, formatAuditOKMsg(u, tgt))
 	case "denied", "timeout":
-		h.LogCtx(LevelWarn, "DENY", lctx, "✗ %-6s %-8s [%s] %s (%dms) %s",
-			u.Tool, u.Device, u.Status, tgt, u.DurationMs, u.Error)
+		h.logPreformatted(LevelWarn, "DENY", lctx, formatAuditErrMsg(u, tgt))
 	case "waiting_approval":
-		h.LogCtx(LevelInfo, "GATE", lctx, "… %-6s %-8s waiting approval: %s", u.Tool, u.Device, tgt)
+		h.logPreformatted(LevelInfo, "GATE", lctx, formatAuditWaitMsg(u, tgt))
 	default:
-		h.LogCtx(LevelError, "ERR", lctx, "✗ %-6s %-8s [%s] %s (%dms) %s",
-			u.Tool, u.Device, u.Status, tgt, u.DurationMs, u.Error)
+		h.logPreformatted(LevelError, "ERR", lctx, formatAuditErrMsg(u, tgt))
 	}
 }
 
-func buildAuditDoneFields(u AuditEntry) map[string]string {
-	f := map[string]string{
-		"status": u.Status,
-		"device": u.Device,
-		"bytes":  fmt.Sprintf("%d/%d", u.Usage.ReqBytes, u.Usage.RespBytes),
+func appendRightPadded(dst []byte, s string, width int) []byte {
+	dst = append(dst, s...)
+	for i := len(s); i < width; i++ {
+		dst = append(dst, ' ')
 	}
+	return dst
+}
+
+func formatAuditOKMsg(u AuditEntry, tgt string) string {
+	var buf [192]byte
+	b := append(buf[:0], "✓ "...)
+	b = appendRightPadded(b, u.Tool, 6)
+	b = append(b, ' ')
+	b = appendRightPadded(b, u.Device, 8)
+	b = append(b, ' ')
+	b = append(b, tgt...)
+	b = append(b, " ("...)
+	b = strconv.AppendInt(b, u.DurationMs, 10)
+	b = append(b, "ms"...)
+	if u.CacheHit {
+		b = append(b, " · cache"...)
+	}
+	if u.GateWaitMs > 0 {
+		b = append(b, " · wait="...)
+		b = strconv.AppendInt(b, u.GateWaitMs, 10)
+		b = append(b, "ms"...)
+	}
+	b = append(b, ')')
+	return string(b)
+}
+
+func formatAuditWaitMsg(u AuditEntry, tgt string) string {
+	var buf [192]byte
+	b := append(buf[:0], "… "...)
+	b = appendRightPadded(b, u.Tool, 6)
+	b = append(b, ' ')
+	b = appendRightPadded(b, u.Device, 8)
+	b = append(b, " waiting approval: "...)
+	b = append(b, tgt...)
+	return string(b)
+}
+
+func formatAuditErrMsg(u AuditEntry, tgt string) string {
+	var buf [256]byte
+	b := append(buf[:0], "✗ "...)
+	b = appendRightPadded(b, u.Tool, 6)
+	b = append(b, ' ')
+	b = appendRightPadded(b, u.Device, 8)
+	b = append(b, " ["...)
+	b = append(b, u.Status...)
+	b = append(b, "] "...)
+	b = append(b, tgt...)
+	b = append(b, " ("...)
+	b = strconv.AppendInt(b, u.DurationMs, 10)
+	b = append(b, "ms) "...)
+	b = append(b, u.Error...)
+	return string(b)
+}
+
+func buildAuditDoneFields(u AuditEntry) map[string]string {
+	var bBuf [48]byte
+	bb := strconv.AppendInt(bBuf[:0], int64(u.Usage.ReqBytes), 10)
+	bb = append(bb, '/')
+	bb = strconv.AppendInt(bb, int64(u.Usage.RespBytes), 10)
+	f := make(map[string]string, 7)
+	f["status"] = u.Status
+	f["device"] = u.Device
+	f["bytes"] = string(bb)
 	if u.Decision != "" {
 		f["decision"] = u.Decision
 	}
@@ -929,7 +999,14 @@ func buildAuditDoneFields(u AuditEntry) map[string]string {
 	}
 	if u.Usage.TokenSource != "" {
 		actIn, actOut, estIn, estOut := effectiveUsageTokens(u.Usage)
-		f["tokens"] = fmt.Sprintf("%d/%d (%s)", actIn+estIn, actOut+estOut, u.Usage.TokenSource)
+		var tBuf [64]byte
+		tb := strconv.AppendInt(tBuf[:0], actIn+estIn, 10)
+		tb = append(tb, '/')
+		tb = strconv.AppendInt(tb, actOut+estOut, 10)
+		tb = append(tb, " ("...)
+		tb = append(tb, u.Usage.TokenSource...)
+		tb = append(tb, ')')
+		f["tokens"] = string(tb)
 	}
 	return f
 }

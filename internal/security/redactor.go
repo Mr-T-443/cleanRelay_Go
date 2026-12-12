@@ -8,8 +8,14 @@ import (
 
 const RedactedPlaceholder = "[REDACTED]"
 
+type secretNeedle struct {
+	val       string
+	anchorIdx int
+	anchor    byte
+}
+
 type redactorState struct {
-	secrets  []string
+	secrets  []secretNeedle
 	replacer *strings.Replacer
 	minLen   int
 }
@@ -29,7 +35,12 @@ func NewRedactor(secrets ...string) *Redactor {
 // Update replaces the active secret list, sorting longest-first to avoid partial leaks.
 func (r *Redactor) Update(secrets []string) {
 	cleaned := dedupLongestFirst(secrets)
-	st := &redactorState{secrets: cleaned}
+	needles := make([]secretNeedle, len(cleaned))
+	for i, s := range cleaned {
+		idx := pickRareByteIndex(s)
+		needles[i] = secretNeedle{val: s, anchorIdx: idx, anchor: s[idx]}
+	}
+	st := &redactorState{secrets: needles}
 	if len(cleaned) > 0 {
 		st.minLen = len(cleaned[len(cleaned)-1])
 		pairs := make([]string, 0, len(cleaned)*2)
@@ -42,7 +53,7 @@ func (r *Redactor) Update(secrets []string) {
 }
 
 // Scrub replaces all registered secrets in input with [REDACTED].
-// Lock-free atomic read + SIMD-backed substring search with zero allocations on clean strings.
+// Lock-free atomic read + rarest-byte SIMD IndexByte pre-filter with zero allocations on clean strings.
 func (r *Redactor) Scrub(input string) string {
 	if r == nil || input == "" {
 		return input
@@ -52,7 +63,7 @@ func (r *Redactor) Scrub(input string) string {
 		return input
 	}
 	if len(st.secrets) == 1 {
-		return replaceSingleLiteral(input, st.secrets[0])
+		return replaceSingleNeedle(input, st.secrets[0])
 	}
 	matches, singleIdx, firstHit := scanSecrets(input, st.secrets)
 	if matches == 0 {
@@ -67,10 +78,10 @@ func (r *Redactor) Scrub(input string) string {
 	return st.replacer.Replace(input)
 }
 
-func scanSecrets(input string, needles []string) (matches, singleIdx, firstHit int) {
+func scanSecrets(input string, needles []secretNeedle) (matches, singleIdx, firstHit int) {
 	firstHit = len(input)
-	for i, s := range needles {
-		idx := strings.Index(input, s)
+	for i := range needles {
+		idx := indexNeedle(input, needles[i])
 		if idx < 0 {
 			continue
 		}
@@ -83,15 +94,36 @@ func scanSecrets(input string, needles []string) (matches, singleIdx, firstHit i
 	return matches, singleIdx, firstHit
 }
 
-func replaceSingleLiteral(input, needle string) string {
-	idx := strings.Index(input, needle)
+func indexNeedle(input string, nd secretNeedle) int {
+	nLen := len(nd.val)
+	if len(input) < nLen {
+		return -1
+	}
+	pos := nd.anchorIdx
+	maxPos := len(input) - nLen + nd.anchorIdx
+	for pos <= maxPos {
+		rel := strings.IndexByte(input[pos:], nd.anchor)
+		if rel < 0 {
+			return -1
+		}
+		start := pos + rel - nd.anchorIdx
+		if start+nLen <= len(input) && input[start:start+nLen] == nd.val {
+			return start
+		}
+		pos += rel + 1
+	}
+	return -1
+}
+
+func replaceSingleNeedle(input string, nd secretNeedle) string {
+	idx := indexNeedle(input, nd)
 	if idx < 0 {
 		return input
 	}
-	return replaceSingleFrom(input, needle, idx)
+	return replaceSingleFrom(input, nd, idx)
 }
 
-func replaceSingleFrom(input, needle string, first int) string {
+func replaceSingleFrom(input string, nd secretNeedle, first int) string {
 	var sb strings.Builder
 	sb.Grow(len(input))
 	pos := 0
@@ -99,8 +131,8 @@ func replaceSingleFrom(input, needle string, first int) string {
 	for {
 		sb.WriteString(input[pos:idx])
 		sb.WriteString(RedactedPlaceholder)
-		pos = idx + len(needle)
-		next := strings.Index(input[pos:], needle)
+		pos = idx + len(nd.val)
+		next := indexNeedle(input[pos:], nd)
 		if next < 0 {
 			break
 		}
@@ -108,6 +140,51 @@ func replaceSingleFrom(input, needle string, first int) string {
 	}
 	sb.WriteString(input[pos:])
 	return sb.String()
+}
+
+var rarityTable = buildRarityTable()
+
+func buildRarityTable() [256]uint8 {
+	var t [256]uint8
+	for i := range t {
+		t[i] = 6
+	}
+	for c := byte('a'); c <= 'z'; c++ {
+		t[c] = 8
+	}
+	for _, c := range []byte("qxzjvkwy") {
+		t[c] = 5
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = 4
+	}
+	for _, c := range []byte("-_+|") {
+		t[c] = 3
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		t[c] = 2
+	}
+	for _, c := range []byte("=$@!~^%#") {
+		t[c] = 1
+	}
+	return t
+}
+
+// pickRareByteIndex selects the byte least likely to appear in prose/code/JSON logs
+// so SIMD strings.IndexByte skips cleanly across clean inputs with minimal false positives.
+func pickRareByteIndex(s string) int {
+	bestIdx := 0
+	bestScore := rarityTable[s[0]]
+	for i := 1; i < len(s); i++ {
+		if sc := rarityTable[s[i]]; sc < bestScore {
+			bestScore = sc
+			bestIdx = i
+			if bestScore == 1 {
+				return bestIdx
+			}
+		}
+	}
+	return bestIdx
 }
 
 // Count returns the number of active distinct redaction literals.

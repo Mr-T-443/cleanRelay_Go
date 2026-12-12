@@ -41,7 +41,10 @@ type remoteMeta struct {
 }
 
 func extractRemoteMeta(r *http.Request, transport string) remoteMeta {
-	peer := extractIPFromAddr(r.RemoteAddr)
+	peer, isLoop := fastLoopbackPeer(r.RemoteAddr)
+	if !isLoop {
+		peer = extractIPFromAddr(r.RemoteAddr)
+	}
 	cfIP := strings.TrimSpace(firstHeader(r.Header, hdrKeyCFIP))
 	xffIP := firstForwardedIP(firstHeader(r.Header, hdrKeyXFF))
 	remote := cfIP
@@ -53,20 +56,50 @@ func extractRemoteMeta(r *http.Request, transport string) remoteMeta {
 	}
 	skey := strings.TrimSpace(firstHeader(r.Header, hdrKeyMCPSessID))
 	if skey == "" {
-		skey = transport + ":" + remote
+		skey = defaultSessionKey(transport, remote)
+	}
+	ingress := classifyProxyHeaderIngress(r.Header)
+	if ingress == "" {
+		if isLoop {
+			ingress = "Localhost"
+		} else {
+			ingress = classifyAddrIngress(peer, remote)
+		}
 	}
 	return remoteMeta{
 		remote:        remote,
 		peerAddr:      peer,
 		transport:     transport,
 		sessionKey:    skey,
-		ingress:       classifyClientIngress(r.Header, peer, remote),
+		ingress:       ingress,
 		userAgent:     trimLimit(firstHeader(r.Header, hdrKeyUserAgent), 160),
 		origin:        trimLimit(firstHeader(r.Header, hdrKeyOrigin), 120),
 		country:       strings.TrimSpace(firstHeader(r.Header, hdrKeyCFCountry)),
 		tailscaleUser: strings.TrimSpace(firstHeader(r.Header, hdrKeyTSUser)),
 		protocol:      strings.TrimSpace(firstHeader(r.Header, hdrKeyMCPProto)),
 	}
+}
+
+func fastLoopbackPeer(addr string) (string, bool) {
+	if strings.HasPrefix(addr, "127.0.0.1:") || addr == "127.0.0.1" {
+		return "127.0.0.1", true
+	}
+	if strings.HasPrefix(addr, "[::1]:") || addr == "::1" || addr == "[::1]" {
+		return "::1", true
+	}
+	return "", false
+}
+
+func defaultSessionKey(transport, remote string) string {
+	if transport == "streamable-http" {
+		if remote == "127.0.0.1" {
+			return "streamable-http:127.0.0.1"
+		}
+		if remote == "::1" {
+			return "streamable-http:::1"
+		}
+	}
+	return transport + ":" + remote
 }
 
 func extractIPFromAddr(addr string) string {

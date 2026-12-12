@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -421,7 +422,8 @@ func (s *Server) registerTools() {
 }
 
 func (s *Server) handleSearch(ctx context.Context, in searchInput) (*mcp.CallToolResult, any, error) {
-	return s.runTool(ctx, "search", in.Query, in, false, nil, func() (string, bool, error) {
+	var hint resolvedPathHint
+	return s.runToolWithHint(ctx, "search", in.Query, in, false, nil, &hint, func() (string, bool, error) {
 		if execx.IsRemoteTarget(in.Target) {
 			return s.remoteSearchCached(ctx, in)
 		}
@@ -429,6 +431,10 @@ func (s *Server) handleSearch(ctx context.Context, in searchInput) (*mcp.CallToo
 			Query: in.Query, Path: in.Path, Glob: in.Glob, Regex: in.Regex,
 			CaseSensitive: in.CaseSensitive, NamesOnly: in.NamesOnly, Context: in.Context,
 			MaxResults: in.MaxResults, Refresh: in.Refresh,
+		}
+		if hint.ok && hint.raw == in.Path {
+			out, hits, err := s.fs.SearchResolved(ctx, p, hint.resolved, hint.stat)
+			return out, hits > 0, err
 		}
 		out, hits, err := s.fs.Search(ctx, p)
 		return out, hits > 0, err
@@ -498,12 +504,31 @@ func (s *Server) registerResources() {
 	})
 }
 
+type resolvedPathHint struct {
+	raw      string
+	resolved string
+	stat     os.FileInfo
+	ok       bool
+}
+
 func (s *Server) runTool(
 	ctx context.Context,
 	name, target string,
 	args any,
 	mutating bool,
 	previewFn func() (string, string, string, error),
+	execFn func() (string, bool, error),
+) (*mcp.CallToolResult, any, error) {
+	return s.runToolWithHint(ctx, name, target, args, mutating, previewFn, nil, execFn)
+}
+
+func (s *Server) runToolWithHint(
+	ctx context.Context,
+	name, target string,
+	args any,
+	mutating bool,
+	previewFn func() (string, string, string, error),
+	hint *resolvedPathHint,
 	execFn func() (string, bool, error),
 ) (*mcp.CallToolResult, any, error) {
 	t0 := time.Now()
@@ -521,7 +546,7 @@ func (s *Server) runTool(
 	})
 
 	gateT0 := time.Now()
-	verdict, blocked := s.runSafetyHook(ctx, mode, approvalSec, auditID, name, target, args, argsStr, workDir, mutating, t0)
+	verdict, blocked := s.runSafetyHook(ctx, mode, approvalSec, auditID, name, target, args, argsStr, workDir, mutating, hint, t0)
 	if blocked != nil {
 		return blocked, nil, nil
 	}
@@ -551,17 +576,18 @@ func (s *Server) runTool(
 	usage.RespBytes = len(fullOut)
 	llmOut := telemetry.Truncate(fullOut, maxOutChars)
 	dec := deriveDecision(mode, status, verdict)
+	totalMs := time.Since(t0).Milliseconds()
 	s.hub.UpdateAudit(auditID, func(e *telemetry.AuditEntry) {
 		e.Status = status
 		e.Decision = dec
-		e.DurationMs = time.Since(t0).Milliseconds()
+		e.DurationMs = totalMs
 		e.GateWaitMs = gateWaitMs
 		e.ExecMs = execMs
 		e.Result = fullOut
 		e.CacheHit = cacheHit
 		e.Usage = usage
 	})
-	s.recordToolHistory(sessID, name, args, argsStr, fullOut, false, time.Since(t0).Milliseconds(), status, dec, "", workDir, cacheHit)
+	s.recordToolHistory(sessID, name, args, argsStr, fullOut, false, totalMs, status, dec, "", workDir, cacheHit)
 	injected := s.injectHostContext(ctx, sessID, name, llmOut)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: injected}}}, nil, nil
 }
@@ -697,19 +723,65 @@ func (s *Server) injectHostContext(ctx context.Context, sessID, toolName, body s
 		return body
 	}
 	includeTS, autoBoot, includeSys := s.store.MCPFlags()
+	hasInbox := s.inbox != nil && s.inbox.HasActive()
+	if !includeTS && !autoBoot && !hasInbox {
+		return body
+	}
+	if fast, ok := s.tryFastHostPrefix(sessID, includeTS, autoBoot, hasInbox, body); ok {
+		return fast
+	}
 	var out strings.Builder
 	out.Grow(len(body) + 80)
 	s.writeSysContext(&out, sessID, includeTS, autoBoot, includeSys)
 	if autoBoot {
 		s.writeBootstrapBanners(&out, sessID)
 	}
-	if s.inbox != nil && s.inbox.HasActive() {
+	if hasInbox {
 		if msgs := s.inbox.DeliverNext(sessID, toolName); len(msgs) > 0 {
 			out.WriteString(inbox.FormatForMCP(msgs))
 		}
 	}
 	out.WriteString(body)
 	return out.String()
+}
+
+func (s *Server) tryFastHostPrefix(sessID string, includeTS, autoBoot, hasInbox bool, body string) (string, bool) {
+	if hasInbox {
+		return "", false
+	}
+	var mode config.PermissionMode
+	var digest string
+	if autoBoot {
+		mode = s.store.Mode()
+		_, digest, _ = s.store.ResolveSystemInstructionsWithDigest()
+	}
+	s.sessMu.RLock()
+	clean := s.sessionFastPrefixCleanLocked(sessID, includeTS, autoBoot, mode, digest)
+	s.sessMu.RUnlock()
+	if !clean {
+		return "", false
+	}
+	if !includeTS || s.sys == nil {
+		return body, true
+	}
+	return s.sys.CompactNowHeader() + "\n" + body, true
+}
+
+func (s *Server) sessionFastPrefixCleanLocked(sessID string, includeTS, autoBoot bool, mode config.PermissionMode, digest string) bool {
+	if includeTS && s.sys != nil {
+		if _, ok := s.seenSys[sessID]; !ok {
+			return false
+		}
+	}
+	if !autoBoot {
+		return true
+	}
+	prevMode, modeOK := s.seenMode[sessID]
+	if !modeOK || prevMode != mode {
+		return false
+	}
+	prevDig, digOK := s.seenInstrHash[sessID]
+	return (!digOK && digest == "") || (digOK && prevDig == digest)
 }
 
 func (s *Server) writeSysContext(out *strings.Builder, sessID string, includeTS, autoBoot, includeSys bool) {
@@ -740,6 +812,9 @@ func (s *Server) writeBootstrapBanners(out *strings.Builder, sessID string) {
 }
 
 func (s *Server) sessionKey(ctx context.Context) string {
+	if dm, ok := ctx.Value(directMetaCtxKey).(directCallMeta); ok && dm.remote.sessionKey != "" {
+		return dm.remote.sessionKey
+	}
 	if meta, ok := ctx.Value(remoteCtxKey).(remoteMeta); ok && meta.sessionKey != "" {
 		return meta.sessionKey
 	}
@@ -847,12 +922,13 @@ func (s *Server) runSafetyHook(
 	args any,
 	argsJSON, workDir string,
 	mutating bool,
+	hint *resolvedPathHint,
 	started time.Time,
 ) (safety.Verdict, *mcp.CallToolResult) {
 	if s.safety == nil || !s.safety.Policy().Enabled {
 		return safety.Verdict{Action: safety.ActionAllow}, nil
 	}
-	in := s.buildSafetyInput(name, args, mutating)
+	in := s.buildSafetyInputWithHint(name, args, mutating, hint)
 	v := s.safety.Evaluate(in)
 	if v.Action == safety.ActionAllow {
 		return v, nil
@@ -910,17 +986,21 @@ func (s *Server) confirmSafetyAction(
 }
 
 func (s *Server) buildSafetyInput(name string, args any, mutating bool) safety.Input {
+	return s.buildSafetyInputWithHint(name, args, mutating, nil)
+}
+
+func (s *Server) buildSafetyInputWithHint(name string, args any, mutating bool, hint *resolvedPathHint) safety.Input {
 	in := safety.Input{Tool: name, Mutating: mutating}
 	switch v := args.(type) {
 	case readInput:
 		in.Path = v.Path
-		in.ResolvedPath = s.resolveForSafety(v.Path)
+		in.ResolvedPath = s.resolveForSafetyHint(v.Path, hint)
 	case searchInput:
 		in.Path = v.Path
-		in.ResolvedPath = s.resolveForSafety(v.Path)
+		in.ResolvedPath = s.resolveForSafetyHint(v.Path, hint)
 	case writeInput:
 		in.Path = v.Path
-		in.ResolvedPath = s.resolveForSafety(v.Path)
+		in.ResolvedPath = s.resolveForSafetyHint(v.Path, hint)
 	case manageInput:
 		in.Op, in.Path, in.Dest, in.GitArgs = v.Op, v.Path, v.Dest, v.Args
 		in.ResolvedPath = s.resolveForSafety(v.Path)
@@ -932,12 +1012,22 @@ func (s *Server) buildSafetyInput(name string, args any, mutating bool) safety.I
 }
 
 func (s *Server) resolveForSafety(raw string) string {
+	return s.resolveForSafetyHint(raw, nil)
+}
+
+func (s *Server) resolveForSafetyHint(raw string, hint *resolvedPathHint) string {
 	if raw == "" || strings.HasPrefix(raw, "https://") {
 		return ""
 	}
-	res, _, err := s.store.ResolvePath(raw)
+	res, st, _, err := s.store.ResolvePathWithStat(raw)
 	if err != nil {
 		return raw
+	}
+	if hint != nil {
+		hint.raw = raw
+		hint.resolved = res
+		hint.stat = st
+		hint.ok = true
 	}
 	return res
 }
