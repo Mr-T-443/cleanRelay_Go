@@ -61,10 +61,11 @@ func rpcPost(t *testing.T, srv *Server, payload string) map[string]any {
 func TestStreamableHTTPInitializeToolsAndExec(t *testing.T) {
 	srv, _ := newTestMCPServer(t)
 
-	initResp := rpcPost(t, srv, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0"}}}`)
+	initResp := rpcPost(t, srv, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{"roots":{"listChanged":true},"sampling":{}},"clientInfo":{"name":"test-client","version":"1.0"}}}`)
 	if initResp["error"] != nil {
 		t.Fatalf("initialize error: %+v", initResp)
 	}
+	assertClientRecorded(t, srv, "test-client", "1.0")
 	instr, _ := initResp["result"].(map[string]any)["instructions"].(string)
 	if !strings.Contains(instr, "YOLO mode") || !strings.Contains(instr, "Do not ask for additional user permission") || !strings.Contains(instr, "NEVER paste source files") {
 		t.Fatalf("expected explicit YOLO + anti-code-dump authorization in initialize instructions, got %q", instr)
@@ -81,6 +82,18 @@ func TestStreamableHTTPInitializeToolsAndExec(t *testing.T) {
 	txt := execResp["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	if !strings.Contains(txt, "mcp-ok") || !strings.Contains(txt, "[HostTime:") || !strings.Contains(txt, "[HostSys static") || !strings.Contains(txt, "[Mode: yolo |") {
 		t.Fatalf("expected HostTime + HostSys + Mode: yolo on first call, got %q", txt)
+	}
+}
+
+func assertClientRecorded(t *testing.T, srv *Server, wantName, wantVer string) {
+	t.Helper()
+	clients := srv.hub.ListClients()
+	if len(clients) == 0 {
+		t.Fatal("expected at least 1 recorded MCP client")
+	}
+	c := clients[0]
+	if c.Name != wantName || c.Version != wantVer || len(c.Capabilities) < 2 {
+		t.Fatalf("expected clientInfo=%s/%s with capabilities, got %+v", wantName, wantVer, c)
 	}
 }
 

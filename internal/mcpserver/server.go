@@ -315,13 +315,13 @@ func (s *Server) recordSessionMeta(method string, req mcp.Request, meta remoteMe
 	now := time.Now()
 	firstSeen := s.touchSessionTimestamp(sid, now)
 
-	if ir, ok := req.(*mcp.InitializeRequest); ok && ir.Params != nil {
-		name, ver, proto := "mcp-client", "", ir.Params.ProtocolVersion
-		if ir.Params.ClientInfo != nil {
-			name = ir.Params.ClientInfo.Name
-			ver = ir.Params.ClientInfo.Version
+	if ip, ok := req.GetParams().(*mcp.InitializeParams); ok && ip != nil {
+		name, ver, proto := "mcp-client", "", ip.ProtocolVersion
+		if ip.ClientInfo != nil {
+			name = ip.ClientInfo.Name
+			ver = ip.ClientInfo.Version
 		}
-		caps := extractClientCapabilities(ir.Params.Capabilities)
+		caps := extractClientCapabilities(ip.Capabilities)
 		s.hub.RecordClientMeta(sid, meta.toClientUpdate(name, ver, proto, method, "", caps))
 		if s.history != nil {
 			_ = s.history.UpsertSession(history.SessionRecord{
