@@ -3,7 +3,6 @@ package history
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,10 +15,11 @@ import (
 )
 
 const (
-	snippetContextBefore = 48
-	snippetMaxChars      = 240
-	searchScanLimit      = 25_000
-	windowBufSize        = 256 * 1024
+	snippetContextBefore    = 48
+	snippetMaxChars         = 240
+	searchScanLimit         = 25_000
+	windowBufSize           = 256 * 1024
+	indexWindowInspectLimit = 8192
 )
 
 var windowBufPool = sync.Pool{
@@ -80,7 +80,11 @@ func (s *Store) resolveIndexFilterLocked(sessionID, toolName, target string, err
 	return f, true
 }
 
-func indexEntryMatches(e callIndexEntry, f indexFilter) bool {
+func (f indexFilter) isEmpty() bool {
+	return f.sessID == 0 && f.toolID == 0 && f.tgtID == 0 && !f.errorsOnly
+}
+
+func indexEntryMatchesPtr(e *callIndexEntry, f indexFilter) bool {
 	if f.sessID != 0 && e.sessID != f.sessID {
 		return false
 	}
@@ -144,17 +148,18 @@ func (s *Store) collectRecentCandidates(sessionID, toolName, target string, erro
 	if !ok {
 		return nil, nil
 	}
-	out := make([]callIndexEntry, 0, min(limit, len(s.entries)))
+	entries := s.entries
+	out := make([]callIndexEntry, 0, min(limit, len(entries)))
 	segs := make(map[int32]*segmentMeta, 4)
-	for i := len(s.entries) - 1; i >= 0 && len(out) < limit; i-- {
-		e := s.entries[i]
-		if !indexEntryMatches(e, flt) {
+	for i := len(entries) - 1; i >= 0 && len(out) < limit; i-- {
+		ep := &entries[i]
+		if !indexEntryMatchesPtr(ep, flt) {
 			continue
 		}
-		out = append(out, e)
-		if _, seen := segs[e.segID]; !seen {
-			if seg := s.segments[e.segID]; seg != nil {
-				segs[e.segID] = seg
+		out = append(out, *ep)
+		if _, seen := segs[ep.segID]; !seen {
+			if seg := s.segments[ep.segID]; seg != nil {
+				segs[ep.segID] = seg
 			}
 		}
 	}
@@ -172,14 +177,20 @@ type segmentWindowReader struct {
 	winEnd   int64
 }
 
-func newSegmentWindowReader(segs map[int32]*segmentMeta) *segmentWindowReader {
+func initSegmentWindowReader(r *segmentWindowReader, segs map[int32]*segmentMeta) {
 	bp := windowBufPool.Get().(*[]byte)
-	return &segmentWindowReader{
+	*r = segmentWindowReader{
 		segs:     segs,
 		bufPtr:   bp,
 		buf:      *bp,
 		winSegID: -1,
 	}
+}
+
+func newSegmentWindowReader(segs map[int32]*segmentMeta) *segmentWindowReader {
+	var r segmentWindowReader
+	initSegmentWindowReader(&r, segs)
+	return &r
 }
 
 func (r *segmentWindowReader) close() {
@@ -241,16 +252,29 @@ func readSummariesByIndex(entries []callIndexEntry, segs map[int32]*segmentMeta)
 		if !ok {
 			continue
 		}
-		var rec EntryRecord
-		if err := unmarshalEntryRecord(raw, &rec); err != nil {
-			continue
+		if sum, ok := decodeEntrySummaryFast(raw, e.id); ok {
+			out = append(out, sum)
 		}
-		if rec.ID <= 0 {
-			rec.ID = e.id
-		}
-		out = append(out, toEntrySummary(rec, truncateSnippet(rec.OutputText)))
 	}
 	return out
+}
+
+func decodeEntrySummaryFast(raw []byte, fallbackID int64) (EntrySummary, bool) {
+	var sum EntrySummary
+	if parseSummaryFast(raw, &sum) {
+		if sum.ID <= 0 {
+			sum.ID = fallbackID
+		}
+		return sum, true
+	}
+	var rec EntryRecord
+	if err := unmarshalEntryRecord(raw, &rec); err != nil {
+		return EntrySummary{}, false
+	}
+	if rec.ID <= 0 {
+		rec.ID = fallbackID
+	}
+	return toEntrySummary(rec, truncateSnippet(rec.OutputText)), true
 }
 
 // ReadEntry retrieves a full EntryRecord by ID in O(log N) via binary search + pread.
@@ -342,15 +366,36 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]EntrySummary, error) {
 	return s.scanMatchingEntries(opts, matcher, limit), nil
 }
 
-func (s *Store) copyEntryWindow(endIdx int, dst []callIndexEntry) int {
+// collectFilteredWindow filters matching index entries directly under idxMu.RLock()
+// into dst (newest-first) and returns (count, nextCursor).
+func (s *Store) collectFilteredWindow(endIdx int, flt indexFilter, dst []callIndexEntry) (int, int) {
 	s.idxMu.RLock()
-	if endIdx > len(s.entries) {
-		endIdx = len(s.entries)
+	entries := s.entries
+	if endIdx > len(entries) {
+		endIdx = len(entries)
 	}
-	startIdx := max(0, endIdx-len(dst))
-	copy(dst, s.entries[startIdx:endIdx])
+	if flt.isEmpty() {
+		n := min(endIdx, len(dst))
+		startIdx := endIdx - n
+		win := entries[startIdx:endIdx]
+		for i := range n {
+			dst[i] = win[n-1-i]
+		}
+		s.idxMu.RUnlock()
+		return n, startIdx
+	}
+	stopIdx := max(0, endIdx-indexWindowInspectLimit)
+	win := entries[stopIdx:endIdx]
+	n := 0
+	i := len(win) - 1
+	for ; i >= 0 && n < len(dst); i-- {
+		if ep := &win[i]; indexEntryMatchesPtr(ep, flt) {
+			dst[n] = *ep
+			n++
+		}
+	}
 	s.idxMu.RUnlock()
-	return startIdx
+	return n, stopIdx + i + 1
 }
 
 type foldTerm struct {
@@ -452,6 +497,53 @@ func (m *searchMatcher) matchesRaw(line []byte) bool {
 	return true
 }
 
+func (m *searchMatcher) matchesScratch(sc *entryScratch) (bool, string) {
+	if m == nil {
+		return true, truncateSnippetBytes(sc.outputText)
+	}
+	fields := [6][]byte{sc.outputText, sc.argsJSON, sc.toolName, sc.target, sc.errorCode, sc.workingDir}
+	if m.re != nil {
+		if !regexMatchesAnyBytes(m.re, fields[:]) {
+			return false, ""
+		}
+		return true, buildHighlightedSnippetBytes(sc, m)
+	}
+	for i := range m.terms {
+		if !m.termMatchesAnyBytes(i, fields[:]) {
+			return false, ""
+		}
+	}
+	return true, buildHighlightedSnippetBytes(sc, m)
+}
+
+func regexMatchesAnyBytes(re *regexp.Regexp, fields [][]byte) bool {
+	for _, b := range fields {
+		if len(b) > 0 && re.Match(b) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *searchMatcher) termMatchesAnyBytes(idx int, fields [][]byte) bool {
+	if m.caseSensitive {
+		tb := m.exactBytes[idx]
+		for _, b := range fields {
+			if len(b) > 0 && bytes.Contains(b, tb) {
+				return true
+			}
+		}
+		return false
+	}
+	ft := m.foldTerms[idx]
+	for _, b := range fields {
+		if len(b) > 0 && indexFoldBytes(b, ft) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *searchMatcher) matchesRecord(rec EntryRecord) (bool, string) {
 	if m == nil {
 		return true, truncateSnippet(rec.OutputText)
@@ -528,8 +620,10 @@ type scanState struct {
 	skipSeg   int32
 	skipStart int64
 	skipEnd   int64
-	rdr       *segmentWindowReader
+	rdr       segmentWindowReader
 	matcher   *searchMatcher
+	sc        *entryScratch
+	lastSess  string
 	out       []EntrySummary
 }
 
@@ -548,32 +642,32 @@ func (s *Store) scanMatchingEntries(opts SearchOptions, m *searchMatcher, limit 
 	if !ok || cursor == 0 {
 		return []EntrySummary{}
 	}
-	st := &scanState{
+	st := scanState{
 		flt:     flt,
 		limit:   limit,
 		skipSeg: -1,
-		rdr:     newSegmentWindowReader(segs),
 		matcher: m,
+		sc:      getEntryScratch(),
 		out:     make([]EntrySummary, 0, min(limit, 32)),
 	}
+	initSegmentWindowReader(&st.rdr, segs)
 	defer st.rdr.close()
-	var batch [512]callIndexEntry
+	defer putEntryScratch(st.sc)
+	var batch [256]callIndexEntry
 	for cursor > 0 && len(st.out) < st.limit && st.scanned < searchScanLimit {
-		startIdx := s.copyEntryWindow(cursor, batch[:])
-		st.scanChunk(batch[:cursor-startIdx])
-		cursor = startIdx
+		n, nextCursor := s.collectFilteredWindow(cursor, flt, batch[:])
+		if n > 0 {
+			st.scanChunk(batch[:n])
+		}
+		cursor = nextCursor
 	}
 	return st.out
 }
 
 func (st *scanState) scanChunk(chunk []callIndexEntry) {
-	for i := len(chunk) - 1; i >= 0 && len(st.out) < st.limit && st.scanned < searchScanLimit; i-- {
-		e := chunk[i]
-		if !indexEntryMatches(e, st.flt) {
-			continue
-		}
+	for i := 0; i < len(chunk) && len(st.out) < st.limit && st.scanned < searchScanLimit; i++ {
 		st.scanned++
-		if sum, ok := st.matchEntry(e); ok {
+		if sum, ok := st.matchEntry(chunk[i]); ok {
 			st.out = append(st.out, sum)
 		}
 	}
@@ -584,17 +678,63 @@ func (st *scanState) matchEntry(e callIndexEntry) (EntrySummary, bool) {
 	if !ok || !st.matcher.matchesRaw(raw) {
 		return EntrySummary{}, false
 	}
+	if parseEntryScratch(raw, st.sc) {
+		if okRec, snip := st.matcher.matchesScratch(st.sc); okRec {
+			return st.scratchToSummary(st.sc, e.id, snip), true
+		}
+		return EntrySummary{}, false
+	}
+	return st.matchEntryFallback(raw, e.id)
+}
+
+func (st *scanState) matchEntryFallback(raw []byte, fallbackID int64) (EntrySummary, bool) {
 	var rec EntryRecord
 	if err := unmarshalEntryRecord(raw, &rec); err != nil {
 		return EntrySummary{}, false
 	}
 	if rec.ID <= 0 {
-		rec.ID = e.id
+		rec.ID = fallbackID
 	}
 	if okRec, snip := st.matcher.matchesRecord(rec); okRec {
 		return toEntrySummary(rec, snip), true
 	}
 	return EntrySummary{}, false
+}
+
+func (st *scanState) internSess(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if string(b) == st.lastSess {
+		return st.lastSess
+	}
+	s := bytesToInternedString(b)
+	st.lastSess = s
+	return s
+}
+
+func (st *scanState) scratchToSummary(sc *entryScratch, fallbackID int64, snippet string) EntrySummary {
+	id := sc.id
+	if id <= 0 {
+		id = fallbackID
+	}
+	return EntrySummary{
+		ID:            id,
+		SessionID:     st.internSess(sc.sessionID),
+		TimestampUTC:  string(sc.timestampUTC),
+		ToolName:      bytesToInternedString(sc.toolName),
+		Target:        bytesToInternedString(sc.target),
+		ArgumentsJSON: string(sc.argsJSON),
+		Snippet:       snippet,
+		IsError:       sc.isError,
+		DurationMs:    sc.durationMs,
+		Elevated:      sc.elevated,
+		Status:        bytesToInternedString(sc.status),
+		Decision:      bytesToInternedString(sc.decision),
+		ErrorCode:     bytesToInternedString(sc.errorCode),
+		WorkingDir:    string(sc.workingDir),
+		CacheHit:      sc.cacheHit,
+	}
 }
 
 func containsFoldTerm(hay []byte, ft foldTerm) bool {
@@ -764,6 +904,70 @@ func matchFoldFullString(seg string, needleLower []byte) bool {
 	return true
 }
 
+func buildHighlightedSnippetBytes(sc *entryScratch, m *searchMatcher) string {
+	for _, src := range [3][]byte{sc.outputText, sc.argsJSON, sc.errorCode} {
+		if len(src) == 0 {
+			continue
+		}
+		if start, end, ok := findSnippetSpanBytes(src, m); ok {
+			return formatSnippetWindowBytes(src, start, end)
+		}
+	}
+	return truncateSnippetBytes(sc.outputText)
+}
+
+func findSnippetSpanBytes(src []byte, m *searchMatcher) (int, int, bool) {
+	if m.re != nil {
+		if loc := m.re.FindIndex(src); loc != nil {
+			return loc[0], loc[1], true
+		}
+		return 0, 0, false
+	}
+	if m.caseSensitive {
+		for _, tb := range m.exactBytes {
+			if idx := bytes.Index(src, tb); idx >= 0 {
+				return idx, min(len(src), idx+len(tb)), true
+			}
+		}
+		return 0, 0, false
+	}
+	for i := range m.foldTerms {
+		if idx := indexFoldBytes(src, m.foldTerms[i]); idx >= 0 {
+			return idx, min(len(src), idx+len(m.foldTerms[i].lower)), true
+		}
+	}
+	return 0, 0, false
+}
+
+func formatSnippetWindowBytes(src []byte, start, end int) string {
+	winStart := max(0, start-snippetContextBefore)
+	winEnd := min(len(src), max(end+snippetContextBefore, winStart+snippetMaxChars))
+	var buf [snippetMaxChars + snippetContextBefore*2 + 64]byte
+	b := buf[:0]
+	if winStart > 0 {
+		b = append(b, "..."...)
+	}
+	b = append(b, src[winStart:start]...)
+	b = append(b, '[')
+	b = append(b, src[start:end]...)
+	b = append(b, ']')
+	b = append(b, src[end:winEnd]...)
+	if winEnd < len(src) {
+		b = append(b, "..."...)
+	}
+	return string(b)
+}
+
+func truncateSnippetBytes(out []byte) string {
+	if len(out) <= snippetMaxChars {
+		return string(out)
+	}
+	var buf [snippetMaxChars + 3]byte
+	copy(buf[:snippetMaxChars], out[:snippetMaxChars])
+	copy(buf[snippetMaxChars:], "...")
+	return string(buf[:])
+}
+
 func buildHighlightedSnippet(rec EntryRecord, m *searchMatcher) string {
 	for _, src := range [3]string{rec.OutputText, rec.ArgumentsJSON, rec.ErrorCode} {
 		if src == "" {
@@ -841,6 +1045,7 @@ func toEntrySummary(rec EntryRecord, snippet string) EntrySummary {
 }
 
 // ExportJSONL streams full filtered history records as newline-delimited JSON.
+// Validated compact JSONL lines are streamed directly without decoding or reflection re-encoding.
 func (s *Store) ExportJSONL(w io.Writer, sessionID, toolName, target string, errorsOnly bool, limit int) (int, error) {
 	if s == nil {
 		return 0, nil
@@ -856,27 +1061,42 @@ func (s *Store) ExportJSONL(w io.Writer, sessionID, toolName, target string, err
 	rdr := newSegmentWindowReader(segs)
 	defer rdr.close()
 	bw := bufio.NewWriterSize(w, 32*1024)
-	enc := json.NewEncoder(bw)
-	enc.SetEscapeHTML(false)
+	var encBuf []byte
 	count := 0
 	for _, e := range candidates {
 		raw, ok := rdr.sliceEntry(e)
 		if !ok {
 			continue
 		}
-		var rec EntryRecord
-		if err := unmarshalEntryRecord(raw, &rec); err != nil {
-			continue
-		}
-		if rec.ID <= 0 {
-			rec.ID = e.id
-		}
-		if err := enc.Encode(rec); err != nil {
+		written, err := writeExportEntry(bw, raw, e.id, &encBuf)
+		if err != nil {
 			return count, err
 		}
-		count++
+		if written {
+			count++
+		}
 	}
 	return count, bw.Flush()
+}
+
+func writeExportEntry(bw *bufio.Writer, raw []byte, fallbackID int64, encBuf *[]byte) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if validateExportableLine(trimmed) {
+		if _, err := bw.Write(trimmed); err != nil {
+			return false, err
+		}
+		return true, bw.WriteByte('\n')
+	}
+	var rec EntryRecord
+	if err := unmarshalEntryRecord(trimmed, &rec); err != nil {
+		return false, nil
+	}
+	if rec.ID <= 0 {
+		rec.ID = fallbackID
+	}
+	*encBuf = appendEntryRecordJSON((*encBuf)[:0], rec)
+	_, err := bw.Write(*encBuf)
+	return err == nil, err
 }
 
 // SegmentPaths returns the absolute paths of all JSONL call segment files (for grep/rg discovery).

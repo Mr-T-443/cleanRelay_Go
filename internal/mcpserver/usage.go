@@ -27,7 +27,7 @@ func withToolRequest(ctx context.Context, req *mcp.CallToolRequest) context.Cont
 
 func extractUsageFromContext(ctx context.Context, reqBytes int) telemetry.UsageMetrics {
 	u := telemetry.UsageMetrics{ReqBytes: reqBytes}
-	if dm, ok := ctx.Value(directMetaCtxKey).(directCallMeta); ok {
+	if dm, ok := ctx.Value(directMetaCtxKey).(*directCallMeta); ok && dm != nil {
 		applyMetaMap(&u, dm.meta)
 		if dm.header != nil {
 			applyUsageHeaders(&u, dm.header)
@@ -53,7 +53,7 @@ func marshalArgsForAudit(ctx context.Context, args any) string {
 		b, _ := json.Marshal(ex)
 		return string(b)
 	}
-	if dm, ok := ctx.Value(directMetaCtxKey).(directCallMeta); ok && len(dm.rawArgs) > 0 {
+	if dm, ok := ctx.Value(directMetaCtxKey).(*directCallMeta); ok && dm != nil && len(dm.rawArgs) > 0 {
 		return string(dm.rawArgs)
 	}
 	b, _ := json.Marshal(args)

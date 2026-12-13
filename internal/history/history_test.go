@@ -197,3 +197,68 @@ func TestSearchProperty(t *testing.T) {
 		}
 	})
 }
+
+func TestFastDecodersParityAndBoundaries(t *testing.T) {
+	st := openTestHistory(t, "")
+	exact240 := strings.Repeat("a", snippetMaxChars-2) + "\n\""
+	over240 := strings.Repeat("b", snippetMaxChars) + "\nextra-needle"
+	for _, out := range []string{exact240, over240, "unicode-\u2028-needle"} {
+		if _, err := st.RecordCall(EntryRecord{
+			SessionID:     "s-fast",
+			ToolName:      "read",
+			Target:        "local",
+			ArgumentsJSON: `{"path":"a\"b.go"}`,
+			OutputText:    out,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertFastRecentBoundaries(t, st, exact240)
+	assertFastSearchAndExport(t, st)
+}
+
+func assertFastRecentBoundaries(t *testing.T, st *Store, exact240 string) {
+	t.Helper()
+	recent, err := st.RecentFiltered("s-fast", "read", "local", false, 10)
+	if err != nil || len(recent) != 3 {
+		t.Fatalf("RecentFiltered mismatch: len=%d err=%v", len(recent), err)
+	}
+	if recent[2].Snippet != exact240 {
+		t.Fatalf("240-byte escaped snippet mismatch: got len=%d want len=%d", len(recent[2].Snippet), len(exact240))
+	}
+	if !strings.HasSuffix(recent[1].Snippet, "...") || len(recent[1].Snippet) != snippetMaxChars+3 {
+		t.Fatalf("241+-byte escaped snippet mismatch: len=%d val=%q", len(recent[1].Snippet), recent[1].Snippet)
+	}
+}
+
+func assertFastSearchAndExport(t *testing.T, st *Store) {
+	t.Helper()
+	hits, err := st.SearchWithOptions(SearchOptions{Query: "needle", ToolName: "read", Limit: 10})
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("SearchWithOptions needle mismatch: hits=%+v err=%v", hits, err)
+	}
+	var exported bytes.Buffer
+	n, err := st.ExportJSONL(&exported, "", "", "", false, 10)
+	if err != nil || n != 3 {
+		t.Fatalf("ExportJSONL mismatch: n=%d err=%v", n, err)
+	}
+	if lines := strings.Split(strings.TrimSpace(exported.String()), "\n"); len(lines) != 3 {
+		t.Fatalf("ExportJSONL line count mismatch: %d", len(lines))
+	}
+}
+
+func TestHasControlByteSWARAllBytes(t *testing.T) {
+	var buf [16]byte
+	for lane := range 16 {
+		for b := range 256 {
+			for j := range buf {
+				buf[j] = 'A'
+			}
+			buf[lane] = byte(b)
+			want := b < 0x20
+			if got := hasControlByte(buf[:]); got != want {
+				t.Fatalf("lane=%d byte=0x%02x got=%v want=%v", lane, b, got, want)
+			}
+		}
+	}
+}

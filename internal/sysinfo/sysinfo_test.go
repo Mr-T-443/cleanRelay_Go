@@ -22,3 +22,13 @@ func TestNowHeaderAndCompactSummary(t *testing.T) {
 		t.Fatalf("incomplete Snapshot: %+v", snap)
 	}
 }
+
+func TestProcessRuntimeMetrics(t *testing.T) {
+	rt := ProcessRuntime()
+	if rt.PID <= 0 || rt.Goroutines <= 0 || rt.NumCPU <= 0 {
+		t.Fatalf("invalid ProcessRuntime core stats: %+v", rt)
+	}
+	if rt.RSSMB <= 0 || rt.Threads <= 0 || rt.OpenFDs <= 0 {
+		t.Fatalf("invalid Linux /proc/self stats: rss=%.1f threads=%d fds=%d", rt.RSSMB, rt.Threads, rt.OpenFDs)
+	}
+}

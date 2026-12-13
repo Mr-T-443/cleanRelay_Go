@@ -24,9 +24,10 @@ func extractFileStamp(st os.FileInfo) fileStamp {
 		RawMode: uint32(st.Mode()),
 	}
 	if raw, ok := st.Sys().(*syscall.Stat_t); ok && raw != nil {
+		_, ctimeNs := statTimesNs(raw)
 		fs.Dev = uint64(raw.Dev)
 		fs.Ino = uint64(raw.Ino)
-		fs.CtimeNs = raw.Ctim.Nano()
+		fs.CtimeNs = ctimeNs
 		fs.RawMode = uint32(raw.Mode)
 	}
 	return fs
@@ -37,13 +38,14 @@ func statFileStamp(path string) (fileStamp, bool, error) {
 	if err := syscall.Stat(path, &raw); err != nil {
 		return fileStamp{}, false, &os.PathError{Op: "stat", Path: path, Err: err}
 	}
+	mtimeNs, ctimeNs := statTimesNs(&raw)
 	isDir := (raw.Mode & syscall.S_IFMT) == syscall.S_IFDIR
 	return fileStamp{
 		Dev:     uint64(raw.Dev),
 		Ino:     uint64(raw.Ino),
 		Size:    raw.Size,
-		MtimeNs: raw.Mtim.Nano(),
-		CtimeNs: raw.Ctim.Nano(),
+		MtimeNs: mtimeNs,
+		CtimeNs: ctimeNs,
 		RawMode: uint32(raw.Mode),
 	}, isDir, nil
 }

@@ -160,16 +160,11 @@ func (s *Server) handleManageStatus() (string, error) {
 	}
 	buf := rpcBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	enc := json.NewEncoder(buf)
-	enc.SetEscapeHTML(false)
-	err := enc.Encode(&payload)
-	b := buf.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
-	}
+	b := appendManageStatusJSON(buf.AvailableBuffer(), &payload)
 	out := string(b)
+	buf.Write(b[:0])
 	recycleRPCBuf(buf)
-	return out, err
+	return out, nil
 }
 
 func (s *Server) handleManageAck(idOrAll, note string) string {

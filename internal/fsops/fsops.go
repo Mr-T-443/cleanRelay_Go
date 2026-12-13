@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -344,11 +343,11 @@ func (s *Service) SearchResolved(ctx context.Context, p SearchParams, resolved s
 	if err != nil {
 		return "", hits, err
 	}
-	lines, fileHits := s.parallelGrep(ctx, files, matcher, p.Context, maxRes, p.Refresh)
-	if len(lines) == 0 {
+	body, fileHits := s.parallelGrep(ctx, files, matcher, p.Context, maxRes, p.Refresh)
+	if body == "" {
 		return "No matches.", hits + fileHits, nil
 	}
-	return strings.Join(lines, "\n"), hits + fileHits, nil
+	return body, hits + fileHits, nil
 }
 
 func (s *Service) walkWorkspaceWithStat(resolved string, st os.FileInfo, glob string, refresh bool) ([]string, bool, error) {
@@ -422,7 +421,8 @@ func (s *Service) filterFileNames(files []string, query string, maxRes int) stri
 
 type grepFileResult struct {
 	file  string
-	lines []string
+	body  string
+	count int
 	hit   bool
 }
 
@@ -648,19 +648,21 @@ func matchASCIIFoldStringAt(hay string, lowerNeedle []byte) bool {
 	return true
 }
 
-func (s *Service) parallelGrep(ctx context.Context, files []string, m searchMatcher, ctxLines, maxRes int, refresh bool) ([]string, int) {
-	results := make([]grepFileResult, len(files))
+func (s *Service) parallelGrep(ctx context.Context, files []string, m searchMatcher, ctxLines, maxRes int, refresh bool) (string, int) {
 	maxFile := min(s.store.MaxFileSizeBytes(), int64(2*1024*1024))
 	if len(files) <= 4 {
+		var small [4]grepFileResult
+		res := small[:len(files)]
 		for i, f := range files {
 			if ctx.Err() != nil {
 				break
 			}
-			results[i] = s.grepOne(f, m, ctxLines, refresh, maxFile)
+			res[i] = s.grepOne(f, m, ctxLines, refresh, maxFile)
 		}
-	} else {
-		s.runGrepWorkers(ctx, files, results, m, ctxLines, refresh, maxFile)
+		return collectGrepResults(res, maxRes)
 	}
+	results := make([]grepFileResult, len(files))
+	s.runGrepWorkers(ctx, files, results, m, ctxLines, refresh, maxFile)
 	return collectGrepResults(results, maxRes)
 }
 
@@ -691,22 +693,80 @@ func (s *Service) runGrepWorkers(ctx context.Context, files []string, results []
 	wg.Wait()
 }
 
-func collectGrepResults(results []grepFileResult, maxRes int) ([]string, int) {
-	sort.SliceStable(results, func(i, j int) bool { return results[i].file < results[j].file })
-	var out []string
-	cacheHits := 0
-	for _, r := range results {
+func collectGrepResults(results []grepFileResult, maxRes int) (string, int) {
+	cacheHits, matchFiles, singleIdx, totalBytes := summarizeGrepResults(results)
+	if matchFiles == 0 {
+		return "", cacheHits
+	}
+	if matchFiles == 1 {
+		r := results[singleIdx]
+		if r.count <= maxRes {
+			return r.body, cacheHits
+		}
+		return takeFirstNLines(r.body, maxRes), cacheHits
+	}
+	slices.SortStableFunc(results, func(a, b grepFileResult) int {
+		return strings.Compare(a.file, b.file)
+	})
+	return joinGrepBodies(results, maxRes, totalBytes), cacheHits
+}
+
+func summarizeGrepResults(results []grepFileResult) (cacheHits, matchFiles, singleIdx, totalBytes int) {
+	singleIdx = -1
+	for i := range results {
+		r := &results[i]
 		if r.hit {
 			cacheHits++
 		}
-		for _, l := range r.lines {
-			out = append(out, l)
-			if len(out) >= maxRes {
-				return out, cacheHits
-			}
+		if r.count > 0 {
+			matchFiles++
+			singleIdx = i
+			totalBytes += len(r.body) + 1
 		}
 	}
-	return out, cacheHits
+	return cacheHits, matchFiles, singleIdx, totalBytes
+}
+
+func joinGrepBodies(results []grepFileResult, maxRes, totalBytes int) string {
+	var sb strings.Builder
+	sb.Grow(totalBytes)
+	emitted := 0
+	for i := range results {
+		r := &results[i]
+		if r.count == 0 {
+			continue
+		}
+		if emitted > 0 {
+			sb.WriteByte('\n')
+		}
+		rem := maxRes - emitted
+		if r.count <= rem {
+			sb.WriteString(r.body)
+			emitted += r.count
+		} else {
+			sb.WriteString(takeFirstNLines(r.body, rem))
+			break
+		}
+		if emitted >= maxRes {
+			break
+		}
+	}
+	return sb.String()
+}
+
+func takeFirstNLines(body string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	pos := 0
+	for range n {
+		rel := strings.IndexByte(body[pos:], '\n')
+		if rel < 0 {
+			return body
+		}
+		pos += rel + 1
+	}
+	return body[:pos-1]
 }
 
 func (s *Service) grepOne(path string, m searchMatcher, ctxLines int, refresh bool, maxBytes int64) grepFileResult {
@@ -721,48 +781,56 @@ func (s *Service) grepOne(path string, m searchMatcher, ctxLines int, refresh bo
 		lines = splitRawLines(string(raw))
 	}
 	rel := s.store.RelOf(path)
-	var matches []string
+	var sb strings.Builder
+	var numBuf [20]byte
+	count := 0
 	for i, line := range lines {
 		if !m.matchLine(line) {
 			continue
 		}
 		if ctxLines > 0 {
-			matches = appendContextLines(matches, rel, lines, i, ctxLines)
+			count = writeContextLines(&sb, &numBuf, rel, lines, i, ctxLines, count)
 		} else {
-			matches = append(matches, formatMatchLine(rel, i+1, trimLine(line, 200)))
+			if count > 0 {
+				sb.WriteByte('\n')
+			}
+			writeMatchLineSep(&sb, &numBuf, rel, ':', i+1, trimLine(line, 200))
+			count++
 		}
-		if len(matches) >= 25 {
+		if count >= 25 {
 			break
 		}
 	}
-	return grepFileResult{file: rel, lines: matches, hit: hit}
+	return grepFileResult{file: rel, body: sb.String(), count: count, hit: hit}
 }
 
-func formatMatchLine(rel string, lineNo int, text string) string {
-	return formatMatchLineSep(rel, ':', lineNo, text)
+func writeMatchLineSep(sb *strings.Builder, numBuf *[20]byte, rel string, sep byte, lineNo int, text string) {
+	if sb.Cap() == 0 {
+		sb.Grow(max(128, len(rel)+len(text)+16))
+	}
+	sb.WriteString(rel)
+	sb.WriteByte(sep)
+	sb.Write(strconv.AppendInt(numBuf[:0], int64(lineNo), 10))
+	sb.WriteByte(sep)
+	sb.WriteByte(' ')
+	sb.WriteString(text)
 }
 
-func formatMatchLineSep(rel string, sep byte, lineNo int, text string) string {
-	var buf [320]byte
-	b := append(buf[:0], rel...)
-	b = append(b, sep)
-	b = strconv.AppendInt(b, int64(lineNo), 10)
-	b = append(b, sep, ' ')
-	b = append(b, text...)
-	return string(b)
-}
-
-func appendContextLines(matches []string, rel string, lines []string, idx, ctxLines int) []string {
+func writeContextLines(sb *strings.Builder, numBuf *[20]byte, rel string, lines []string, idx, ctxLines, count int) int {
 	lo := max(0, idx-ctxLines)
 	hi := min(len(lines), idx+1+ctxLines)
 	for j := lo; j < hi; j++ {
+		if count > 0 {
+			sb.WriteByte('\n')
+		}
 		sep := byte('-')
 		if j == idx {
 			sep = ':'
 		}
-		matches = append(matches, formatMatchLineSep(rel, sep, j+1, trimLine(lines[j], 200)))
+		writeMatchLineSep(sb, numBuf, rel, sep, j+1, trimLine(lines[j], 200))
+		count++
 	}
-	return matches
+	return count
 }
 
 func (s *Service) RunGit(ctx context.Context, args ...string) (string, error) {

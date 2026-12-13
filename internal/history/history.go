@@ -464,10 +464,12 @@ func (s *Store) indexSegmentFile(name string, sessCounts map[string]int64, sessL
 	r := bufio.NewReaderSize(f, 64*1024)
 	var offset int64
 	var lineBuf []byte
+	metaArena := make([]byte, 0, 512)
+	sessNames := make(map[string]string, 8)
 	for {
 		line, readErr := readLineInto(r, &lineBuf)
 		if len(line) > 0 {
-			s.indexCallLine(segID, offset, line, sessCounts, sessLastTS)
+			s.indexCallLine(segID, offset, line, sessCounts, sessLastTS, sessNames, &metaArena)
 			offset += int64(len(line))
 		}
 		if readErr == io.EOF {
@@ -494,23 +496,46 @@ func readLineInto(r *bufio.Reader, scratch *[]byte) ([]byte, error) {
 	return buf, err
 }
 
-func (s *Store) indexCallLine(segID int32, offset int64, line []byte, sessCounts map[string]int64, sessLastTS map[string]string) {
+func (s *Store) indexCallLine(segID int32, offset int64, line []byte, sessCounts map[string]int64, sessLastTS, sessNames map[string]string, metaArena *[]byte) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
 		return
 	}
+	var meta entryIndexMeta
+	if parseEntryIndexMeta(trimmed, &meta, metaArena) {
+		s.recordIndexedMeta(segID, offset, int32(len(line)), meta, sessCounts, sessLastTS, sessNames)
+		return
+	}
+	s.indexCallLineFallback(segID, offset, int32(len(line)), trimmed, sessCounts, sessLastTS)
+}
+
+func (s *Store) recordIndexedMeta(segID int32, offset int64, lineLen int32, meta entryIndexMeta, sessCounts map[string]int64, sessLastTS, sessNames map[string]string) {
+	id := s.assignIndexedID(meta.id)
+	e := makeCallIndexEntry(
+		id, offset, lineLen, segID,
+		s.sessIntern.internBytes(meta.sessionID),
+		s.toolIntern.internBytes(meta.toolName),
+		s.tgtIntern.internBytes(meta.target),
+		meta.isError, meta.elevated,
+	)
+	s.entries = append(s.entries, e)
+	if len(meta.sessionID) > 0 {
+		sid := internSessionKey(sessNames, meta.sessionID)
+		sessCounts[sid]++
+		if string(meta.timestampUTC) > sessLastTS[sid] {
+			sessLastTS[sid] = string(meta.timestampUTC)
+		}
+	}
+}
+
+func (s *Store) indexCallLineFallback(segID int32, offset int64, lineLen int32, trimmed []byte, sessCounts map[string]int64, sessLastTS map[string]string) {
 	var rec EntryRecord
 	if err := unmarshalEntryRecord(trimmed, &rec); err != nil {
 		return
 	}
-	if rec.ID <= 0 {
-		s.nextID++
-		rec.ID = s.nextID
-	} else if rec.ID > s.nextID {
-		s.nextID = rec.ID
-	}
+	id := s.assignIndexedID(rec.ID)
 	e := makeCallIndexEntry(
-		rec.ID, offset, int32(len(line)), segID,
+		id, offset, lineLen, segID,
 		s.sessIntern.intern(rec.SessionID),
 		s.toolIntern.intern(rec.ToolName),
 		s.tgtIntern.intern(rec.Target),
@@ -523,6 +548,26 @@ func (s *Store) indexCallLine(segID int32, offset int64, line []byte, sessCounts
 			sessLastTS[rec.SessionID] = rec.TimestampUTC
 		}
 	}
+}
+
+func (s *Store) assignIndexedID(id int64) int64 {
+	if id <= 0 {
+		s.nextID++
+		return s.nextID
+	}
+	if id > s.nextID {
+		s.nextID = id
+	}
+	return id
+}
+
+func internSessionKey(cache map[string]string, raw []byte) string {
+	if s, ok := cache[string(raw)]; ok {
+		return s
+	}
+	s := string(raw)
+	cache[s] = s
+	return s
 }
 
 // recoverJSONLTail validates the final line of a JSONL file and truncates any incomplete

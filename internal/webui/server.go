@@ -127,9 +127,10 @@ type Server struct {
 	lanNetsMu sync.Mutex
 	lanCache  atomic.Pointer[cachedLANPrefixes]
 
-	uiVer        atomic.Uint64
-	stateBuildMu sync.Mutex
-	stateCache   atomic.Pointer[cachedStateSnap]
+	uiVer           atomic.Uint64
+	stateBuildMu    sync.Mutex
+	stateRefreshing atomic.Bool
+	stateCache      atomic.Pointer[cachedStateSnap]
 }
 
 const stateCacheTTL = 250 * time.Millisecond
@@ -632,13 +633,8 @@ func (k stateCacheKey) tag() string {
 	return string(b)
 }
 
-func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
-	tun := s.tunnel.State()
-	var histStats history.Stats
-	if s.history != nil {
-		histStats = s.history.Stats()
-	}
-	key := stateCacheKey{
+func (s *Server) currentStateCacheKey(tun tunnel.State, histStats history.Stats) stateCacheKey {
+	return stateCacheKey{
 		hubVer:      s.hub.Version(),
 		storeVer:    s.store.Version(),
 		inboxVer:    s.inbox.Version(),
@@ -647,15 +643,18 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		tunnelStat:  tun.Status,
 		tunnelURL:   tun.PublicURL,
 	}
+}
+
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	tun := s.tunnel.State()
+	var histStats history.Stats
+	if s.history != nil {
+		histStats = s.history.Stats()
+	}
+	key := s.currentStateCacheKey(tun, histStats)
 	sinceVer := extractSinceVer(r.URL.RawQuery)
 	wantsGzip := !isLoopbackRemote(r.RemoteAddr) && strings.Contains(firstHeaderVal(r.Header, hdrKeyAcceptEnc), "gzip")
-	if snap := s.getCachedState(key); snap != nil {
-		w.Header()["X-State-Ver"] = snap.verHdr
-		if sinceVer != "" && sinceVer == snap.ver {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		writeStateSnap(w, snap, wantsGzip)
+	if s.serveCachedState(w, key, sinceVer, wantsGzip, tun, histStats) {
 		return
 	}
 	ver := key.tag()
@@ -672,6 +671,23 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeStateSnap(w, snap, wantsGzip)
 }
 
+func (s *Server) serveCachedState(w http.ResponseWriter, key stateCacheKey, sinceVer string, wantsGzip bool, tun tunnel.State, histStats history.Stats) bool {
+	snap, stale := s.getCachedState(key)
+	if snap == nil {
+		return false
+	}
+	if stale && s.stateRefreshing.CompareAndSwap(false, true) {
+		go s.refreshStateAsync(key, snap.ver, tun, histStats)
+	}
+	w.Header()["X-State-Ver"] = snap.verHdr
+	if sinceVer != "" && sinceVer == snap.ver {
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	writeStateSnap(w, snap, wantsGzip)
+	return true
+}
+
 func extractSinceVer(rawQuery string) string {
 	if rawQuery == "" {
 		return ""
@@ -686,12 +702,26 @@ func extractSinceVer(rawQuery string) string {
 	return strings.TrimSpace(q.Get("since_ver"))
 }
 
+func (s *Server) refreshStateAsync(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) {
+	defer s.stateRefreshing.Store(false)
+	s.stateBuildMu.Lock()
+	defer s.stateBuildMu.Unlock()
+	if snap, stale := s.getCachedState(key); snap != nil && !stale {
+		return
+	}
+	_, _ = s.buildAndStoreStateLocked(key, ver, tun, histStats)
+}
+
 func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) (*cachedStateSnap, error) {
 	s.stateBuildMu.Lock()
 	defer s.stateBuildMu.Unlock()
-	if snap := s.getCachedState(key); snap != nil {
+	if snap, _ := s.getCachedState(key); snap != nil {
 		return snap, nil
 	}
+	return s.buildAndStoreStateLocked(key, ver, tun, histStats)
+}
+
+func (s *Server) buildAndStoreStateLocked(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) (*cachedStateSnap, error) {
 	buf := jsonBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	enc := json.NewEncoder(buf)
@@ -723,12 +753,12 @@ func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tun
 	return snap, nil
 }
 
-func (s *Server) getCachedState(key stateCacheKey) *cachedStateSnap {
+func (s *Server) getCachedState(key stateCacheKey) (*cachedStateSnap, bool) {
 	snap := s.stateCache.Load()
-	if snap != nil && snap.key == key && time.Since(snap.at) < stateCacheTTL {
-		return snap
+	if snap == nil || snap.key != key {
+		return nil, false
 	}
-	return nil
+	return snap, time.Since(snap.at) >= stateCacheTTL
 }
 
 func (s *Server) buildStateResponse(ver string, tun tunnel.State, histStats history.Stats) stateResponse {

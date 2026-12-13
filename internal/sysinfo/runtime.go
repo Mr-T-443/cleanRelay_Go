@@ -1,24 +1,39 @@
 package sysinfo
 
 import (
+	"math"
 	"os"
 	"runtime"
 	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/shirou/gopsutil/v4/process"
 )
 
 const runtimeCacheTTL = 1 * time.Second
 
 var (
-	rtMu         sync.Mutex
-	rtLastAt     time.Time
-	rtCached     RuntimeStats
-	rtRefreshing atomic.Bool
-	selfProc     *process.Process
+	rtMu            sync.Mutex
+	rtLastAt        time.Time
+	rtCached        RuntimeStats
+	rtRefreshing    atomic.Bool
+	rtPrevGCCounts  []uint64
+	rtLastGCPauseMs float64
+	rtMetricSamples = [13]metrics.Sample{
+		{Name: "/gc/heap/live:bytes"},
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/metadata/mcache/inuse:bytes"},
+		{Name: "/memory/classes/execution/stacks:bytes"},
+		{Name: "/gc/heap/goal:bytes"},
+		{Name: "/gc/heap/allocs:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/gc/heap/objects:objects"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+		{Name: "/sched/pauses/total/gc:seconds"},
+		{Name: "/cpu/classes/gc/total:cpu-seconds"},
+		{Name: "/cpu/classes/total:cpu-seconds"},
+	}
 )
 
 // RuntimeStats reports Go process memory, goroutines, GC, CPU, RSS, and FD telemetry.
@@ -73,22 +88,12 @@ func refreshProcessRuntimeAsync() {
 }
 
 func sampleRuntimeLocked() RuntimeStats {
-	samples := [10]metrics.Sample{
-		{Name: "/gc/heap/live:bytes"},
-		{Name: "/memory/classes/heap/objects:bytes"},
-		{Name: "/memory/classes/heap/unused:bytes"},
-		{Name: "/memory/classes/metadata/mcache/inuse:bytes"},
-		{Name: "/memory/classes/execution/stacks:bytes"},
-		{Name: "/gc/heap/goal:bytes"},
-		{Name: "/gc/heap/allocs:bytes"},
-		{Name: "/memory/classes/total:bytes"},
-		{Name: "/gc/heap/objects:objects"},
-		{Name: "/gc/cycles/total:gc-cycles"},
-	}
-	metrics.Read(samples[:])
-	heapAlloc := metricUint64(samples[1])
-	heapInuse := heapAlloc + metricUint64(samples[2])
-	stackInuse := metricUint64(samples[4])
+	metrics.Read(rtMetricSamples[:])
+	heapAlloc := metricUint64(rtMetricSamples[1])
+	heapInuse := heapAlloc + metricUint64(rtMetricSamples[2])
+	stackInuse := metricUint64(rtMetricSamples[4])
+	lastPauseMs := extractLastGCPauseMsLocked(rtMetricSamples[10])
+	gcCPUPct := computeGCCPUPct(rtMetricSamples[11], rtMetricSamples[12])
 	rssMB, cpuPct, fds, threads := sampleSelfProcessLocked()
 	return RuntimeStats{
 		PID:           os.Getpid(),
@@ -97,16 +102,18 @@ func sampleRuntimeLocked() RuntimeStats {
 		HeapAllocMB:   round1Dec(float64(heapAlloc) / (1024 * 1024)),
 		HeapInuseMB:   round1Dec(float64(heapInuse) / (1024 * 1024)),
 		StackInuseMB:  round1Dec(float64(stackInuse) / (1024 * 1024)),
-		NextGCMB:      round1Dec(float64(metricUint64(samples[5])) / (1024 * 1024)),
-		TotalAllocMB:  round1Dec(float64(metricUint64(samples[6])) / (1024 * 1024)),
-		SysMB:         round1Dec(float64(metricUint64(samples[7])) / (1024 * 1024)),
+		NextGCMB:      round1Dec(float64(metricUint64(rtMetricSamples[5])) / (1024 * 1024)),
+		TotalAllocMB:  round1Dec(float64(metricUint64(rtMetricSamples[6])) / (1024 * 1024)),
+		SysMB:         round1Dec(float64(metricUint64(rtMetricSamples[7])) / (1024 * 1024)),
 		RSSMB:         rssMB,
 		ProcessCPUPct: cpuPct,
 		OpenFDs:       fds,
 		Threads:       threads,
-		HeapObjects:   metricUint64(samples[8]),
+		HeapObjects:   metricUint64(rtMetricSamples[8]),
 		Goroutines:    runtime.NumGoroutine(),
-		NumGC:         uint32(metricUint64(samples[9])),
+		NumGC:         uint32(metricUint64(rtMetricSamples[9])),
+		LastGCPauseM:  lastPauseMs,
+		GCCPUPct:      gcCPUPct,
 	}
 }
 
@@ -117,30 +124,54 @@ func metricUint64(s metrics.Sample) uint64 {
 	return 0
 }
 
-func sampleSelfProcessLocked() (float64, float64, int32, int32) {
-	if selfProc == nil {
-		if p, err := process.NewProcess(int32(os.Getpid())); err == nil {
-			selfProc = p
+func metricFloat64(s metrics.Sample) float64 {
+	if s.Value.Kind() == metrics.KindFloat64 {
+		return s.Value.Float64()
+	}
+	return 0
+}
+
+func computeGCCPUPct(gcSample, totalSample metrics.Sample) float64 {
+	gcSec := metricFloat64(gcSample)
+	totalSec := metricFloat64(totalSample)
+	if totalSec <= 0 || gcSec < 0 {
+		return 0
+	}
+	return round2Dec((gcSec / totalSec) * 100.0)
+}
+
+func extractLastGCPauseMsLocked(s metrics.Sample) float64 {
+	if s.Value.Kind() != metrics.KindFloat64Histogram {
+		return rtLastGCPauseMs
+	}
+	h := s.Value.Float64Histogram()
+	if h == nil || len(h.Counts) == 0 || len(h.Buckets) < len(h.Counts)+1 {
+		return rtLastGCPauseMs
+	}
+	if len(rtPrevGCCounts) != len(h.Counts) {
+		rtPrevGCCounts = make([]uint64, len(h.Counts))
+	}
+	highestIdx := -1
+	for i, c := range h.Counts {
+		if c > rtPrevGCCounts[i] {
+			highestIdx = i
 		}
+		rtPrevGCCounts[i] = c
 	}
-	if selfProc == nil {
-		return 0, 0, 0, 0
+	if highestIdx >= 0 {
+		rtLastGCPauseMs = round2Dec(histogramBucketSeconds(h.Buckets[highestIdx], h.Buckets[highestIdx+1]) * 1000.0)
 	}
-	var rssMB, cpuPct float64
-	var fds, threads int32
-	if mi, err := selfProc.MemoryInfo(); err == nil && mi != nil {
-		rssMB = round1Dec(float64(mi.RSS) / (1024 * 1024))
+	return rtLastGCPauseMs
+}
+
+func histogramBucketSeconds(lo, hi float64) float64 {
+	if math.IsInf(hi, 0) {
+		return max(0.0, lo)
 	}
-	if pct, err := selfProc.Percent(0); err == nil {
-		cpuPct = round1Dec(pct)
+	if lo <= 0 || math.IsInf(lo, 0) {
+		return max(0.0, hi)
 	}
-	if n, err := selfProc.NumFDs(); err == nil {
-		fds = n
-	}
-	if t, err := selfProc.NumThreads(); err == nil {
-		threads = t
-	}
-	return rssMB, cpuPct, fds, threads
+	return (lo + hi) * 0.5
 }
 
 func round1Dec(v float64) float64 {

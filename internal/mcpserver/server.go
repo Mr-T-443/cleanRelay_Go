@@ -588,7 +588,7 @@ func (s *Server) runToolWithHint(
 		e.Usage = usage
 	})
 	s.recordToolHistory(sessID, name, args, argsStr, fullOut, false, totalMs, status, dec, "", workDir, cacheHit)
-	injected := s.injectHostContext(ctx, sessID, name, llmOut)
+	injected := s.injectOrDeferHostContext(ctx, sessID, name, llmOut)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: injected}}}, nil, nil
 }
 
@@ -718,6 +718,28 @@ func deriveDecision(mode config.PermissionMode, status string, v safety.Verdict)
 	return "auto-read"
 }
 
+// injectOrDeferHostContext defers the [HostTime] header into encodeFastRPCResponse when
+// serving via tryFastMCPPost, avoiding a full-body string copy on every cached MCP call.
+func (s *Server) injectOrDeferHostContext(ctx context.Context, sessID, toolName, body string) string {
+	if nested, _ := ctx.Value(inBatchCtxKey).(bool); nested {
+		return body
+	}
+	dm, isFast := ctx.Value(directMetaCtxKey).(*directCallMeta)
+	if !isFast || dm == nil || !dm.fastRPC {
+		return s.injectHostContext(ctx, sessID, toolName, body)
+	}
+	includeTS, autoBoot, includeSys := s.store.MCPFlags()
+	hasInbox := s.inbox != nil && s.inbox.HasActive()
+	if !includeTS && !autoBoot && !hasInbox {
+		return body
+	}
+	if prefix, ok := s.tryFastHostPrefixHeader(sessID, includeTS, autoBoot, hasInbox); ok {
+		dm.textPrefix = prefix
+		return body
+	}
+	return s.buildFullHostContext(sessID, toolName, includeTS, autoBoot, includeSys, hasInbox, body)
+}
+
 func (s *Server) injectHostContext(ctx context.Context, sessID, toolName, body string) string {
 	if nested, _ := ctx.Value(inBatchCtxKey).(bool); nested {
 		return body
@@ -727,9 +749,16 @@ func (s *Server) injectHostContext(ctx context.Context, sessID, toolName, body s
 	if !includeTS && !autoBoot && !hasInbox {
 		return body
 	}
-	if fast, ok := s.tryFastHostPrefix(sessID, includeTS, autoBoot, hasInbox, body); ok {
-		return fast
+	if prefix, ok := s.tryFastHostPrefixHeader(sessID, includeTS, autoBoot, hasInbox); ok {
+		if prefix == "" {
+			return body
+		}
+		return prefix + "\n" + body
 	}
+	return s.buildFullHostContext(sessID, toolName, includeTS, autoBoot, includeSys, hasInbox, body)
+}
+
+func (s *Server) buildFullHostContext(sessID, toolName string, includeTS, autoBoot, includeSys, hasInbox bool, body string) string {
 	var out strings.Builder
 	out.Grow(len(body) + 80)
 	s.writeSysContext(&out, sessID, includeTS, autoBoot, includeSys)
@@ -745,7 +774,7 @@ func (s *Server) injectHostContext(ctx context.Context, sessID, toolName, body s
 	return out.String()
 }
 
-func (s *Server) tryFastHostPrefix(sessID string, includeTS, autoBoot, hasInbox bool, body string) (string, bool) {
+func (s *Server) tryFastHostPrefixHeader(sessID string, includeTS, autoBoot, hasInbox bool) (string, bool) {
 	if hasInbox {
 		return "", false
 	}
@@ -762,9 +791,9 @@ func (s *Server) tryFastHostPrefix(sessID string, includeTS, autoBoot, hasInbox 
 		return "", false
 	}
 	if !includeTS || s.sys == nil {
-		return body, true
+		return "", true
 	}
-	return s.sys.CompactNowHeader() + "\n" + body, true
+	return s.sys.CompactNowHeader(), true
 }
 
 func (s *Server) sessionFastPrefixCleanLocked(sessID string, includeTS, autoBoot bool, mode config.PermissionMode, digest string) bool {
@@ -812,7 +841,7 @@ func (s *Server) writeBootstrapBanners(out *strings.Builder, sessID string) {
 }
 
 func (s *Server) sessionKey(ctx context.Context) string {
-	if dm, ok := ctx.Value(directMetaCtxKey).(directCallMeta); ok && dm.remote.sessionKey != "" {
+	if dm, ok := ctx.Value(directMetaCtxKey).(*directCallMeta); ok && dm != nil && dm.remote.sessionKey != "" {
 		return dm.remote.sessionKey
 	}
 	if meta, ok := ctx.Value(remoteCtxKey).(remoteMeta); ok && meta.sessionKey != "" {

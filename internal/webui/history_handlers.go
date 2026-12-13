@@ -41,36 +41,85 @@ func (s *Server) handleHistoryRecent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": list})
 }
 
+type historySearchResponse struct {
+	Entries []history.EntrySummary `json:"entries"`
+	Query   string                 `json:"query"`
+}
+
+type historyEntriesResponse struct {
+	Entries []history.EntrySummary `json:"entries"`
+}
+
 func (s *Server) handleHistorySearch(w http.ResponseWriter, r *http.Request) {
 	if s.history == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"entries": []history.EntrySummary{}})
+		writeJSON(w, http.StatusOK, historyEntriesResponse{Entries: []history.EntrySummary{}})
 		return
 	}
-	q := r.URL.Query()
-	raw := strings.TrimSpace(q.Get("q"))
-	errOnly := parseQueryBool(q, "errors_only")
-	useRegex := parseQueryBool(q, "regex")
-	caseSens := parseQueryBool(q, "case_sensitive")
-	list, err := s.history.SearchWithOptions(history.SearchOptions{
-		Query:         raw,
-		SessionID:     q.Get("session_id"),
-		ToolName:      q.Get("tool"),
-		Target:        q.Get("target"),
-		ErrorsOnly:    errOnly,
-		Regex:         useRegex,
-		CaseSensitive: caseSens,
-		Limit:         parseQueryIntFromValues(q, "limit", 50),
-	})
+	opts := parseHistorySearchQuery(r.URL.RawQuery)
+	list, err := s.history.SearchWithOptions(opts)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": list, "query": raw})
+	writeJSON(w, http.StatusOK, historySearchResponse{Entries: list, Query: opts.Query})
 }
 
-func parseQueryBool(q url.Values, key string) bool {
-	v := strings.TrimSpace(q.Get(key))
-	return strings.EqualFold(v, "true") || v == "1"
+func parseHistorySearchQuery(rawQuery string) history.SearchOptions {
+	opts := history.SearchOptions{Limit: 50}
+	rem := rawQuery
+	for rem != "" {
+		part, next, _ := strings.Cut(rem, "&")
+		rem = next
+		k, v, ok := strings.Cut(part, "=")
+		if !ok || k == "" {
+			continue
+		}
+		applyHistorySearchParam(&opts, k, unescapeQueryFast(v))
+	}
+	return opts
+}
+
+func applyHistorySearchParam(opts *history.SearchOptions, key, val string) {
+	switch key {
+	case "q":
+		opts.Query = strings.TrimSpace(val)
+	case "session_id":
+		opts.SessionID = val
+	case "tool":
+		opts.ToolName = val
+	case "target":
+		opts.Target = val
+	case "errors_only":
+		opts.ErrorsOnly = isQueryTrue(val)
+	case "regex":
+		opts.Regex = isQueryTrue(val)
+	case "case_sensitive":
+		opts.CaseSensitive = isQueryTrue(val)
+	case "limit":
+		opts.Limit = parsePositiveIntOr(val, opts.Limit)
+	}
+}
+
+func parsePositiveIntOr(raw string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
+func unescapeQueryFast(s string) string {
+	if strings.IndexByte(s, '%') < 0 && strings.IndexByte(s, '+') < 0 {
+		return s
+	}
+	if dec, err := url.QueryUnescape(s); err == nil {
+		return dec
+	}
+	return s
+}
+
+func isQueryTrue(v string) bool {
+	s := strings.TrimSpace(v)
+	return s == "1" || strings.EqualFold(s, "true")
 }
 
 func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {

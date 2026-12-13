@@ -30,10 +30,12 @@ var (
 )
 
 type directCallMeta struct {
-	remote  remoteMeta
-	meta    map[string]any
-	header  http.Header
-	rawArgs json.RawMessage
+	remote     remoteMeta
+	meta       map[string]any
+	header     http.Header
+	rawArgs    json.RawMessage
+	fastRPC    bool
+	textPrefix string
 }
 
 type fastRPCEnvelope struct {
@@ -88,18 +90,20 @@ func (s *Server) tryFastMCPPost(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	meta := extractRemoteMeta(r, "streamable-http")
-	ctx := context.WithValue(r.Context(), directMetaCtxKey, directCallMeta{
+	dm := &directCallMeta{
 		remote:  meta,
 		meta:    env.Params.Meta,
 		header:  r.Header,
 		rawArgs: env.Params.Arguments,
-	})
+		fastRPC: true,
+	}
+	ctx := context.WithValue(r.Context(), directMetaCtxKey, dm)
 	res, handled, err := handler(s, ctx, meta, normalizeFastArgs(env.Params.Arguments))
 	if !handled || err != nil {
 		restoreRequestBody(r, bytes.Clone(buf.Bytes()))
 		return false
 	}
-	writeFastRPCResult(w, env.ID, res)
+	writeFastRPCResult(w, env.ID, dm.textPrefix, res)
 	return true
 }
 
@@ -107,6 +111,9 @@ func parseFastToolEnvelope(raw []byte) (fastRPCEnvelope, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) < 2 || trimmed[0] != '{' {
 		return fastRPCEnvelope{}, false
+	}
+	if env, ok := parseFastEnvelopeNoReflect(trimmed); ok {
+		return env, true
 	}
 	var env fastRPCEnvelope
 	if err := json.Unmarshal(trimmed, &env); err != nil {
@@ -120,8 +127,11 @@ func parseFastToolEnvelope(raw []byte) (fastRPCEnvelope, bool) {
 
 func fastHandleRead(s *Server, ctx context.Context, meta remoteMeta, args []byte) (*mcp.CallToolResult, bool, error) {
 	var in readInput
-	if json.Unmarshal(args, &in) != nil {
-		return nil, false, nil
+	if !parseReadInputFast(args, &in) {
+		in = readInput{}
+		if json.Unmarshal(args, &in) != nil {
+			return nil, false, nil
+		}
 	}
 	s.recordFastToolSession(meta, "read")
 	res, _, err := s.handleRead(ctx, in)
@@ -130,8 +140,11 @@ func fastHandleRead(s *Server, ctx context.Context, meta remoteMeta, args []byte
 
 func fastHandleWrite(s *Server, ctx context.Context, meta remoteMeta, args []byte) (*mcp.CallToolResult, bool, error) {
 	var in writeInput
-	if json.Unmarshal(args, &in) != nil {
-		return nil, false, nil
+	if !parseWriteInputFast(args, &in) {
+		in = writeInput{}
+		if json.Unmarshal(args, &in) != nil {
+			return nil, false, nil
+		}
 	}
 	s.recordFastToolSession(meta, "write")
 	res, _, err := s.handleWrite(ctx, in)
@@ -140,7 +153,13 @@ func fastHandleWrite(s *Server, ctx context.Context, meta remoteMeta, args []byt
 
 func fastHandleSearch(s *Server, ctx context.Context, meta remoteMeta, args []byte) (*mcp.CallToolResult, bool, error) {
 	var in searchInput
-	if json.Unmarshal(args, &in) != nil || in.Query == "" {
+	if !parseSearchInputFast(args, &in) {
+		in = searchInput{}
+		if json.Unmarshal(args, &in) != nil {
+			return nil, false, nil
+		}
+	}
+	if in.Query == "" {
 		return nil, false, nil
 	}
 	s.recordFastToolSession(meta, "search")
@@ -150,7 +169,13 @@ func fastHandleSearch(s *Server, ctx context.Context, meta remoteMeta, args []by
 
 func fastHandleManage(s *Server, ctx context.Context, meta remoteMeta, args []byte) (*mcp.CallToolResult, bool, error) {
 	var in manageInput
-	if json.Unmarshal(args, &in) != nil || in.Op == "" {
+	if !parseManageInputFast(args, &in) {
+		in = manageInput{}
+		if json.Unmarshal(args, &in) != nil {
+			return nil, false, nil
+		}
+	}
+	if in.Op == "" {
 		return nil, false, nil
 	}
 	s.recordFastToolSession(meta, "manage")
@@ -277,10 +302,10 @@ func (s *Server) recordFastToolSession(meta remoteMeta, toolName string) {
 	}
 }
 
-func writeFastRPCResult(w http.ResponseWriter, id json.RawMessage, res *mcp.CallToolResult) {
+func writeFastRPCResult(w http.ResponseWriter, id json.RawMessage, textPrefix string, res *mcp.CallToolResult) {
 	buf := rpcBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	out := encodeFastRPCResponse(buf.AvailableBuffer(), id, res)
+	out := encodeFastRPCResponse(buf.AvailableBuffer(), id, textPrefix, res)
 	h := w.Header()
 	h["Content-Type"] = hdrJSONBytes
 	if len(out) > 2048 {
@@ -292,7 +317,7 @@ func writeFastRPCResult(w http.ResponseWriter, id json.RawMessage, res *mcp.Call
 	recycleRPCBuf(buf)
 }
 
-func encodeFastRPCResponse(dst []byte, id json.RawMessage, res *mcp.CallToolResult) []byte {
+func encodeFastRPCResponse(dst []byte, id json.RawMessage, textPrefix string, res *mcp.CallToolResult) []byte {
 	dst = append(dst, `{"jsonrpc":"2.0","id":`...)
 	dst = append(dst, bytes.TrimSpace(id)...)
 	dst = append(dst, `,"result":{"content":[`...)
@@ -305,10 +330,14 @@ func encodeFastRPCResponse(dst []byte, id json.RawMessage, res *mcp.CallToolResu
 		if !first {
 			dst = append(dst, ',')
 		}
+		dst = append(dst, `{"type":"text","text":"`...)
+		if first && textPrefix != "" && !res.IsError {
+			dst = appendFastJSONStringBody(dst, textPrefix)
+			dst = append(dst, `\n`...)
+		}
+		dst = appendFastJSONStringBody(dst, tc.Text)
+		dst = append(dst, `"}`...)
 		first = false
-		dst = append(dst, `{"type":"text","text":`...)
-		dst = appendFastJSONString(dst, tc.Text)
-		dst = append(dst, '}')
 	}
 	dst = append(dst, ']')
 	if res.IsError {
@@ -344,6 +373,11 @@ func scanSafeRPCRun(s string, i int) int {
 
 func appendFastJSONString(dst []byte, s string) []byte {
 	dst = append(dst, '"')
+	dst = appendFastJSONStringBody(dst, s)
+	return append(dst, '"')
+}
+
+func appendFastJSONStringBody(dst []byte, s string) []byte {
 	start := 0
 	n := len(s)
 	for i := 0; i < n; {
@@ -362,7 +396,7 @@ func appendFastJSONString(dst []byte, s string) []byte {
 	if start < n {
 		dst = append(dst, s[start:]...)
 	}
-	return append(dst, '"')
+	return dst
 }
 
 func appendFastJSONSpecial(dst []byte, s string, i int, b byte) ([]byte, int) {

@@ -2,6 +2,7 @@ package history
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -82,6 +83,18 @@ func (si *strIntern32) intern(s string) uint32 {
 	return si.next
 }
 
+func (si *strIntern32) internBytes(b []byte) uint32 {
+	if len(b) == 0 {
+		return 0
+	}
+	if id, ok := si.m[string(b)]; ok {
+		return id
+	}
+	si.next++
+	si.m[string(b)] = si.next
+	return si.next
+}
+
 func (si *strIntern32) lookup(s string) (uint32, bool) {
 	if s == "" {
 		return 0, true
@@ -111,6 +124,21 @@ func (si *strIntern16) intern(s string) uint16 {
 	}
 	si.next++
 	si.m[s] = si.next
+	return si.next
+}
+
+func (si *strIntern16) internBytes(b []byte) uint16 {
+	if len(b) == 0 {
+		return 0
+	}
+	if id, ok := si.m[string(b)]; ok {
+		return id
+	}
+	if si.next == 0xFFFF {
+		return 0xFFFF
+	}
+	si.next++
+	si.m[string(b)] = si.next
 	return si.next
 }
 
@@ -449,13 +477,19 @@ func scanJSONStringEnd(b []byte, start int) (int, bool, bool) {
 	return 0, false, false
 }
 
+const (
+	swarLo20 uint64 = 0x2020202020202020
+	swarHi80 uint64 = 0x8080808080808080
+)
+
 func hasControlByte(b []byte) bool {
 	i := 0
-	for i+4 <= len(b) {
-		if b[i] < 0x20 || b[i+1] < 0x20 || b[i+2] < 0x20 || b[i+3] < 0x20 {
+	for i+8 <= len(b) {
+		w := binary.LittleEndian.Uint64(b[i:])
+		if ((w - swarLo20) &^ w & swarHi80) != 0 {
 			return true
 		}
-		i += 4
+		i += 8
 	}
 	for ; i < len(b); i++ {
 		if b[i] < 0x20 {

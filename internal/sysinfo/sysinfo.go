@@ -120,11 +120,23 @@ type Collector struct {
 	lastLive    time.Time
 	cached      Snapshot
 	refreshing  atomic.Bool
-	prevNet     map[string]netSample
-	prevDisk    diskIOSample
-	hasPrevDisk bool
-	prevCPU     cpu.TimesStat
-	hasPrevCPU  bool
+	prevNet      map[string]netSample
+	prevDisk     diskIOSample
+	hasPrevDisk  bool
+	prevCPU      cpuSample
+	prevCPUCores []cpuSample
+	hasPrevCPU   bool
+}
+
+type cpuSample struct {
+	user    float64
+	nice    float64
+	system  float64
+	idle    float64
+	iowait  float64
+	irq     float64
+	softirq float64
+	steal   float64
 }
 
 func NewCollector() *Collector {
@@ -242,16 +254,68 @@ func (c *Collector) collectLiveLocked(st StaticInfo) Snapshot {
 }
 
 func (c *Collector) collectCPULocked(ctx context.Context, snap *Snapshot) {
-	if pcts, err := cpu.PercentWithContext(ctx, 0, false); err == nil && len(pcts) > 0 {
-		snap.CPUPct = round1Dec(pcts[0])
+	total, cores, ok := readCPUTimes(ctx)
+	if !ok {
+		return
 	}
-	if perCore, err := cpu.PercentWithContext(ctx, 0, true); err == nil && len(perCore) > 0 {
-		snap.PerCoreCPU = make([]float64, len(perCore))
-		for i, v := range perCore {
-			snap.PerCoreCPU[i] = round1Dec(v)
+	if !c.hasPrevCPU {
+		c.prevCPU = total
+		c.prevCPUCores = cores
+		c.hasPrevCPU = true
+		snap.CPUPct = cpuSampleBusyPct(total, cpuSample{})
+		if len(cores) > 0 {
+			snap.PerCoreCPU = make([]float64, len(cores))
+			for i, core := range cores {
+				snap.PerCoreCPU[i] = cpuSampleBusyPct(core, cpuSample{})
+			}
+		}
+		return
+	}
+	applyCPUBreakdown(snap, total, c.prevCPU)
+	if len(cores) > 0 {
+		snap.PerCoreCPU = make([]float64, len(cores))
+		for i, core := range cores {
+			var prev cpuSample
+			if i < len(c.prevCPUCores) {
+				prev = c.prevCPUCores[i]
+			}
+			snap.PerCoreCPU[i] = cpuSampleBusyPct(core, prev)
 		}
 	}
-	c.collectCPUBreakdownLocked(ctx, snap)
+	c.prevCPU = total
+	c.prevCPUCores = cores
+}
+
+func applyCPUBreakdown(snap *Snapshot, cur, prev cpuSample) {
+	dUser := max(0.0, (cur.user+cur.nice)-(prev.user+prev.nice))
+	dSys := max(0.0, (cur.system+cur.irq+cur.softirq)-(prev.system+prev.irq+prev.softirq))
+	dIO := max(0.0, cur.iowait-prev.iowait)
+	dIdle := max(0.0, cur.idle-prev.idle)
+	dSteal := max(0.0, cur.steal-prev.steal)
+	total := dUser + dSys + dIO + dIdle + dSteal
+	if total <= 0 {
+		return
+	}
+	busy := total - dIdle - dIO
+	snap.CPUPct = round1Dec(max(0.0, (busy/total)*100))
+	snap.CPUUserPct = round1Dec((dUser / total) * 100)
+	snap.CPUSystemPct = round1Dec((dSys / total) * 100)
+	snap.CPUIOWaitPct = round1Dec((dIO / total) * 100)
+	snap.CPUIdlePct = round1Dec((dIdle / total) * 100)
+}
+
+func cpuSampleBusyPct(cur, prev cpuSample) float64 {
+	dUser := max(0.0, (cur.user+cur.nice)-(prev.user+prev.nice))
+	dSys := max(0.0, (cur.system+cur.irq+cur.softirq)-(prev.system+prev.irq+prev.softirq))
+	dIO := max(0.0, cur.iowait-prev.iowait)
+	dIdle := max(0.0, cur.idle-prev.idle)
+	dSteal := max(0.0, cur.steal-prev.steal)
+	total := dUser + dSys + dIO + dIdle + dSteal
+	if total <= 0 {
+		return 0
+	}
+	busy := total - dIdle - dIO
+	return round1Dec(max(0.0, (busy/total)*100))
 }
 
 func collectLoadAndHost(ctx context.Context, snap *Snapshot) {
@@ -261,32 +325,6 @@ func collectLoadAndHost(ctx context.Context, snap *Snapshot) {
 		snap.Load15 = round2Dec(avg.Load15)
 	}
 	snap.UptimeSec, snap.Procs = readHostUptimeAndProcs(ctx)
-}
-
-func (c *Collector) collectCPUBreakdownLocked(ctx context.Context, snap *Snapshot) {
-	times, err := cpu.TimesWithContext(ctx, false)
-	if err != nil || len(times) == 0 {
-		return
-	}
-	cur := times[0]
-	if !c.hasPrevCPU {
-		c.prevCPU = cur
-		c.hasPrevCPU = true
-		return
-	}
-	dUser := max(0.0, (cur.User+cur.Nice)-(c.prevCPU.User+c.prevCPU.Nice))
-	dSys := max(0.0, (cur.System+cur.Irq+cur.Softirq)-(c.prevCPU.System+c.prevCPU.Irq+c.prevCPU.Softirq))
-	dIO := max(0.0, cur.Iowait-c.prevCPU.Iowait)
-	dIdle := max(0.0, cur.Idle-c.prevCPU.Idle)
-	total := dUser + dSys + dIO + dIdle + max(0.0, cur.Steal-c.prevCPU.Steal)
-	c.prevCPU = cur
-	if total <= 0 {
-		return
-	}
-	snap.CPUUserPct = round1Dec((dUser / total) * 100)
-	snap.CPUSystemPct = round1Dec((dSys / total) * 100)
-	snap.CPUIOWaitPct = round1Dec((dIO / total) * 100)
-	snap.CPUIdlePct = round1Dec((dIdle / total) * 100)
 }
 
 func (c *Collector) collectDiskIOLocked(ctx context.Context, now time.Time) (float64, float64, float64) {

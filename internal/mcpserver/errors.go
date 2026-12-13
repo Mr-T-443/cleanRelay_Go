@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 
 	"cleanrelay/internal/fsops"
@@ -52,17 +53,30 @@ type BatchSummary struct {
 	Failed    int    `json:"failed"`
 }
 
-func formatBatchHeader(tool string, total, failed int) string {
+func writeBatchHeader(sb *strings.Builder, tool string, total, failed int) {
 	succ := max(0, total-failed)
-	b, _ := json.Marshal(BatchSummary{
-		OK:        failed == 0,
-		Partial:   failed > 0 && succ > 0,
-		Tool:      tool,
-		Total:     total,
-		Succeeded: succ,
-		Failed:    failed,
-	})
-	return string(b) + "\n"
+	var num [20]byte
+	sb.WriteString(`{"ok":`)
+	sb.Write(strconv.AppendBool(num[:0], failed == 0))
+	if failed > 0 && succ > 0 {
+		sb.WriteString(`,"partial":true`)
+	}
+	sb.WriteString(`,"tool":"`)
+	sb.WriteString(tool)
+	sb.WriteString(`","total":`)
+	sb.Write(strconv.AppendInt(num[:0], int64(total), 10))
+	sb.WriteString(`,"succeeded":`)
+	sb.Write(strconv.AppendInt(num[:0], int64(succ), 10))
+	sb.WriteString(`,"failed":`)
+	sb.Write(strconv.AppendInt(num[:0], int64(failed), 10))
+	sb.WriteString("}\n")
+}
+
+func formatBatchHeader(tool string, total, failed int) string {
+	var sb strings.Builder
+	sb.Grow(96)
+	writeBatchHeader(&sb, tool, total, failed)
+	return sb.String()
 }
 
 func errResultStructured(te ToolError) *mcp.CallToolResult {
