@@ -41,6 +41,7 @@ type ToolDescriptor struct {
 }
 
 type readInput struct {
+	telemetry.CallInfo
 	Target   string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Path     string   `json:"path,omitempty" jsonschema:"File, dir, or https:// URL (default '.')"`
 	Paths    []string `json:"paths,omitempty" jsonschema:"Batch read multiple paths concurrently in one call"`
@@ -55,6 +56,7 @@ type readInput struct {
 }
 
 type writeInput struct {
+	telemetry.CallInfo
 	Target  string           `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Path    string           `json:"path,omitempty" jsonschema:"Target file path"`
 	Files   []WriteBatchItem `json:"files,omitempty" jsonschema:"Batch write/edit multiple files concurrently in one call"`
@@ -70,6 +72,7 @@ type writeInput struct {
 }
 
 type searchInput struct {
+	telemetry.CallInfo
 	Target        string `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Query         string `json:"query" jsonschema:"Text, regex, or filename pattern"`
 	Path          string `json:"path,omitempty" jsonschema:"Start dir or file (default '.')"`
@@ -83,6 +86,7 @@ type searchInput struct {
 }
 
 type manageInput struct {
+	telemetry.CallInfo
 	Target    string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Op        string   `json:"op" jsonschema:"mkdir | mv | cp | rm | git | pwd | cd | devices | status | ack | push | pull"`
 	Path      string   `json:"path,omitempty" jsonschema:"Target path"`
@@ -93,6 +97,7 @@ type manageInput struct {
 }
 
 type execInput struct {
+	telemetry.CallInfo
 	Target          string   `json:"target,omitempty" jsonschema:"Execution target: 'local' (default) or saved SSH profile name"`
 	Cmd             string   `json:"cmd,omitempty" jsonschema:"Shell command to execute"`
 	Cmds            []string `json:"cmds,omitempty" jsonschema:"Batch execute multiple independent shell commands concurrently"`
@@ -156,15 +161,15 @@ func New(
 	sysCol *sysinfo.Collector,
 ) *Server {
 	s := &Server{
-		store:    store,
-		hub:      hub,
-		cache:    c,
-		fs:       fsSvc,
-		exec:     execMgr,
-		gate:     gateMgr,
-		auth:     authMgr,
-		safety:   eval,
-		sys:      sysCol,
+		store:         store,
+		hub:           hub,
+		cache:         c,
+		fs:            fsSvc,
+		exec:          execMgr,
+		gate:          gateMgr,
+		auth:          authMgr,
+		safety:        eval,
+		sys:           sysCol,
 		pathLock:      scheduler.NewPathLocker(),
 		sessions:      make(map[string]time.Time),
 		seenSys:       make(map[string]time.Time),
@@ -381,43 +386,43 @@ func (s *Server) registerTools() {
 	s.addToolMeta("batch", "Run multi-tool DAG steps concurrently across local and SSH targets with optional depends_on.", "exec")
 	mcp.AddTool(s.sdk, &mcp.Tool{Name: "batch", Description: "Execute multiple read/write/search/manage/exec/history steps concurrently with optional depends_on.", Annotations: ex},
 		func(ctx context.Context, req *mcp.CallToolRequest, in batchInput) (*mcp.CallToolResult, any, error) {
-			return s.handleBatch(withToolRequest(ctx, req), in)
+			return invoke(s, withToolRequest(ctx, req), "batch", in.CallInfo, in, s.handleBatch)
 		})
 
 	s.addToolMeta("exec", "Execute local/SSH shell command(s), batch commands, opt-in sudo, and unified active command cancellation.", "exec")
 	mcp.AddTool(s.sdk, &mcp.Tool{Name: "exec", Description: "Run shell command(s) (cmd or cmds[]) on local or SSH target, or list/cancel active running commands.", Annotations: ex},
 		func(ctx context.Context, req *mcp.CallToolRequest, in execInput) (*mcp.CallToolResult, any, error) {
-			return s.handleExec(withToolRequest(ctx, req), in)
+			return invoke(s, withToolRequest(ctx, req), "exec", in.CallInfo, in, s.handleExec)
 		})
 
 	s.addToolMeta("history", "Search and read persistent append-only JSONL execution and guidance history across sessions.", "read")
 	mcp.AddTool(s.sdk, &mcp.Tool{Name: "history", Description: "Query persistent JSONL tool and guidance history (sessions, recent, search, read, inbox, stats).", Annotations: ro},
 		func(ctx context.Context, req *mcp.CallToolRequest, in historyInput) (*mcp.CallToolResult, any, error) {
-			return s.handleHistory(withToolRequest(ctx, req), in)
+			return invoke(s, withToolRequest(ctx, req), "history", in.CallInfo, in, s.handleHistory)
 		})
 
 	s.addToolMeta("manage", "Filesystem ops (mkdir, mv, cp, rm), git, workspace pwd/cd, SSH device roster, and server status.", "write")
 	mcp.AddTool(s.sdk, &mcp.Tool{Name: "manage", Description: "Manage files/dirs (mkdir, mv, cp, rm), git, workspace (pwd, cd), devices, or status on local/SSH target.", Annotations: wr},
 		func(ctx context.Context, req *mcp.CallToolRequest, in manageInput) (*mcp.CallToolResult, any, error) {
-			return s.handleManage(withToolRequest(ctx, req), in)
+			return invoke(s, withToolRequest(ctx, req), "manage", in.CallInfo, in, s.handleManage)
 		})
 
 	s.addToolMeta("read", "Read file(s), list dir/tree, inspect info, diff, or fetch https:// URL on local or SSH target.", "read")
 	mcp.AddTool(s.sdk, &mcp.Tool{Name: "read", Description: "Read file(s) (path or paths[]), list dir/tree, inspect info, diff, or fetch https:// URL on local/SSH target.", Annotations: ro},
 		func(ctx context.Context, req *mcp.CallToolRequest, in readInput) (*mcp.CallToolResult, any, error) {
-			return s.handleRead(withToolRequest(ctx, req), in)
+			return invoke(s, withToolRequest(ctx, req), "read", in.CallInfo, in, s.handleRead)
 		})
 
 	s.addToolMeta("search", "Parallel grep/regex content search or filename search across local or SSH target.", "read")
 	mcp.AddTool(s.sdk, &mcp.Tool{Name: "search", Description: "Parallel grep/regex content search or filename search on local or SSH target.", Annotations: ro},
 		func(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
-			return s.handleSearch(withToolRequest(ctx, req), in)
+			return invoke(s, withToolRequest(ctx, req), "search", in.CallInfo, in, s.handleSearch)
 		})
 
 	s.addToolMeta("write", "Atomic full-file write(s), snippet replace, edits, patch, or append on local or SSH target.", "write")
 	mcp.AddTool(s.sdk, &mcp.Tool{Name: "write", Description: "Atomic write/edit single (path) or multiple files concurrently (files[]) on local or SSH target.", Annotations: wr},
 		func(ctx context.Context, req *mcp.CallToolRequest, in writeInput) (*mcp.CallToolResult, any, error) {
-			return s.handleWrite(withToolRequest(ctx, req), in)
+			return invoke(s, withToolRequest(ctx, req), "write", in.CallInfo, in, s.handleWrite)
 		})
 }
 
@@ -535,13 +540,17 @@ func (s *Server) runToolWithHint(
 	mode, maxOutChars, approvalSec, _ := s.store.FastLimits()
 	argsStr := marshalArgsForAudit(ctx, args)
 	usage := extractUsageFromContext(ctx, len(argsStr))
+	info, _ := ctx.Value(infoKey).(telemetry.CallInfo)
+	if usage.Model == "" && info.ModelID != "unknown" {
+		usage.Model = info.ModelID
+	}
 	sshProf, sshTgt := s.auditSSHMeta(name, args)
 	sessID := s.sessionKey(ctx)
 	device, workDir, paths := s.extractAuditContext(args)
 	auditID := s.hub.StartAudit(telemetry.AuditEntry{
-		Tool: name, Mode: string(mode), Target: target,
+		CallInfo: info, Tool: name, Mode: string(mode), Target: target,
 		SessionID: sessID,
-		Device: device, WorkingDir: workDir, Paths: paths,
+		Device:    device, WorkingDir: workDir, Paths: paths,
 		SSHProfile: sshProf, SSHTarget: sshTgt, Args: argsStr, Usage: usage,
 	})
 
@@ -737,7 +746,7 @@ func (s *Server) injectOrDeferHostContext(ctx context.Context, sessID, toolName,
 		dm.textPrefix = prefix
 		return body
 	}
-	return s.buildFullHostContext(sessID, toolName, includeTS, autoBoot, includeSys, hasInbox, body)
+	return s.buildFullHostContext(ctx, sessID, toolName, includeTS, autoBoot, includeSys, hasInbox, body)
 }
 
 func (s *Server) injectHostContext(ctx context.Context, sessID, toolName, body string) string {
@@ -755,10 +764,10 @@ func (s *Server) injectHostContext(ctx context.Context, sessID, toolName, body s
 		}
 		return prefix + "\n" + body
 	}
-	return s.buildFullHostContext(sessID, toolName, includeTS, autoBoot, includeSys, hasInbox, body)
+	return s.buildFullHostContext(ctx, sessID, toolName, includeTS, autoBoot, includeSys, hasInbox, body)
 }
 
-func (s *Server) buildFullHostContext(sessID, toolName string, includeTS, autoBoot, includeSys, hasInbox bool, body string) string {
+func (s *Server) buildFullHostContext(ctx context.Context, sessID, toolName string, includeTS, autoBoot, includeSys, hasInbox bool, body string) string {
 	var out strings.Builder
 	out.Grow(len(body) + 80)
 	s.writeSysContext(&out, sessID, includeTS, autoBoot, includeSys)
@@ -766,7 +775,8 @@ func (s *Server) buildFullHostContext(sessID, toolName string, includeTS, autoBo
 		s.writeBootstrapBanners(&out, sessID)
 	}
 	if hasInbox {
-		if msgs := s.inbox.DeliverNext(sessID, toolName); len(msgs) > 0 {
+		info, _ := ctx.Value(infoKey).(telemetry.CallInfo)
+		if msgs := s.inbox.DeliverForService(sessID, toolName, info.From); len(msgs) > 0 {
 			out.WriteString(inbox.FormatForMCP(msgs))
 		}
 	}
@@ -1104,6 +1114,7 @@ func (s *Server) buildInstructions() string {
 	rules := s.fs.DetectInstructionFiles()
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Workspace: %s | Mode: %s | Tools: batch, exec, history, manage, read, search, write.\n", st.ProjectRoot, st.Mode)
+	sb.WriteString("For each call supply task_id (short unique name), model_id (actual model if known), from (client or website) and descrip (one sentence explaining purpose). Omit unknown values.\n")
 	sb.WriteString(modeInstruction(st.Mode))
 	sb.WriteByte('\n')
 	if len(rules) > 0 {

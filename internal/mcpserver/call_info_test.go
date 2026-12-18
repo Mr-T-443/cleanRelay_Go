@@ -1,0 +1,41 @@
+package mcpserver
+
+import (
+	"cleanrelay/internal/telemetry"
+	"testing"
+)
+
+func TestCallInfo(t *testing.T) {
+	s, _ := newTestMCPServer(t)
+	list := rpcPost(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	for _, v := range list["result"].(map[string]any)["tools"].([]any) {
+		tool := v.(map[string]any)
+		props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		for _, k := range []string{"task_id", "from", "descrip", "model_id"} {
+			if props[k] == nil {
+				t.Errorf("%v lacks %s", tool["name"], k)
+			}
+		}
+	}
+	resp := rpcPost(t, s, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":".","task_id":"check","from":"claude-code","descrip":"Check files."},"_meta":{"model":"test-1"}}}`)
+	meta := resp["result"].(map[string]any)["_meta"].(map[string]any)
+	if meta["task_id"] != "check" || meta["from"] != "Claude Code" || meta["model_id"] != "test-1" || meta["descrip"] != "Check files." {
+		t.Fatal(meta)
+	}
+	if a := s.hub.ListAudit()[0]; a.From != "Claude Code" || a.TaskID != "check" {
+		t.Fatal(a)
+	}
+	resp = rpcPost(t, s, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"path":"missing-file"}}}`)
+	result := resp["result"].(map[string]any)
+	if result["isError"] != true || result["_meta"].(map[string]any)["model_id"] != "unknown" {
+		t.Fatal(result)
+	}
+}
+
+func TestServiceSignals(t *testing.T) {
+	for sig, want := range map[string]string{"https://chatgpt.com": "chatgpt.com", "Claude-Code/1": "Claude Code", "codex_cli_rs": "Codex", "gemini.google.com": "gemini.google.com", "curl": "unknown"} {
+		if got := resolveSource("", telemetry.ClientRecord{UserAgent: sig}); got != want {
+			t.Errorf("%s: %s", sig, got)
+		}
+	}
+}

@@ -39,6 +39,7 @@ type BatchStep struct {
 }
 
 type batchInput struct {
+	telemetry.CallInfo
 	Steps    []BatchStep `json:"steps" jsonschema:"Steps to run; independent steps execute concurrently"`
 	FailFast bool        `json:"fail_fast,omitempty" jsonschema:"Stop launching new steps on first failure"`
 }
@@ -76,63 +77,63 @@ func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolR
 			hit  bool
 			err  error
 		}
-	res := scheduler.RunPool(ctx, limit, in.Paths, func(c context.Context, _ int, p string) itemRes {
-		var hint resolvedPathHint
-		if blk := s.checkSafetyItemWithHint(c, "read", p, false, readInput{Path: p}, &hint); blk != "" {
-			return itemRes{path: p, err: fmt.Errorf("%s", blk)}
-		}
-		rp := fsops.ReadParams{
-			Path: p, Start: in.Start, End: in.End, Numbered: in.Numbered,
-			Tree: in.Tree, Depth: in.Depth, Info: in.Info, DiffWith: in.DiffWith, Refresh: in.Refresh,
-		}
-		if execx.IsRemoteTarget(in.Target) {
-			num := in.Numbered == nil || *in.Numbered
-			out, hit, err := s.remoteReadCached(c, in.Target, p, in.Start, in.End, num, in.Tree, in.Depth, in.Info, in.Refresh)
+		res := scheduler.RunPool(ctx, limit, in.Paths, func(c context.Context, _ int, p string) itemRes {
+			var hint resolvedPathHint
+			if blk := s.checkSafetyItemWithHint(c, "read", p, false, readInput{Path: p}, &hint); blk != "" {
+				return itemRes{path: p, err: fmt.Errorf("%s", blk)}
+			}
+			rp := fsops.ReadParams{
+				Path: p, Start: in.Start, End: in.End, Numbered: in.Numbered,
+				Tree: in.Tree, Depth: in.Depth, Info: in.Info, DiffWith: in.DiffWith, Refresh: in.Refresh,
+			}
+			if execx.IsRemoteTarget(in.Target) {
+				num := in.Numbered == nil || *in.Numbered
+				out, hit, err := s.remoteReadCached(c, in.Target, p, in.Start, in.End, num, in.Tree, in.Depth, in.Info, in.Refresh)
+				return itemRes{path: p, out: out, hit: hit, err: err}
+			}
+			if hint.ok && hint.raw == p {
+				out, hit, err := s.fs.ReadResolved(c, rp, hint.resolved, hint.stat)
+				return itemRes{path: p, out: out, hit: hit, err: err}
+			}
+			out, hit, err := s.fs.Read(c, rp)
 			return itemRes{path: p, out: out, hit: hit, err: err}
+		})
+		totalLen, anyHit, errs := 112, false, 0
+		for _, r := range res {
+			if r.hit {
+				anyHit = true
+			}
+			if r.err != nil {
+				errs++
+				totalLen += len(r.path) + len(r.err.Error()) + 20
+				continue
+			}
+			totalLen += len(r.path) + len(r.out) + 12
 		}
-		if hint.ok && hint.raw == p {
-			out, hit, err := s.fs.ReadResolved(c, rp, hint.resolved, hint.stat)
-			return itemRes{path: p, out: out, hit: hit, err: err}
-		}
-		out, hit, err := s.fs.Read(c, rp)
-		return itemRes{path: p, out: out, hit: hit, err: err}
-	})
-	totalLen, anyHit, errs := 112, false, 0
-	for _, r := range res {
-		if r.hit {
-			anyHit = true
-		}
-		if r.err != nil {
-			errs++
-			totalLen += len(r.path) + len(r.err.Error()) + 20
-			continue
-		}
-		totalLen += len(r.path) + len(r.out) + 12
-	}
-	var sb strings.Builder
-	sb.Grow(totalLen)
-	writeBatchHeader(&sb, "read", len(in.Paths), errs)
-	for _, r := range res {
-		if r.err != nil {
+		var sb strings.Builder
+		sb.Grow(totalLen)
+		writeBatchHeader(&sb, "read", len(in.Paths), errs)
+		for _, r := range res {
+			if r.err != nil {
+				sb.WriteString("=== ")
+				sb.WriteString(r.path)
+				sb.WriteString(" [ERR] ===\n")
+				sb.WriteString(r.err.Error())
+				sb.WriteString("\n\n")
+				continue
+			}
 			sb.WriteString("=== ")
 			sb.WriteString(r.path)
-			sb.WriteString(" [ERR] ===\n")
-			sb.WriteString(r.err.Error())
-			sb.WriteString("\n\n")
-			continue
+			sb.WriteString(" ===\n")
+			sb.WriteString(r.out)
+			sb.WriteByte('\n')
 		}
-		sb.WriteString("=== ")
-		sb.WriteString(r.path)
-		sb.WriteString(" ===\n")
-		sb.WriteString(r.out)
-		sb.WriteByte('\n')
-	}
-	s.hub.Log(telemetry.LevelDebug, "CONC", "read batch done count=%d errs=%d (%dms)", len(in.Paths), errs, time.Since(t0).Milliseconds())
-	body := sb.String()
-	if errs == len(in.Paths) && errs > 0 {
-		return "", anyHit, fmt.Errorf("%s", body)
-	}
-	return body, anyHit, nil
+		s.hub.Log(telemetry.LevelDebug, "CONC", "read batch done count=%d errs=%d (%dms)", len(in.Paths), errs, time.Since(t0).Milliseconds())
+		body := sb.String()
+		if errs == len(in.Paths) && errs > 0 {
+			return "", anyHit, fmt.Errorf("%s", body)
+		}
+		return body, anyHit, nil
 	})
 }
 

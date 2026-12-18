@@ -20,6 +20,7 @@ import (
 )
 
 type historyInput struct {
+	telemetry.CallInfo
 	Op            string `json:"op" jsonschema:"sessions | recent | search | read | inbox | stats"`
 	SessionID     string `json:"session_id,omitempty" jsonschema:"Filter by MCP session_id"`
 	Tool          string `json:"tool,omitempty" jsonschema:"Filter by tool name"`

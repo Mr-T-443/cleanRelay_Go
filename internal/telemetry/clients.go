@@ -11,13 +11,14 @@ import (
 )
 
 const (
-	dnsCacheTTL     = 10 * time.Minute
+	dnsCacheTTL      = 10 * time.Minute
 	dnsLookupTimeout = 1500 * time.Millisecond
-	maxDNSCacheSize = 256
+	maxDNSCacheSize  = 256
 )
 
 // ClientRecord holds rich metadata, capabilities, network info, and live activity for a connected MCP client.
 type ClientRecord struct {
+	Service        string    `json:"service,omitempty"`
 	ID             string    `json:"id"`
 	Name           string    `json:"name"`
 	Version        string    `json:"version"`
@@ -208,6 +209,9 @@ func (h *Hub) recordClientAuditLocked(entry AuditEntry, nowNs int64) {
 	st := h.clients[entry.SessionID]
 	if st == nil {
 		return
+	}
+	if entry.From != "" && entry.From != "unknown" {
+		st.rec.Service = entry.From
 	}
 	st.toolCalls.Add(1)
 	if isAuditFailureStatus(entry.Status) {

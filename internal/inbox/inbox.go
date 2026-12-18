@@ -192,13 +192,17 @@ func normalizeTargetSession(raw string) string {
 // DeliverNext acknowledges previously delivered messages for sessionID (since the AI
 // has now continued to a subsequent tool call) and marks matching pending messages as delivered.
 func (q *Queue) DeliverNext(sessionID, toolName string) []Message {
+	return q.DeliverForService(sessionID, toolName, "")
+}
+
+func (q *Queue) DeliverForService(sessionID, toolName, service string) []Message {
 	if !q.HasActive() {
 		return nil
 	}
 	now := time.Now().Format("15:04:05")
 	q.mu.Lock()
 	mutated := q.ackDeliveredLocked(sessionID, now)
-	delivered := q.collectPendingLocked(sessionID, toolName, now)
+	delivered := q.collectPendingLocked(sessionID, toolName, service, now)
 	mutated = append(mutated, delivered...)
 	if len(mutated) > 0 {
 		q.recountActiveLocked()
@@ -239,14 +243,14 @@ func persistMessages(ps PersistenceStore, msgs []Message) {
 	}
 }
 
-func (q *Queue) collectPendingLocked(sessionID, toolName, now string) []Message {
+func (q *Queue) collectPendingLocked(sessionID, toolName, service, now string) []Message {
 	var high, normal []Message
 	for i := range q.msgs {
 		m := &q.msgs[i]
 		if m.Status != StatusPending {
 			continue
 		}
-		if m.TargetSession != "" && m.TargetSession != sessionID {
+		if !matchesRecipient(m.TargetSession, sessionID, service) {
 			continue
 		}
 		m.Status = StatusDelivered
@@ -475,4 +479,11 @@ func normalizePriority(raw string) string {
 		return "high"
 	}
 	return "normal"
+}
+
+func matchesRecipient(target, session, service string) bool {
+	if strings.HasPrefix(target, "service:") {
+		return service != "" && service != "unknown" && target == "service:"+service
+	}
+	return target == "" || target == session
 }

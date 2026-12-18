@@ -134,7 +134,7 @@ func fastHandleRead(s *Server, ctx context.Context, meta remoteMeta, args []byte
 		}
 	}
 	s.recordFastToolSession(meta, "read")
-	res, _, err := s.handleRead(ctx, in)
+	res, _, err := invoke(s, ctx, "read", in.CallInfo, in, s.handleRead)
 	return res, true, err
 }
 
@@ -147,7 +147,7 @@ func fastHandleWrite(s *Server, ctx context.Context, meta remoteMeta, args []byt
 		}
 	}
 	s.recordFastToolSession(meta, "write")
-	res, _, err := s.handleWrite(ctx, in)
+	res, _, err := invoke(s, ctx, "write", in.CallInfo, in, s.handleWrite)
 	return res, true, err
 }
 
@@ -163,7 +163,7 @@ func fastHandleSearch(s *Server, ctx context.Context, meta remoteMeta, args []by
 		return nil, false, nil
 	}
 	s.recordFastToolSession(meta, "search")
-	res, _, err := s.handleSearch(ctx, in)
+	res, _, err := invoke(s, ctx, "search", in.CallInfo, in, s.handleSearch)
 	return res, true, err
 }
 
@@ -179,7 +179,7 @@ func fastHandleManage(s *Server, ctx context.Context, meta remoteMeta, args []by
 		return nil, false, nil
 	}
 	s.recordFastToolSession(meta, "manage")
-	res, _, err := s.handleManage(ctx, in)
+	res, _, err := invoke(s, ctx, "manage", in.CallInfo, in, s.handleManage)
 	return res, true, err
 }
 
@@ -189,7 +189,7 @@ func fastHandleExec(s *Server, ctx context.Context, meta remoteMeta, args []byte
 		return nil, false, nil
 	}
 	s.recordFastToolSession(meta, "exec")
-	res, _, err := s.handleExec(ctx, in)
+	res, _, err := invoke(s, ctx, "exec", in.CallInfo, in, s.handleExec)
 	return res, true, err
 }
 
@@ -199,7 +199,7 @@ func fastHandleBatch(s *Server, ctx context.Context, meta remoteMeta, args []byt
 		return nil, false, nil
 	}
 	s.recordFastToolSession(meta, "batch")
-	res, _, err := s.handleBatch(ctx, in)
+	res, _, err := invoke(s, ctx, "batch", in.CallInfo, in, s.handleBatch)
 	return res, true, err
 }
 
@@ -209,7 +209,7 @@ func fastHandleHistory(s *Server, ctx context.Context, meta remoteMeta, args []b
 		return nil, false, nil
 	}
 	s.recordFastToolSession(meta, "history")
-	res, _, err := s.handleHistory(ctx, in)
+	res, _, err := invoke(s, ctx, "history", in.CallInfo, in, s.handleHistory)
 	return res, true, err
 }
 
@@ -340,6 +340,12 @@ func encodeFastRPCResponse(dst []byte, id json.RawMessage, textPrefix string, re
 		first = false
 	}
 	dst = append(dst, ']')
+	if len(res.Meta) > 0 {
+		if meta, err := json.Marshal(res.Meta); err == nil {
+			dst = append(dst, `,"_meta":`...)
+			dst = append(dst, meta...)
+		}
+	}
 	if res.IsError {
 		dst = append(dst, `,"isError":true`...)
 	}

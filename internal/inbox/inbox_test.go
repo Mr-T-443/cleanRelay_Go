@@ -83,3 +83,19 @@ func TestInboxTargetSessionScoping(t *testing.T) {
 		t.Fatalf("expected sess-2 to receive targeted message, got %+v", got)
 	}
 }
+
+func TestRotatingServiceDelivery(t *testing.T) {
+	q := New(nil, nil)
+	if _, err := q.EnqueueForSession("pause", "instruction", "high", "service:Codex"); err != nil {
+		t.Fatal(err)
+	}
+	if len(q.DeliverForService("one", "read", "Claude")) != 0 {
+		t.Fatal("cross-service delivery")
+	}
+	if len(q.DeliverForService("two", "read", "Codex")) != 1 {
+		t.Fatal("missing guidance")
+	}
+	if len(q.DeliverForService("three", "read", "Codex")) != 0 {
+		t.Fatal("duplicate delivery")
+	}
+}

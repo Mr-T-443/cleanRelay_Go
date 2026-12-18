@@ -78,6 +78,7 @@ type UsageMetrics struct {
 }
 
 type AuditEntry struct {
+	CallInfo
 	ID            string       `json:"id"`
 	Timestamp     string       `json:"ts"`
 	Tool          string       `json:"tool"`
@@ -108,25 +109,25 @@ type AuditEntry struct {
 }
 
 type ToolMetric struct {
-	Name                 string `json:"name"`
-	Calls                int64  `json:"calls"`
-	Errors               int64  `json:"errors"`
-	AvgMs                int64  `json:"avg_ms"`
-	MinMs                int64  `json:"min_ms"`
-	MaxMs                int64  `json:"max_ms"`
-	LastMs               int64  `json:"last_ms"`
-	P95Ms                int64  `json:"p95_ms"`
-	TotalBytes           int64  `json:"total_bytes"`
-	InputTokens          int64  `json:"input_tokens"`
-	OutputTokens         int64  `json:"output_tokens"`
-	ActualInputTokens    int64  `json:"actual_input_tokens"`
-	ActualOutputTokens   int64  `json:"actual_output_tokens"`
-	EstimatedInputTokens int64  `json:"estimated_input_tokens"`
-	EstimatedOutputTokens int64 `json:"estimated_output_tokens"`
-	totalMs              int64
-	recentMs             [64]int64
-	recentPos            int
-	recentLen            int
+	Name                  string `json:"name"`
+	Calls                 int64  `json:"calls"`
+	Errors                int64  `json:"errors"`
+	AvgMs                 int64  `json:"avg_ms"`
+	MinMs                 int64  `json:"min_ms"`
+	MaxMs                 int64  `json:"max_ms"`
+	LastMs                int64  `json:"last_ms"`
+	P95Ms                 int64  `json:"p95_ms"`
+	TotalBytes            int64  `json:"total_bytes"`
+	InputTokens           int64  `json:"input_tokens"`
+	OutputTokens          int64  `json:"output_tokens"`
+	ActualInputTokens     int64  `json:"actual_input_tokens"`
+	ActualOutputTokens    int64  `json:"actual_output_tokens"`
+	EstimatedInputTokens  int64  `json:"estimated_input_tokens"`
+	EstimatedOutputTokens int64  `json:"estimated_output_tokens"`
+	totalMs               int64
+	recentMs              [64]int64
+	recentPos             int
+	recentLen             int
 }
 
 type StatsSnapshot struct {
@@ -870,7 +871,7 @@ func computeP95(samples []int64) int64 {
 	}
 	cp := slices.Clone(samples)
 	slices.Sort(cp)
-	idx := (len(cp)*95 + 99) / 100 - 1
+	idx := (len(cp)*95+99)/100 - 1
 	if idx < 0 {
 		idx = 0
 	}
