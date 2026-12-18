@@ -73,3 +73,18 @@ func TestSafeCommandsAllowedProperty(t *testing.T) {
 		}
 	})
 }
+
+func TestPowerText(t *testing.T) {
+	e := NewEvaluator(t.TempDir(), DefaultPolicy())
+	for cmd, want := range map[string]Action{
+		"printf '=== Capture service shutdown behavior ==='; grep state log": ActionAllow,
+		"echo 'reboot'; sudo reboot":                                         ActionBlock,
+		"sh -c 'reboot'":                                                     ActionBlock,
+		"cat <<'END'\ndry-run reboot accepted\nEND":                          ActionConfirm,
+		"cat <<'END'\ntext\nEND\nsystemctl reboot":                           ActionBlock,
+	} {
+		if got := e.Evaluate(Input{Tool: "exec", Cmd: cmd}); got.Action != want {
+			t.Errorf("%q: %+v want %v", cmd, got, want)
+		}
+	}
+}

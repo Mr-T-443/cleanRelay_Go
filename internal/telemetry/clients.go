@@ -233,8 +233,7 @@ func (h *Hub) recordClientAuditLocked(entry AuditEntry, nowNs int64) {
 }
 
 func isAuditFailureStatus(status string) bool {
-	return status == "error" || status == "denied" || status == "timeout" ||
-		status == "blocked_safety" || status == "blocked_readonly" || status == "blocked_jail"
+	return status == "error" || status == "timeout"
 }
 
 func (h *Hub) ListClients() []ClientRecord {

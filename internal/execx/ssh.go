@@ -365,7 +365,19 @@ func dialWithConfig(ctx context.Context, user, hostPort string, auths []ssh.Auth
 	if err != nil {
 		return nil, "", "", err
 	}
+	// NewClientConn performs its own handshake after the TCP dial.
+	deadline := time.Now().Add(dialTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return nil, "", "", err
+	}
 	c, chans, reqs, err := ssh.NewClientConn(conn, hostPort, cfg)
+	if err == nil {
+		err = conn.SetDeadline(time.Time{})
+	}
 	if err != nil {
 		_ = conn.Close()
 		return nil, "", "", err
@@ -502,6 +514,15 @@ func (m *Manager) appendWeb2PCKnownHost(hostPort string, key ssh.PublicKey) erro
 
 func dialTCPWithFallback(ctx context.Context, dialer *net.Dialer, hostPort string) (net.Conn, error) {
 	conn, err := dialer.DialContext(ctx, "tcp", hostPort)
+	var dns *net.DNSError
+	if errors.As(err, &dns) && dns.Temporary() {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+			conn, err = dialer.DialContext(ctx, "tcp", hostPort)
+		}
+	}
 	if err == nil {
 		return conn, nil
 	}

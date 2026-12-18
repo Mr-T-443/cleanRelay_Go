@@ -189,6 +189,15 @@ var runtimeArgRules = []msgErrorRule{
 }
 
 func matchRuntimeOrArgError(tool, target, msg, low string) (ToolError, bool) {
+	if strings.Contains(low, "knownhosts: key mismatch") {
+		return ToolError{Code: ErrSSHConnection, Tool: tool, Target: target, Message: msg, Hint: "The SSH host key changed. Verify the new fingerprint independently before updating known_hosts."}, true
+	}
+	if strings.Contains(low, "dial tcp: lookup ") {
+		return ToolError{Code: ErrSSHConnection, Tool: tool, Target: target, Message: msg, Retryable: !strings.Contains(low, "no such host"), Hint: "Hostname resolution failed. Check DNS, Tailscale MagicDNS and the SSH profile hostname."}, true
+	}
+	if tool == "exec" && low == "eof" {
+		return ToolError{Code: ErrSSHConnection, Tool: tool, Target: target, Message: msg, Hint: "Connection closed unexpectedly. Check remote state before repeating this command."}, true
+	}
 	if isSSHFailureMsg(low) {
 		return ToolError{
 			Code: ErrSSHConnection, Retryable: true, Tool: tool, Target: target,

@@ -841,7 +841,7 @@ func (h *Hub) recordToolMetricLocked(u AuditEntry) {
 	if m.recentLen < len(m.recentMs) {
 		m.recentLen++
 	}
-	if u.Status != "allowed" && u.Status != "approved" {
+	if isAuditFailureStatus(u.Status) {
 		m.Errors++
 	}
 }
@@ -883,14 +883,12 @@ func computeP95(samples []int64) int64 {
 
 func (h *Hub) bumpStatusCounters(status string) {
 	switch status {
-	case "error", "timeout", "cancelled":
+	case "error", "timeout":
 		h.totalErrors.Add(1)
-	case "blocked_readonly", "blocked_jail":
+	case "blocked_readonly", "blocked_jail", "blocked_safety":
 		h.totalBlocked.Add(1)
-		h.totalErrors.Add(1)
 	case "denied":
 		h.totalDenied.Add(1)
-		h.totalErrors.Add(1)
 	}
 }
 

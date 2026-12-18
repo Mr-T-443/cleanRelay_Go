@@ -40,3 +40,12 @@ func TestStructuredEditMismatchError(t *testing.T) {
 		t.Fatalf("unexpected ToolError: %+v", te)
 	}
 }
+
+func TestSSHErrorHints(t *testing.T) {
+	for msg, retry := range map[string]bool{"ssh: handshake failed: knownhosts: key mismatch": false, "EOF": false, "dial tcp: lookup node: server misbehaving": true} {
+		e := classifyMessage("exec", "node", msg)
+		if e.Code != ErrSSHConnection || e.Retryable != retry || e.Hint == "" {
+			t.Fatal(e)
+		}
+	}
+}

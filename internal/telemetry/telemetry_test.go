@@ -169,3 +169,19 @@ func TestStructuredLogsResizeAndFilter(t *testing.T) {
 		t.Fatalf("expected structured filtered log, got %+v", filtered)
 	}
 }
+
+func TestPolicyDecisionsSeparateFromErrors(t *testing.T) {
+	h, err := NewHub("debug", false, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	for _, status := range []string{"allowed", "blocked_readonly", "denied", "blocked_safety", "error"} {
+		id := h.StartAudit(AuditEntry{Tool: "read"})
+		h.UpdateAudit(id, func(e *AuditEntry) { e.Status = status })
+	}
+	s := h.Stats()
+	if s.TotalErrors != 1 || s.TotalDenied != 1 || s.TotalBlocked != 2 || s.ErrorRatePct != 20 {
+		t.Fatal(s)
+	}
+}

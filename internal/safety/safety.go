@@ -66,9 +66,17 @@ type rule struct {
 }
 
 type Evaluator struct {
-	homeDir    string
-	homeLower  string
-	policy     Policy
+	homeDir   string
+	homeLower string
+	policy    Policy
+}
+
+var powerRules = []rule{
+	{
+		id: "power-state", category: "system_power", action: ActionBlock,
+		re:     regexp.MustCompile(`(?i)(^|[;&|\s])(shutdown|reboot|halt|poweroff|init\s+[06])\b`),
+		reason: "system shutdown/reboot command blocked",
+	},
 }
 
 var destructiveCmdRules = []rule{
@@ -104,11 +112,6 @@ var destructiveCmdRules = []rule{
 		id: "chmod-root", category: "destructive_perm", action: ActionBlock,
 		re:     regexp.MustCompile(`(?i)\b(chmod|chown)\s+(-[a-z]*R[a-z]*\s+)*([0-7]{3,4}|[a-z0-9_:-]+)\s+(/|\$home|~)(\s|$)`),
 		reason: "recursive permission/ownership change on root or home directory is blocked",
-	},
-	{
-		id: "power-state", category: "system_power", action: ActionBlock,
-		re:     regexp.MustCompile(`(?i)(^|[;&|\s])(shutdown|reboot|halt|poweroff|init\s+[06])\b`),
-		reason: "system shutdown/reboot command blocked",
 	},
 	{
 		id: "reverse-shell", category: "rce_shell", action: ActionBlock,
@@ -184,6 +187,9 @@ func (e *Evaluator) evalExec(in Input) Verdict {
 		}
 		norm := normalizeCmd(raw)
 		if v := e.matchRules(norm, destructiveCmdRules, e.policy.BlockDestructive); v.Action != ActionAllow {
+			return v
+		}
+		if v := e.checkPower(raw, norm); v.Action != ActionAllow {
 			return v
 		}
 		if v := e.matchHighRisk(norm); v.Action != ActionAllow {
@@ -438,3 +444,25 @@ func isSystemPath(slash string) bool {
 	}
 	return false
 }
+
+// Only remove literal print arguments from the power check. Never strip
+// general quoted text: it could be an interpreter's command string.
+var printedLiteral = regexp.MustCompile(`(?m)^([ \t]*(?:echo|printf)[ \t]+)'[^'\n]*'([ \t]*[;]|[ \t]*$)`)
+
+func (e *Evaluator) checkPower(raw, norm string) Verdict {
+	v := e.matchRules(norm, powerRules, e.policy.BlockDestructive)
+	if v.Action == ActionAllow {
+		return v
+	}
+	if strings.Contains(raw, "<<") || strings.Contains(raw, "\n") {
+		// Embedded source is ambiguous. Keep explicit approval for mixed scripts.
+		if strings.Contains(raw, "<<'") && !powerCommand.MatchString(raw) {
+			v.Action = ActionConfirm
+			v.Reason = "Power command mentioned in embedded text. Review the script before approving."
+		}
+		return v
+	}
+	return e.matchRules(normalizeCmd(printedLiteral.ReplaceAllString(raw, "${1}text${2}")), powerRules, true)
+}
+
+var powerCommand = regexp.MustCompile(`(?im)(^|[;&|])\s*((sudo|systemctl)\s+)*(shutdown|reboot|halt|poweroff|init\s+[06])\b`)
