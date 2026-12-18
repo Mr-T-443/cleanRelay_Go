@@ -37,7 +37,6 @@ func BenchmarkHubAuditLifecycleNoSub(b *testing.B) {
 			e.Decision = "auto-yolo"
 			e.DurationMs = 1
 			e.Result = "ok"
-			e.CacheHit = true
 		})
 	}
 }

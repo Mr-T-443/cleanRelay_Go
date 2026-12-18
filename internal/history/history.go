@@ -64,7 +64,6 @@ type EntryRecord struct {
 	Decision      string `json:"decision,omitempty"`
 	ErrorCode     string `json:"error_code,omitempty"`
 	WorkingDir    string `json:"working_dir,omitempty"`
-	CacheHit      bool   `json:"cache_hit,omitempty"`
 }
 
 // EntrySummary is a compact representation returned in list/search views.
@@ -83,7 +82,6 @@ type EntrySummary struct {
 	Decision      string `json:"decision,omitempty"`
 	ErrorCode     string `json:"error_code,omitempty"`
 	WorkingDir    string `json:"working_dir,omitempty"`
-	CacheHit      bool   `json:"cache_hit,omitempty"`
 }
 
 // Stats holds aggregate counts and storage size for the JSONL history store.

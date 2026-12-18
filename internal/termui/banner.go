@@ -27,7 +27,6 @@ type BannerData struct {
 	Mode       string
 	Project    string
 	ConfigPath string
-	CacheMB    int
 	HistoryOn  bool
 	SSHCount   int
 	PublicURL  string
@@ -130,9 +129,6 @@ func buildInfoLines(d BannerData, color bool) []string {
 
 func formatRuntimeSummary(d BannerData) string {
 	parts := []string{}
-	if d.CacheMB > 0 {
-		parts = append(parts, fmt.Sprintf("cache=%dMB", d.CacheMB))
-	}
 	if d.HistoryOn {
 		parts = append(parts, "history=FTS5")
 	} else {

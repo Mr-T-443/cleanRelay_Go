@@ -26,3 +26,27 @@ test('activity and guidance render a busy relay safely', async () => {
     assert.equal(guidance.split('value="service:Codex"').length, 2);
   } finally { await vite.close(); }
 });
+
+test('highlighting preserves the request, including shell text, arrays and hostile HTML', async () => {
+  const vite = await createServer({ server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true } });
+  try {
+    const { RequestPreview } = await vite.ssrLoadModule('/src/components/RequestPreview.tsx');
+    const { previewRequest } = await vite.ssrLoadModule('/src/lib/preview.ts');
+    const render = raw => {
+      const preview = previewRequest(raw);
+      const html = renderToStaticMarkup(createElement(RequestPreview,{preview,wrap:true}));
+      const text = html.replace(/<[^>]+>/g,'').replaceAll('&#x27;',"'").replaceAll('&#39;',"'")
+        .replaceAll('&quot;','"').replaceAll('&gt;','>').replaceAll('&lt;','<').replaceAll('&amp;','&');
+      assert.equal(text,preview.text);
+      assert.doesNotMatch(html,/<(?:script|img)\b/i);
+      return html;
+    };
+    const html = render(JSON.stringify({cmd:'echo "<img src=x>" &&\nfor i in 1 2; do echo "$i"; done',target:'lab',enabled:false,values:[null,-12.5,true],nested:{'a:b':'<&>'}}));
+    for (const token of ['syntax-key','syntax-string','syntax-literal','syntax-number','syntax-bash','hljs-keyword']) {
+      assert.ok(html.includes(token),token);
+    }
+    render('{"cmd":"<script>');
+    render('{"id":9007199254740993}');
+    render(JSON.stringify({cmd:'echo "hello"',body:'a'.repeat(65000)}));
+  } finally { await vite.close(); }
+});

@@ -238,9 +238,6 @@ func (s *Store) applyINIServerNumbers(kv map[string]string) error {
 	if err := parseINIOptionalInt(kv["port"], &s.iniRuntime.Port); err != nil {
 		return fmt.Errorf("server.port: %w", err)
 	}
-	if err := parseINIOptionalInt(kv["cache_mb"], &s.settings.CacheMB); err != nil {
-		return fmt.Errorf("server.cache_mb: %w", err)
-	}
 	if err := parseINIOptionalInt(kv["max_concurrency"], &s.settings.MaxConcurrency); err != nil {
 		return fmt.Errorf("server.max_concurrency: %w", err)
 	}
@@ -519,23 +516,12 @@ func buildINIProfile(name string, kv map[string]string) (SSHProfile, error) {
 	if err := parseINIOptionalInt(kv["connect_timeout_sec"], &timeoutSec); err != nil {
 		return SSHProfile{}, fmt.Errorf("ssh.%s.connect_timeout_sec: %w", name, err)
 	}
-	var insecure, allowSudo, cacheEnabled bool
+	var insecure, allowSudo bool
 	if err := parseINIOptionalBool(kv["insecure_host_key"], &insecure); err != nil {
 		return SSHProfile{}, fmt.Errorf("ssh.%s.insecure_host_key: %w", name, err)
 	}
 	if err := parseINIOptionalBool(kv["allow_sudo"], &allowSudo); err != nil {
 		return SSHProfile{}, fmt.Errorf("ssh.%s.allow_sudo: %w", name, err)
-	}
-	if err := parseINIOptionalBool(kv["cache_enabled"], &cacheEnabled); err != nil {
-		return SSHProfile{}, fmt.Errorf("ssh.%s.cache_enabled: %w", name, err)
-	}
-	cacheTTL := 0
-	if err := parseINIOptionalInt(kv["cache_ttl_sec"], &cacheTTL); err != nil {
-		return SSHProfile{}, fmt.Errorf("ssh.%s.cache_ttl_sec: %w", name, err)
-	}
-	var idxPaths []IndexedPath
-	for _, rp := range splitCSV(kv["indexed_paths"]) {
-		idxPaths = append(idxPaths, IndexedPath{Path: rp, Enabled: true})
 	}
 	return validateProfileInput(SSHProfile{
 		Name:              name,
@@ -551,10 +537,6 @@ func buildINIProfile(name string, kv map[string]string) (SSHProfile, error) {
 		ConnectTimeoutSec: timeoutSec,
 		InsecureHostKey:   insecure,
 		Description:       kv["description"],
-		CacheEnabled:      cacheEnabled,
-		CacheTTLSec:       cacheTTL,
-		IndexedPaths:      idxPaths,
-		ExcludeGlobs:      splitCSV(kv["exclude_globs"]),
 	})
 }
 
@@ -578,8 +560,8 @@ func (s *Store) DumpINI() string {
 	st := s.Redacted()
 	rt := s.INIRuntime()
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "[server]\nport = %d\nbind = %s\nlan = %v\nhostname = %s\npublic_url = %s\nproject_root = %s\ndata_dir = %s\nmode = %s\ncache_mb = %d\n\n",
-		rt.Port, rt.Bind, boolPtrVal(rt.LAN), rt.Hostname, rt.PublicURL, st.ProjectRoot, s.homeDir, st.Mode, st.CacheMB)
+	fmt.Fprintf(&sb, "[server]\nport = %d\nbind = %s\nlan = %v\nhostname = %s\npublic_url = %s\nproject_root = %s\ndata_dir = %s\nmode = %s\n\n",
+		rt.Port, rt.Bind, boolPtrVal(rt.LAN), rt.Hostname, rt.PublicURL, st.ProjectRoot, s.homeDir, st.Mode)
 	fmt.Fprintf(&sb, "[limits]\nmax_concurrency = %d\nmax_file_size_bytes = %d\nmax_output_chars = %d\nmax_batch_steps = %d\napproval_timeout_sec = %d\ndefault_cmd_timeout_sec = %d\nmax_cmd_timeout_sec = %d\nterminal_ring_bytes = %d\nmax_terminals = %d\n\n",
 		st.MaxConcurrency, st.MaxFileSizeBytes, st.MaxOutputChars, st.MaxBatchSteps, st.ApprovalTimeoutSec, st.DefaultCmdTimeoutSec, st.MaxCmdTimeoutSec, st.Terminal.RingBytes, st.Terminal.MaxTerminals)
 	fmt.Fprintf(&sb, "[security]\nfolder_jail = %v\nprotect_data_dir = %v\nblock_admin_on_tunnels = %v\nallow_sudo = %v\nsudo_command = %s\nextra_allowed_hosts = %s\n\n",
@@ -592,8 +574,8 @@ func (s *Store) DumpINI() string {
 	fmt.Fprintf(&sb, "[safety]\nenabled = %v\nblock_destructive = %v\nblock_system_paths = %v\nblock_credentials = %v\nescalate_high_risk = %v\nstrict_git = %v\n",
 		st.Safety.Enabled, st.Safety.BlockDestructive, st.Safety.BlockSystemPaths, st.Safety.BlockCredentials, st.Safety.EscalateHighRisk, st.Safety.StrictGit)
 	for _, p := range st.SSHProfiles {
-		fmt.Fprintf(&sb, "\n[ssh.%s]\nhost = %s\nport = %d\nuser = %s\nkey_path = %s\ndefault_cwd = %s\nallow_sudo = %v\ninsecure_host_key = %v\ncache_enabled = %v\ncache_ttl_sec = %d\ndescription = %s\n",
-			p.Name, p.Host, p.Port, p.User, p.KeyPath, p.DefaultCWD, p.AllowSudo, p.InsecureHostKey, p.CacheEnabled, p.CacheTTLSec, p.Description)
+		fmt.Fprintf(&sb, "\n[ssh.%s]\nhost = %s\nport = %d\nuser = %s\nkey_path = %s\ndefault_cwd = %s\nallow_sudo = %v\ninsecure_host_key = %v\ndescription = %s\n",
+			p.Name, p.Host, p.Port, p.User, p.KeyPath, p.DefaultCWD, p.AllowSudo, p.InsecureHostKey, p.Description)
 	}
 	return sb.String()
 }
@@ -712,7 +694,6 @@ const DefaultConfigINITemplate = `# cleanRelay_Go Configuration
 port = 9494                   # 0 = pick random unused port
 lan = false                   # true = expose WebUI on whole LAN (IPv4 + IPv6 + QR)
 mode = yolo                   # yolo | permission | readonly
-cache_mb = 64
 no_tunnel = false
 no_qr = false
 quiet = false

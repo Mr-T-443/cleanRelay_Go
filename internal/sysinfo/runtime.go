@@ -6,17 +6,10 @@ import (
 	"runtime"
 	"runtime/metrics"
 	"sync"
-	"sync/atomic"
-	"time"
 )
-
-const runtimeCacheTTL = 1 * time.Second
 
 var (
 	rtMu            sync.Mutex
-	rtLastAt        time.Time
-	rtCached        RuntimeStats
-	rtRefreshing    atomic.Bool
 	rtPrevGCCounts  []uint64
 	rtLastGCPauseMs float64
 	rtMetricSamples = [13]metrics.Sample{
@@ -58,33 +51,10 @@ type RuntimeStats struct {
 	GCCPUPct      float64 `json:"gc_cpu_pct"`
 }
 
-// ProcessRuntime samples Go runtime (via zero-STW runtime/metrics) and OS process metrics
-// with a 1s stale-while-revalidate cache so /api/state never stalls on /proc or GC pauses.
 func ProcessRuntime() RuntimeStats {
 	rtMu.Lock()
-	if !rtLastAt.IsZero() {
-		snap := rtCached
-		stale := time.Since(rtLastAt) >= runtimeCacheTTL
-		rtMu.Unlock()
-		snap.Goroutines = runtime.NumGoroutine()
-		if stale && rtRefreshing.CompareAndSwap(false, true) {
-			go refreshProcessRuntimeAsync()
-		}
-		return snap
-	}
-	snap := sampleRuntimeLocked()
-	rtCached = snap
-	rtLastAt = time.Now()
-	rtMu.Unlock()
-	return snap
-}
-
-func refreshProcessRuntimeAsync() {
-	defer rtRefreshing.Store(false)
-	rtMu.Lock()
-	rtCached = sampleRuntimeLocked()
-	rtLastAt = time.Now()
-	rtMu.Unlock()
+	defer rtMu.Unlock()
+	return sampleRuntimeLocked()
 }
 
 func sampleRuntimeLocked() RuntimeStats {

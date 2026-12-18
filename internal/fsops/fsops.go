@@ -22,7 +22,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 
 	"github.com/pmezard/go-difflib/difflib"
@@ -44,7 +43,6 @@ type ReadParams struct {
 	Depth    int    `json:"depth,omitempty"`
 	Info     bool   `json:"info,omitempty"`
 	DiffWith string `json:"diff_with,omitempty"`
-	Refresh  bool   `json:"refresh,omitempty"`
 }
 
 type SearchParams struct {
@@ -56,16 +54,14 @@ type SearchParams struct {
 	NamesOnly     bool   `json:"names_only,omitempty"`
 	Context       int    `json:"context,omitempty"`
 	MaxResults    int    `json:"max_results,omitempty"`
-	Refresh       bool   `json:"refresh,omitempty"`
 }
 
 type Service struct {
 	store      *config.Store
-	cache      *cache.WorkspaceCache
 	httpClient *http.Client
 }
 
-func NewService(store *config.Store, c *cache.WorkspaceCache) *Service {
+func NewService(store *config.Store) *Service {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -85,52 +81,50 @@ func NewService(store *config.Store, c *cache.WorkspaceCache) *Service {
 			return nil
 		},
 	}
-	return &Service{store: store, cache: c, httpClient: client}
+	return &Service{store: store, httpClient: client}
 }
 
-func (s *Service) Read(ctx context.Context, p ReadParams) (string, bool, error) {
+func (s *Service) Read(ctx context.Context, p ReadParams) (string, error) {
 	if strings.HasPrefix(p.Path, "https://") {
 		txt, err := s.FetchURL(ctx, p.Path)
-		return txt, false, err
+		return txt, err
 	}
 	resolved, st, _, err := s.store.ResolvePathWithStat(p.Path)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	return s.ReadResolved(ctx, p, resolved, st)
 }
 
 // ReadResolved reads a path that was already canonicalized and verified via Store.ResolvePathWithStat.
-func (s *Service) ReadResolved(ctx context.Context, p ReadParams, resolved string, st os.FileInfo) (string, bool, error) {
+func (s *Service) ReadResolved(ctx context.Context, p ReadParams, resolved string, st os.FileInfo) (string, error) {
 	if p.Info {
 		txt, err := s.fileInfo(resolved)
-		return txt, false, err
+		return txt, err
 	}
 	if p.DiffWith != "" {
 		txt, err := s.diffTarget(ctx, resolved, p.DiffWith)
-		return txt, false, err
+		return txt, err
 	}
 	if st == nil {
 		var err error
 		st, err = os.Stat(resolved)
 		if err != nil {
-			return "", false, err
+			return "", err
 		}
 	}
 	if st.IsDir() {
 		return s.readDirectory(resolved, p)
 	}
-	return s.readTextFileWithStat(resolved, st, p)
+	return s.readTextFile(resolved, st, p)
 }
 
-func (s *Service) readDirectory(resolved string, p ReadParams) (string, bool, error) {
+func (s *Service) readDirectory(resolved string, p ReadParams) (string, error) {
 	if p.Tree {
 		txt, err := s.directoryTree(resolved, p.Depth)
-		return txt, false, err
+		return txt, err
 	}
-	return s.cache.GetDir(resolved, p.Refresh, func() (string, error) {
-		return s.formatDirListing(resolved)
-	})
+	return s.formatDirListing(resolved)
 }
 
 func (s *Service) formatDirListing(resolved string) (string, error) {
@@ -167,23 +161,24 @@ func (s *Service) formatDirListing(resolved string) (string, error) {
 	return sb.String(), nil
 }
 
-func (s *Service) readTextFileWithStat(resolved string, st os.FileInfo, p ReadParams) (string, bool, error) {
-	snap, hit, err := s.cache.GetFileWithStat(resolved, st, p.Refresh, s.store.MaxFileSizeBytes())
+func (s *Service) readTextFile(resolved string, st os.FileInfo, p ReadParams) (string, error) {
+	raw, err := readWithInfo(resolved, st, s.store.MaxFileSizeBytes())
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
-	if snap.IsBinary {
-		return "", hit, fmt.Errorf("%s is a binary file (%d bytes)", s.store.RelOf(resolved), snap.Size)
+	if isBinaryBytes(raw) {
+		return "", fmt.Errorf("%s is a binary file (%d bytes)", s.store.RelOf(resolved), int64(len(raw)))
 	}
-	total := len(snap.Lines)
+	lines := splitRawLines(string(raw))
+	total := len(lines)
 	rel := s.store.RelOf(resolved)
 	if total == 0 {
-		return fmt.Sprintf("FILE %s (0 lines)", rel), hit, nil
+		return fmt.Sprintf("FILE %s (0 lines)", rel), nil
 	}
 	lo, hi := clampWindow(total, p.Start, p.End)
 	numbered := p.Numbered == nil || *p.Numbered
 	var sb strings.Builder
-	sb.Grow(int(snap.Size) + (hi-lo)*9 + len(rel) + 40)
+	sb.Grow(int(int64(len(raw))) + (hi-lo)*9 + len(rel) + 40)
 	sb.WriteString("FILE ")
 	sb.WriteString(rel)
 	sb.WriteString(" (lines ")
@@ -194,8 +189,8 @@ func (s *Service) readTextFileWithStat(resolved string, st os.FileInfo, p ReadPa
 	sb.WriteString(" of ")
 	sb.Write(strconv.AppendInt(numBuf[:0], int64(total), 10))
 	sb.WriteString(")\n")
-	writeFormattedLines(&sb, snap.Lines[lo:hi], lo+1, numbered)
-	return sb.String(), hit, nil
+	writeFormattedLines(&sb, lines[lo:hi], lo+1, numbered)
+	return sb.String(), nil
 }
 
 func writeFormattedLines(sb *strings.Builder, lines []string, startLine int, numbered bool) {
@@ -234,7 +229,7 @@ func walkTree(sb *strings.Builder, dir, prefix string, depth, maxDepth int) erro
 	}
 	var visible []os.DirEntry
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), ".") && !cache.SkipDirs[e.Name()] {
+		if !strings.HasPrefix(e.Name(), ".") && !skipDirs[e.Name()] {
 			visible = append(visible, e)
 		}
 	}
@@ -274,8 +269,8 @@ func (s *Service) fileInfo(resolved string) (string, error) {
 		return sb.String(), nil
 	}
 	if !st.IsDir() && st.Size() <= s.store.Get().MaxFileSizeBytes {
-		if snap, _, cErr := s.cache.GetFile(resolved, false, s.store.Get().MaxFileSizeBytes); cErr == nil {
-			fmt.Fprintf(&sb, "sha256: %s\nlines: %d\n", snap.SHA256, len(snap.Lines))
+		if raw, readErr := s.fileBytes(resolved); readErr == nil {
+			addFileDetails(&sb, raw)
 		}
 	}
 	return sb.String(), nil
@@ -293,99 +288,95 @@ func (s *Service) diffTarget(ctx context.Context, resolvedA, diffWith string) (s
 	if err != nil {
 		return "", err
 	}
-	a, _, err := s.cache.GetFile(resolvedA, false, s.store.Get().MaxFileSizeBytes)
+	a, err := s.fileBytes(resolvedA)
 	if err != nil {
 		return "", err
 	}
-	b, _, err := s.cache.GetFile(resolvedB, false, s.store.Get().MaxFileSizeBytes)
+	b, err := s.fileBytes(resolvedB)
 	if err != nil {
 		return "", err
 	}
-	d := UnifiedDiff(s.store.RelOf(resolvedA), s.store.RelOf(resolvedB), string(a.Raw), string(b.Raw))
+	d := UnifiedDiff(s.store.RelOf(resolvedA), s.store.RelOf(resolvedB), string(a), string(b))
 	if d == "" {
 		return "(files are identical)", nil
 	}
 	return d, nil
 }
 
-func (s *Service) Search(ctx context.Context, p SearchParams) (string, int, error) {
+func (s *Service) Search(ctx context.Context, p SearchParams) (string, error) {
 	if p.Query == "" {
-		return "", 0, errors.New("query is required")
+		return "", errors.New("query is required")
 	}
 	resolved, st, _, err := s.store.ResolvePathWithStat(p.Path)
 	if err != nil {
-		return "", 0, err
+		return "", err
 	}
 	return s.SearchResolved(ctx, p, resolved, st)
 }
 
 // SearchResolved executes a workspace search against an already canonicalized path/stat.
-func (s *Service) SearchResolved(ctx context.Context, p SearchParams, resolved string, st os.FileInfo) (string, int, error) {
+func (s *Service) SearchResolved(ctx context.Context, p SearchParams, resolved string, st os.FileInfo) (string, error) {
 	if p.Query == "" {
-		return "", 0, errors.New("query is required")
+		return "", errors.New("query is required")
 	}
-	files, treeHit, err := s.walkWorkspaceWithStat(resolved, st, p.Glob, p.Refresh)
+	files, err := s.walkWorkspaceWithStat(resolved, st, p.Glob)
 	if err != nil {
-		return "", 0, err
-	}
-	hits := 0
-	if treeHit {
-		hits = 1
+		return "", err
 	}
 	maxRes := p.MaxResults
 	if maxRes <= 0 {
 		maxRes = defaultMaxSearch
 	}
 	if p.NamesOnly {
-		return s.filterFileNames(files, p.Query, maxRes), hits, nil
+		return s.filterFileNames(files, p.Query, maxRes), nil
 	}
 	matcher, err := newSearchMatcher(p.Query, p.Regex, p.CaseSensitive)
 	if err != nil {
-		return "", hits, err
+		return "", err
 	}
-	body, fileHits := s.parallelGrep(ctx, files, matcher, p.Context, maxRes, p.Refresh)
+	body := s.parallelGrep(ctx, files, matcher, p.Context, maxRes)
 	if body == "" {
-		return "No matches.", hits + fileHits, nil
+		return "No matches.", nil
 	}
-	return body, hits + fileHits, nil
+	return body, nil
 }
 
-func (s *Service) walkWorkspaceWithStat(resolved string, st os.FileInfo, glob string, refresh bool) ([]string, bool, error) {
+func (s *Service) walkWorkspaceWithStat(resolved string, st os.FileInfo, glob string) ([]string, error) {
 	if st == nil {
 		var err error
 		st, err = os.Stat(resolved)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
 	if !st.IsDir() {
-		return []string{resolved}, false, nil
+		return []string{resolved}, nil
 	}
-	all, hit, err := s.cache.GetTree(resolved, refresh, func() ([]string, error) {
-		var list []string
-		err := filepath.WalkDir(resolved, func(p string, d fs.DirEntry, wErr error) error {
-			if wErr != nil {
-				return nil
-			}
-			if d.IsDir() {
-				if p != resolved && (cache.SkipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".")) {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			list = append(list, p)
-			if len(list) >= 8000 {
-				return filepath.SkipAll
+	var all []string
+	err := filepath.WalkDir(resolved, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != resolved && (skipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".")) {
+				return filepath.SkipDir
 			}
 			return nil
-		})
-		if errors.Is(err, filepath.SkipAll) {
-			err = nil
 		}
-		return list, err
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		all = append(all, p)
+		if len(all) >= 8000 {
+			return filepath.SkipAll
+		}
+		return nil
 	})
+	if errors.Is(err, filepath.SkipAll) {
+		err = nil
+	}
 	if err != nil || glob == "" {
-		return all, hit, err
+		return all, err
 	}
 	var filtered []string
 	for _, f := range all {
@@ -393,7 +384,7 @@ func (s *Service) walkWorkspaceWithStat(resolved string, st os.FileInfo, glob st
 			filtered = append(filtered, f)
 		}
 	}
-	return filtered, hit, nil
+	return filtered, nil
 }
 
 func (s *Service) filterFileNames(files []string, query string, maxRes int) string {
@@ -423,7 +414,6 @@ type grepFileResult struct {
 	file  string
 	body  string
 	count int
-	hit   bool
 }
 
 var fsLetterFreq = [26]uint8{
@@ -648,7 +638,7 @@ func matchASCIIFoldStringAt(hay string, lowerNeedle []byte) bool {
 	return true
 }
 
-func (s *Service) parallelGrep(ctx context.Context, files []string, m searchMatcher, ctxLines, maxRes int, refresh bool) (string, int) {
+func (s *Service) parallelGrep(ctx context.Context, files []string, m searchMatcher, ctxLines, maxRes int) string {
 	maxFile := min(s.store.MaxFileSizeBytes(), int64(2*1024*1024))
 	if len(files) <= 4 {
 		var small [4]grepFileResult
@@ -657,16 +647,16 @@ func (s *Service) parallelGrep(ctx context.Context, files []string, m searchMatc
 			if ctx.Err() != nil {
 				break
 			}
-			res[i] = s.grepOne(f, m, ctxLines, refresh, maxFile)
+			res[i] = s.grepOne(f, m, ctxLines, maxFile)
 		}
 		return collectGrepResults(res, maxRes)
 	}
 	results := make([]grepFileResult, len(files))
-	s.runGrepWorkers(ctx, files, results, m, ctxLines, refresh, maxFile)
+	s.runGrepWorkers(ctx, files, results, m, ctxLines, maxFile)
 	return collectGrepResults(results, maxRes)
 }
 
-func (s *Service) runGrepWorkers(ctx context.Context, files []string, results []grepFileResult, m searchMatcher, ctxLines int, refresh bool, maxFile int64) {
+func (s *Service) runGrepWorkers(ctx context.Context, files []string, results []grepFileResult, m searchMatcher, ctxLines int, maxFile int64) {
 	_, _, _, conc := s.store.FastLimits()
 	if conc <= 0 {
 		conc = 8
@@ -686,45 +676,42 @@ func (s *Service) runGrepWorkers(ctx context.Context, files []string, results []
 				if idx >= len(files) {
 					return
 				}
-				results[idx] = s.grepOne(files[idx], m, ctxLines, refresh, maxFile)
+				results[idx] = s.grepOne(files[idx], m, ctxLines, maxFile)
 			}
 		}()
 	}
 	wg.Wait()
 }
 
-func collectGrepResults(results []grepFileResult, maxRes int) (string, int) {
-	cacheHits, matchFiles, singleIdx, totalBytes := summarizeGrepResults(results)
+func collectGrepResults(results []grepFileResult, maxRes int) string {
+	matchFiles, singleIdx, totalBytes := summarizeGrepResults(results)
 	if matchFiles == 0 {
-		return "", cacheHits
+		return ""
 	}
 	if matchFiles == 1 {
 		r := results[singleIdx]
 		if r.count <= maxRes {
-			return r.body, cacheHits
+			return r.body
 		}
-		return takeFirstNLines(r.body, maxRes), cacheHits
+		return takeFirstNLines(r.body, maxRes)
 	}
 	slices.SortStableFunc(results, func(a, b grepFileResult) int {
 		return strings.Compare(a.file, b.file)
 	})
-	return joinGrepBodies(results, maxRes, totalBytes), cacheHits
+	return joinGrepBodies(results, maxRes, totalBytes)
 }
 
-func summarizeGrepResults(results []grepFileResult) (cacheHits, matchFiles, singleIdx, totalBytes int) {
+func summarizeGrepResults(results []grepFileResult) (matchFiles, singleIdx, totalBytes int) {
 	singleIdx = -1
 	for i := range results {
 		r := &results[i]
-		if r.hit {
-			cacheHits++
-		}
 		if r.count > 0 {
 			matchFiles++
 			singleIdx = i
 			totalBytes += len(r.body) + 1
 		}
 	}
-	return cacheHits, matchFiles, singleIdx, totalBytes
+	return matchFiles, singleIdx, totalBytes
 }
 
 func joinGrepBodies(results []grepFileResult, maxRes, totalBytes int) string {
@@ -769,17 +756,16 @@ func takeFirstNLines(body string, n int) string {
 	return body[:pos-1]
 }
 
-func (s *Service) grepOne(path string, m searchMatcher, ctxLines int, refresh bool, maxBytes int64) grepFileResult {
-	raw, lines, isBin, hit, err := s.cache.PeekRaw(path, refresh, maxBytes)
+func (s *Service) grepOne(path string, m searchMatcher, ctxLines int, maxBytes int64) grepFileResult {
+	raw, err := readBounded(path, maxBytes)
+	isBin := isBinaryBytes(raw)
 	if err != nil || isBin {
 		return grepFileResult{}
 	}
 	if !m.mayContain(raw) {
-		return grepFileResult{hit: hit}
+		return grepFileResult{}
 	}
-	if lines == nil {
-		lines = splitRawLines(string(raw))
-	}
+	lines := splitRawLines(string(raw))
 	rel := s.store.RelOf(path)
 	var sb strings.Builder
 	var numBuf [20]byte
@@ -801,7 +787,7 @@ func (s *Service) grepOne(path string, m searchMatcher, ctxLines int, refresh bo
 			break
 		}
 	}
-	return grepFileResult{file: rel, body: sb.String(), count: count, hit: hit}
+	return grepFileResult{file: rel, body: sb.String(), count: count}
 }
 
 func writeMatchLineSep(sb *strings.Builder, numBuf *[20]byte, rel string, sep byte, lineNo int, text string) {

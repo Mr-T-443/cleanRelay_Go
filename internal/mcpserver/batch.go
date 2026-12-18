@@ -48,13 +48,13 @@ func (s *Server) handleRead(ctx context.Context, in readInput) (*mcp.CallToolRes
 	if len(in.Paths) == 0 {
 		p := fsops.ReadParams{
 			Path: in.Path, Start: in.Start, End: in.End, Numbered: in.Numbered,
-			Tree: in.Tree, Depth: in.Depth, Info: in.Info, DiffWith: in.DiffWith, Refresh: in.Refresh,
+			Tree: in.Tree, Depth: in.Depth, Info: in.Info, DiffWith: in.DiffWith,
 		}
 		var hint resolvedPathHint
-		return s.runToolWithHint(ctx, "read", in.Path, in, false, nil, &hint, func() (string, bool, error) {
+		return s.runToolWithHint(ctx, "read", in.Path, in, false, nil, &hint, func() (string, error) {
 			if execx.IsRemoteTarget(in.Target) {
 				num := in.Numbered == nil || *in.Numbered
-				return s.remoteReadCached(ctx, in.Target, in.Path, in.Start, in.End, num, in.Tree, in.Depth, in.Info, in.Refresh)
+				return s.exec.RemoteRead(ctx, in.Target, in.Path, in.Start, in.End, num, in.Tree, in.Depth, in.Info)
 			}
 			if hint.ok && hint.raw == in.Path {
 				return s.fs.ReadResolved(ctx, p, hint.resolved, hint.stat)
@@ -67,14 +67,13 @@ func (s *Server) handleRead(ctx context.Context, in readInput) (*mcp.CallToolRes
 
 func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolResult, any, error) {
 	target := fmt.Sprintf("batch(%d paths)", len(in.Paths))
-	return s.runTool(ctx, "read", target, in, false, nil, func() (string, bool, error) {
+	return s.runTool(ctx, "read", target, in, false, nil, func() (string, error) {
 		_, _, _, limit := s.store.FastLimits()
 		t0 := time.Now()
 		s.hub.Log(telemetry.LevelDebug, "CONC", "read batch start count=%d workers=%d", len(in.Paths), limit)
 		type itemRes struct {
 			path string
 			out  string
-			hit  bool
 			err  error
 		}
 		res := scheduler.RunPool(ctx, limit, in.Paths, func(c context.Context, _ int, p string) itemRes {
@@ -84,25 +83,22 @@ func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolR
 			}
 			rp := fsops.ReadParams{
 				Path: p, Start: in.Start, End: in.End, Numbered: in.Numbered,
-				Tree: in.Tree, Depth: in.Depth, Info: in.Info, DiffWith: in.DiffWith, Refresh: in.Refresh,
+				Tree: in.Tree, Depth: in.Depth, Info: in.Info, DiffWith: in.DiffWith,
 			}
 			if execx.IsRemoteTarget(in.Target) {
 				num := in.Numbered == nil || *in.Numbered
-				out, hit, err := s.remoteReadCached(c, in.Target, p, in.Start, in.End, num, in.Tree, in.Depth, in.Info, in.Refresh)
-				return itemRes{path: p, out: out, hit: hit, err: err}
+				out, err := s.exec.RemoteRead(c, in.Target, p, in.Start, in.End, num, in.Tree, in.Depth, in.Info)
+				return itemRes{path: p, out: out, err: err}
 			}
 			if hint.ok && hint.raw == p {
-				out, hit, err := s.fs.ReadResolved(c, rp, hint.resolved, hint.stat)
-				return itemRes{path: p, out: out, hit: hit, err: err}
+				out, err := s.fs.ReadResolved(c, rp, hint.resolved, hint.stat)
+				return itemRes{path: p, out: out, err: err}
 			}
-			out, hit, err := s.fs.Read(c, rp)
-			return itemRes{path: p, out: out, hit: hit, err: err}
+			out, err := s.fs.Read(c, rp)
+			return itemRes{path: p, out: out, err: err}
 		})
-		totalLen, anyHit, errs := 112, false, 0
+		totalLen, errs := 112, 0
 		for _, r := range res {
-			if r.hit {
-				anyHit = true
-			}
 			if r.err != nil {
 				errs++
 				totalLen += len(r.path) + len(r.err.Error()) + 20
@@ -131,9 +127,9 @@ func (s *Server) runBatchRead(ctx context.Context, in readInput) (*mcp.CallToolR
 		s.hub.Log(telemetry.LevelDebug, "CONC", "read batch done count=%d errs=%d (%dms)", len(in.Paths), errs, time.Since(t0).Milliseconds())
 		body := sb.String()
 		if errs == len(in.Paths) && errs > 0 {
-			return "", anyHit, fmt.Errorf("%s", body)
+			return "", fmt.Errorf("%s", body)
 		}
-		return body, anyHit, nil
+		return body, nil
 	})
 }
 
@@ -151,10 +147,10 @@ func (s *Server) handleWrite(ctx context.Context, in writeInput) (*mcp.CallToolR
 				}
 				return s.fs.PreviewWrite(p)
 			}, &hint,
-			func() (string, bool, error) {
+			func() (string, error) {
 				if execx.IsRemoteTarget(in.Target) {
 					out, err := s.writeRemoteFile(ctx, in.Target, p)
-					return out, false, err
+					return out, err
 				}
 				lockPath := hint.resolved
 				if !hint.ok || hint.raw != in.Path {
@@ -163,7 +159,7 @@ func (s *Server) handleWrite(ctx context.Context, in writeInput) (*mcp.CallToolR
 				unlock := s.pathLock.Lock(lockPath)
 				defer unlock()
 				out, err := s.fs.Write(p)
-				return out, false, err
+				return out, err
 			})
 	}
 	return s.runBatchWrite(ctx, in)
@@ -185,7 +181,7 @@ func (s *Server) runBatchWrite(ctx context.Context, in writeInput) (*mcp.CallToo
 		func() (string, string, string, error) {
 			return target, fmt.Sprintf("Write %d files", len(in.Files)), previewWriteBatch(in.Files), nil
 		},
-		func() (string, bool, error) {
+		func() (string, error) {
 			return s.execWriteBatch(ctx, in.Target, in.Files)
 		})
 }
@@ -207,7 +203,7 @@ func previewWriteBatch(files []WriteBatchItem) string {
 	return sb.String()
 }
 
-func (s *Server) execWriteBatch(ctx context.Context, target string, files []WriteBatchItem) (string, bool, error) {
+func (s *Server) execWriteBatch(ctx context.Context, target string, files []WriteBatchItem) (string, error) {
 	_, _, _, limit := s.store.FastLimits()
 	t0 := time.Now()
 	s.hub.Log(telemetry.LevelInfo, "CONC", "write batch start files=%d workers=%d", len(files), limit)
@@ -245,9 +241,9 @@ func (s *Server) execWriteBatch(ctx context.Context, target string, files []Writ
 	s.hub.Log(telemetry.LevelInfo, "CONC", "write batch done files=%d errs=%d (%dms)", len(files), errs, time.Since(t0).Milliseconds())
 	body := formatBatchHeader("write", len(files), errs) + sb.String()
 	if errs == len(files) && errs > 0 {
-		return "", false, fmt.Errorf("%s", body)
+		return "", fmt.Errorf("%s", body)
 	}
-	return body, false, nil
+	return body, nil
 }
 
 func (s *Server) handleExec(ctx context.Context, in execInput) (*mcp.CallToolResult, any, error) {
@@ -272,12 +268,9 @@ func (s *Server) runSingleExec(ctx context.Context, in execInput) (*mcp.CallTool
 	}
 	return s.runTool(ctx, "exec", target, in, mut,
 		func() (string, string, string, error) { return target, "Execute " + target, "$ " + target, nil },
-		func() (string, bool, error) {
+		func() (string, error) {
 			out, err := s.exec.Execute(ctx, p, s.store.ProjectRoot())
-			if err == nil && mut && (act == "" || act == "run") {
-				s.invalidateForTarget(resolveToolTarget(p.Target, p.Profile, p.Host))
-			}
-			return out, false, err
+			return out, err
 		})
 }
 
@@ -292,12 +285,12 @@ func (s *Server) runBatchExec(ctx context.Context, in execInput) (*mcp.CallToolR
 		func() (string, string, string, error) {
 			return target, fmt.Sprintf("Execute %d commands", len(in.Cmds)), "$ " + strings.Join(in.Cmds, "\n$ "), nil
 		},
-		func() (string, bool, error) {
+		func() (string, error) {
 			return s.execBatchCommands(ctx, in)
 		})
 }
 
-func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, bool, error) {
+func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, error) {
 	_, _, _, limit := s.store.FastLimits()
 	projRoot := s.store.ProjectRoot()
 	t0 := time.Now()
@@ -317,7 +310,6 @@ func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, b
 		}, projRoot)
 		return cmdRes{cmd: cmd, out: out, err: err, ms: time.Since(st).Milliseconds()}
 	})
-	s.invalidateForTarget(resolveToolTarget(in.Target, in.Profile, in.Host))
 	var sb strings.Builder
 	errs := 0
 	for _, r := range res {
@@ -331,9 +323,9 @@ func (s *Server) execBatchCommands(ctx context.Context, in execInput) (string, b
 	s.hub.Log(telemetry.LevelInfo, "CONC", "exec batch done cmds=%d errs=%d (%dms)", len(in.Cmds), errs, time.Since(t0).Milliseconds())
 	body := formatBatchHeader("exec", len(in.Cmds), errs) + sb.String()
 	if errs == len(in.Cmds) && errs > 0 {
-		return "", false, fmt.Errorf("%s", body)
+		return "", fmt.Errorf("%s", body)
 	}
-	return body, false, nil
+	return body, nil
 }
 
 func (s *Server) handleBatch(ctx context.Context, in batchInput) (*mcp.CallToolResult, any, error) {
@@ -346,21 +338,21 @@ func (s *Server) handleBatch(ctx context.Context, in batchInput) (*mcp.CallToolR
 		return errResult(err.Error()), nil, nil
 	}
 	target := fmt.Sprintf("dag(%d steps)", len(steps))
-	return s.runTool(ctx, "batch", target, in, false, nil, func() (string, bool, error) {
+	return s.runTool(ctx, "batch", target, in, false, nil, func() (string, error) {
 		_, _, _, limit := s.store.FastLimits()
 		t0 := time.Now()
 		s.hub.Log(telemetry.LevelInfo, "CONC", "DAG batch start steps=%d workers=%d fail_fast=%v", len(steps), limit, in.FailFast)
 		nestedCtx := context.WithValue(ctx, inBatchCtxKey, true)
 		results, runErr := scheduler.RunDAG(nestedCtx, limit, in.FailFast, steps)
 		if runErr != nil {
-			return "", false, runErr
+			return "", runErr
 		}
 		s.hub.Log(telemetry.LevelInfo, "CONC", "DAG batch done steps=%d (%dms)", len(steps), time.Since(t0).Milliseconds())
 		out, failed := formatBatchResults(results)
 		if failed == len(results) && failed > 0 {
-			return "", false, fmt.Errorf("%s", out)
+			return "", fmt.Errorf("%s", out)
 		}
-		return out, false, nil
+		return out, nil
 	})
 }
 

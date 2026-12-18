@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"cleanrelay/internal/auth"
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
@@ -38,21 +37,20 @@ func newBenchServer(b *testing.B) *Server {
 	}
 	hub, _ := telemetry.NewHub("info", false, true, "")
 	b.Cleanup(hub.Close)
-	c := cache.New(16, nil)
-	fsSvc := fsops.NewService(st, c)
+	fsSvc := fsops.NewService(st)
 	execMgr := execx.NewManager(nil)
 	b.Cleanup(execMgr.StopAll)
 	gm := gate.NewManager(hub)
 	am := auth.NewManager(home, "bench-tok", nil)
 	eval := safety.NewEvaluator(home, safety.DefaultPolicy())
 	sysCol := sysinfo.NewCollector()
-	return New(st, hub, c, fsSvc, execMgr, gm, am, eval, sysCol)
+	return New(st, hub, fsSvc, execMgr, gm, am, eval, sysCol)
 }
 
-func BenchmarkMCPReadCached(b *testing.B) {
+func BenchmarkMCPReadDirect(b *testing.B) {
 	srv := newBenchServer(b)
 	payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.go"}}}`)
-	// Warm session & cache
+	// Warm session
 	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")

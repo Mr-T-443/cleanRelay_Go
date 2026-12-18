@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"cleanrelay/internal/auth"
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
@@ -40,15 +39,15 @@ import (
 )
 
 type benchSuite struct {
-	server     *httptest.Server
-	client     *http.Client
-	token      string
-	admin      string
-	inboxQueue *inbox.Queue
-	histStore  *history.Store
-	verMu      sync.RWMutex
-	cachedVer  string
-	cleanup    func()
+	server       *httptest.Server
+	client       *http.Client
+	token        string
+	admin        string
+	inboxQueue   *inbox.Queue
+	histStore    *history.Store
+	verMu        sync.RWMutex
+	stateVersion string
+	cleanup      func()
 }
 
 type scenarioResult struct {
@@ -104,7 +103,7 @@ func main() {
 		name string
 		fn   func(*http.Client) error
 	}{
-		{"mcp_read_cached", suite.callMCPRead},
+		{"mcp_read", suite.callMCPRead},
 		{"mcp_batch_read_4x", suite.callMCPBatchRead},
 		{"mcp_search_literal", suite.callMCPSearch},
 		{"mcp_manage_status", suite.callMCPStatus},
@@ -173,8 +172,7 @@ func bootIsolatedSuite(withHistory bool) (*benchSuite, error) {
 	red := security.NewRedactor(st.Secrets()...)
 	hub, _ := telemetry.NewHub("error", false, true, "")
 	hub.SetRedactor(red.Scrub)
-	wsCache := cache.New(16, nil)
-	fsSvc := fsops.NewService(st, wsCache)
+	fsSvc := fsops.NewService(st)
 	execMgr := execx.NewManager(nil)
 	gateMgr := gate.NewManager(hub)
 	authMgr := auth.NewManager(home, st.Token(), nil)
@@ -191,12 +189,12 @@ func bootIsolatedSuite(withHistory bool) (*benchSuite, error) {
 	}
 	q := inbox.New(nil, red.Scrub)
 
-	mcpSrv := mcpserver.New(st, hub, wsCache, fsSvc, execMgr, gateMgr, authMgr, eval, sysCol)
+	mcpSrv := mcpserver.New(st, hub, fsSvc, execMgr, gateMgr, authMgr, eval, sysCol)
 	mcpSrv.SetRedactor(red)
 	mcpSrv.SetHistory(hist)
 	mcpSrv.SetInbox(q)
 
-	uiSrv := webui.NewServer(9494, st, hub, wsCache, gateMgr, execMgr, tunMgr, authMgr, mcpSrv, eval, sysCol)
+	uiSrv := webui.NewServer(9494, st, hub, gateMgr, execMgr, tunMgr, authMgr, mcpSrv, eval, sysCol)
 	uiSrv.SetRedactor(red)
 	uiSrv.SetHistory(hist)
 	uiSrv.SetInbox(q)
@@ -282,7 +280,7 @@ func percentile(sorted []int64, pct int) int64 {
 	if len(sorted) == 0 {
 		return 0
 	}
-	idx := (len(sorted)*pct + 99) / 100 - 1
+	idx := (len(sorted)*pct+99)/100 - 1
 	return sorted[max(0, min(idx, len(sorted)-1))]
 }
 
@@ -384,7 +382,7 @@ func (b *benchSuite) callWebUIState304(c *http.Client) error {
 
 func (b *benchSuite) fetchStateVer(c *http.Client) string {
 	b.verMu.RLock()
-	v := b.cachedVer
+	v := b.stateVersion
 	b.verMu.RUnlock()
 	if v != "" {
 		return v
@@ -403,7 +401,7 @@ func (b *benchSuite) fetchStateVer(c *http.Client) string {
 	_ = resp.Body.Close()
 	v = resp.Header.Get("X-State-Ver")
 	b.verMu.Lock()
-	b.cachedVer = v
+	b.stateVersion = v
 	b.verMu.Unlock()
 	return v
 }

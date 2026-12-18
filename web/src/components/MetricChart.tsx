@@ -35,12 +35,13 @@ export function MetricChart({
   const configRef = useRef(seriesConfig);
   configRef.current = seriesConfig;
 
+  const ready = timestamps.length > 1 && timestamps[0] < timestamps[timestamps.length-1];
   const yMin = yRange?.[0];
   const yMax = yRange?.[1];
 
   useEffect(() => {
     const el = hostRef.current;
-    if (!el) return;
+    if (!el || !ready) return;
 
     const styles = getComputedStyle(document.documentElement);
     const gridColor = styles.getPropertyValue('--chart-grid').trim() || 'rgba(148,163,184,0.12)';
@@ -105,21 +106,21 @@ export function MetricChart({
       plotRef.current?.destroy();
       plotRef.current = null;
     };
-  }, [theme, height, yMin, yMax]);
+  }, [ready, theme, height, yMin, yMax]);
 
   useEffect(() => {
     if (!plotRef.current || timestamps.length === 0) return;
     plotRef.current.setData([timestamps, ...seriesData] as uPlot.AlignedData);
-  }, [timestamps, seriesData]);
+  }, [timestamps, seriesData, ready, theme, height, yMin, yMax]);
 
   return (
     <div
       className="rounded-xl border p-4"
       style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
     >
-      <div className="mb-2.5 flex items-center justify-between gap-2">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+          <h3 className="text-sm font-semibold" style={{ color: 'var(--text-secondary)' }}>
             {title}
           </h3>
           <div className="hidden items-center gap-2 sm:flex">
@@ -137,6 +138,7 @@ export function MetricChart({
           </span>
         )}
       </div>
+      {!ready && <div className="grid place-items-center text-xs" style={{height, color:'var(--text-muted)'}}>Waiting for live samples…</div>}
       <div ref={hostRef} className="w-full overflow-hidden" />
     </div>
   );

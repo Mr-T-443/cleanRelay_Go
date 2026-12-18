@@ -44,7 +44,6 @@ Security & Execution:
 Workspace & Performance:
   -config string                  Path to config.ini [env: CLEANRELAY_CONFIG]
   -data-dir string                Data directory (default ~/.cleanrelay) [env: CLEANRELAY_DATA_DIR]
-  -cache-mb int                   Workspace LRU cache memory cap in MB (default 64)
   -max-concurrency int            Max parallel worker pool size (default 8, range 1-64)
   -system-instructions-file path  Load persistent AI instructions from file
   -system-instructions text       Inline persistent AI instructions text

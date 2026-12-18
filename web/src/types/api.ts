@@ -10,13 +10,6 @@ export interface SafetyPolicy {
   strict_git: boolean;
 }
 
-export interface IndexedPath {
-  path: string;
-  enabled: boolean;
-  watch: boolean;
-  exclude_globs?: string[];
-  max_depth?: number;
-}
 
 export interface SSHProfile {
   name: string;
@@ -34,10 +27,6 @@ export interface SSHProfile {
   connect_timeout_sec?: number;
   insecure_host_key?: boolean;
   description?: string;
-  cache_enabled?: boolean;
-  cache_ttl_sec?: number;
-  indexed_paths?: IndexedPath[];
-  exclude_globs?: string[];
 }
 
 export interface SSHTestResult {
@@ -61,8 +50,6 @@ export interface Settings {
   protect_data_dir?: boolean;
   allow_sudo?: boolean;
   sudo_command?: string;
-  cache_mb: number;
-  indexed_paths?: IndexedPath[];
   max_concurrency: number;
   max_file_size_bytes: number;
   max_output_chars: number;
@@ -242,65 +229,6 @@ export interface StatsSnapshot {
   total_cost_usd: number;
 }
 
-export interface HotFile {
-  path: string;
-  hits: number;
-  bytes: number;
-}
-
-export interface RootCacheStatus {
-  path: string;
-  enabled: boolean;
-  watch: boolean;
-  status: string;
-  files: number;
-  exclude_globs?: string[];
-  max_depth?: number;
-  error?: string;
-}
-
-export interface TargetCacheMetrics {
-  target: string;
-  mode: string;
-  enabled: boolean;
-  ttl_sec?: number;
-  files: number;
-  indexed_files: number;
-  bytes_used: number;
-  hits: number;
-  misses: number;
-  hit_rate: number;
-  watched_dirs?: number;
-  watch_truncated?: boolean;
-  last_indexed_at?: string;
-  roots?: RootCacheStatus[];
-}
-
-export interface CacheMetrics {
-  files: number;
-  dirs: number;
-  trees: number;
-  indexed_files?: number;
-  watch_root?: string;
-  watched_dirs?: number;
-  watch_truncated?: boolean;
-  last_indexed_at?: string;
-  bytes_used: number;
-  bytes_cap: number;
-  hits: number;
-  misses: number;
-  hit_rate: number;
-  evictions: number;
-  auto_invalidations: number;
-  stale_bypassed?: number;
-  manual_refreshes: number;
-  avg_hit_us: number;
-  avg_miss_us: number;
-  watcher_active: boolean;
-  hot_files: HotFile[];
-  targets?: TargetCacheMetrics[];
-}
-
 export interface ClientRecord {
   service?: string;
   id: string;
@@ -461,7 +389,6 @@ export interface HistoryEntrySummary {
   decision?: string;
   error_code?: string;
   working_dir?: string;
-  cache_hit?: boolean;
 }
 
 export interface HistoryEntryRecord {
@@ -479,7 +406,6 @@ export interface HistoryEntryRecord {
   decision?: string;
   error_code?: string;
   working_dir?: string;
-  cache_hit?: boolean;
 }
 
 export interface HistoryTerminalSession {
@@ -591,7 +517,6 @@ export interface AuditEntry {
   ms: number;
   gate_wait_ms?: number;
   exec_ms?: number;
-  cache_hit?: boolean;
   usage?: UsageMetrics;
 }
 
@@ -666,7 +591,6 @@ export interface DashboardState {
   stats: StatsSnapshot;
   history_stats?: HistoryStats;
   inbox?: InboxSnapshot;
-  cache: CacheMetrics;
   clients: ClientRecord[];
   tools: ToolDescriptor[];
   tool_metrics: ToolMetric[];
@@ -686,7 +610,6 @@ export interface LiveTickPayload {
   sample: TelemetryPoint;
   stats: StatsSnapshot;
   history_stats?: HistoryStats;
-  cache: CacheMetrics;
   sessions: number;
   sse_subscribers: number;
 }

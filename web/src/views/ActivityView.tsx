@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   Activity, Pause, Play, Search, SlidersHorizontal, RotateCcw,
   ChevronDown,
@@ -14,7 +14,7 @@ import {
   WrapText,
 } from 'lucide-react';
 import { previewRequest } from '../lib/preview';
-import { CommandPreview } from '../components/RequestPreview';
+import { CommandPreview, RequestPreview } from '../components/RequestPreview';
 import { SyntaxCode } from '../components/SyntaxCode';
 import { apiRequest, copyToClipboard, formatBytes, formatCount, statusTone } from '../lib/api';
 import type { AuditEntry, DashboardState, ToolMetric, UsageMetrics } from '../types/api';
@@ -25,7 +25,7 @@ interface ActivityViewProps {
   onRefresh?: () => void;
 }
 
-type FilterKind = 'all' | 'ok' | 'errors' | 'approval' | 'ssh' | 'cache';
+type FilterKind = 'all' | 'ok' | 'errors' | 'approval' | 'ssh';
 type DetailTab = 'overview' | 'request' | 'command' | 'response' | 'raw';
 
 function formatTokenCell(total: number, actual: number, estimated: number) {
@@ -48,83 +48,109 @@ function toolAccent(tool: string): { bg: string; fg: string } {
   switch (tool) {
     case 'read':
     case 'search':
-      return { bg: 'rgba(56,189,248,0.14)', fg: '#38bdf8' };
+      return { bg: 'rgba(56,189,248,0.14)', fg: 'var(--tool-read)' };
     case 'write':
     case 'manage':
-      return { bg: 'rgba(245,158,11,0.16)', fg: '#fbbf24' };
+      return { bg: 'rgba(245,158,11,0.16)', fg: 'var(--tool-write)' };
     case 'exec':
     case 'batch':
-      return { bg: 'rgba(168,85,247,0.16)', fg: '#c084fc' };
+      return { bg: 'rgba(168,85,247,0.16)', fg: 'var(--tool-exec)' };
     case 'history':
-      return { bg: 'rgba(20,184,166,0.16)', fg: '#2dd4bf' };
+      return { bg: 'rgba(20,184,166,0.16)', fg: 'var(--accent)' };
     default:
-      return { bg: 'rgba(148,163,184,0.16)', fg: '#cbd5e1' };
+      return { bg: 'rgba(148,163,184,0.16)', fg: 'var(--text-secondary)' };
   }
 }
 
+type Arguments = Record<string, unknown>;
+
+function readSummary(a: Arguments){
+  if (Array.isArray(a.paths) && a.paths.length > 0) return `${a.paths.length} files (${String(a.paths[0])}${a.paths.length > 1 ? ', ...' : ''})`;
+  const p = String(a.path || '.');
+  if (a.tree) return `tree ${p}`;
+  if (a.start || a.end) return `${p} (L${a.start ?? 1}-${a.end ?? 'end'})`;
+  return p;
+}
+
+function writeSummary(a: Arguments, entry: AuditEntry){
+  if (Array.isArray(a.files) && a.files.length > 0) return `write ${a.files.length} files`;
+  const p = String(a.path || '');
+  const tag = a.dry_run ? ' [dry-run]' : a.edits ? ` (${Array.isArray(a.edits) ? a.edits.length : 1} edits)` : '';
+  return `${p}${tag}` || entry.target;
+}
+
+function searchSummary(a: Arguments){
+  const q = String(a.query || '');
+  const g = a.glob ? ` (${String(a.glob)})` : '';
+  return `"${q}"${g}`;
+}
+
+function execSummary(a: Arguments, entry: AuditEntry){
+  if (Array.isArray(a.cmds) && a.cmds.length > 0) return `${a.cmds.length} commands: ${String(a.cmds[0])}`;
+  if (a.action && a.action !== 'run') return `${String(a.action)} ${String(a.id || a.cmd || '')}`.trim();
+  return String(a.cmd || entry.target || '');
+}
+
+function batchSummary(a: Arguments){
+  const n = Array.isArray(a.steps) ? a.steps.length : 0;
+  return `${n} DAG step(s)${a.fail_fast ? ' [fail-fast]' : ''}`;
+}
+
+function manageSummary(a: Arguments){
+  return `${String(a.op || '')} ${String(a.path || (Array.isArray(a.args) ? a.args.join(' ') : ''))}`.trim();
+}
+
+function historySummary(a: Arguments){
+  return `${String(a.op || '')} ${String(a.query || a.id || '')}`.trim();
+}
+
+const summaries: Record<string, (args: Arguments, entry: AuditEntry) => string> = {
+  read: readSummary, write: writeSummary, search: searchSummary, exec: execSummary,
+  batch: batchSummary, manage: manageSummary, history: historySummary,
+};
+
 function summarizeCall(entry: AuditEntry): string {
+  const fallback = entry.target || entry.error || entry.args;
   try {
-    const a = JSON.parse(entry.args || '{}') as Record<string, unknown>;
-    switch (entry.tool) {
-      case 'read': {
-        if (Array.isArray(a.paths) && a.paths.length > 0) return `${a.paths.length} files (${String(a.paths[0])}${a.paths.length > 1 ? ', ...' : ''})`;
-        const p = String(a.path || '.');
-        if (a.tree) return `tree ${p}`;
-        if (a.start || a.end) return `${p} (L${a.start ?? 1}-${a.end ?? 'end'})`;
-        return p;
-      }
-      case 'write': {
-        if (Array.isArray(a.files) && a.files.length > 0) return `write ${a.files.length} files`;
-        const p = String(a.path || '');
-        const tag = a.dry_run ? ' [dry-run]' : a.edits ? ` (${Array.isArray(a.edits) ? a.edits.length : 1} edits)` : '';
-        return `${p}${tag}` || entry.target;
-      }
-      case 'search': {
-        const q = String(a.query || '');
-        const g = a.glob ? ` (${String(a.glob)})` : '';
-        return `"${q}"${g}`;
-      }
-      case 'exec': {
-        if (Array.isArray(a.cmds) && a.cmds.length > 0) return `${a.cmds.length} commands: ${String(a.cmds[0])}`;
-        if (a.action && a.action !== 'run') return `${String(a.action)} ${String(a.id || a.cmd || '')}`.trim();
-        return String(a.cmd || entry.target || '');
-      }
-      case 'batch': {
-        const n = Array.isArray(a.steps) ? a.steps.length : 0;
-        return `${n} DAG step(s)${a.fail_fast ? ' [fail-fast]' : ''}`;
-      }
-      case 'manage':
-        return `${String(a.op || '')} ${String(a.path || (Array.isArray(a.args) ? a.args.join(' ') : ''))}`.trim();
-      case 'history':
-        return `${String(a.op || '')} ${String(a.query || a.id || '')}`.trim();
-    }
+    if (!Object.hasOwn(summaries,entry.tool)) return fallback;
+    return summaries[entry.tool](JSON.parse(entry.args || '{}'),entry);
   } catch {
-    // Fall back below
+    return fallback;
   }
-  return entry.target || entry.error || entry.args;
 }
 
 interface ActivityRowProps {
   summary: AuditEntry;
-  fullEntry?: AuditEntry;
   isOpen: boolean;
-  isLoadingFull: boolean;
   onToggle: (entry: AuditEntry) => void;
-  onLoadFull: (id: string) => void;
   onCopy: (label: string, text: string) => void;
 }
 
 const ActivityRow = memo(function ActivityRow({
   summary,
-  fullEntry,
   isOpen,
-  isLoadingFull,
   onToggle,
-  onLoadFull,
   onCopy,
 }: ActivityRowProps) {
   const [tab, setTab] = useState<DetailTab>('overview');
   const [wrap, setWrap] = useState(true);
+  const [fullEntry,setFullEntry]=useState<AuditEntry>();
+  const [attempt,retry]=useState(0);
+  const [isLoadingFull,setLoading]=useState(false);
+  const [detailError,setDetailError]=useState(false);
+  const loadFull=()=>retry(n=>n+1);
+  const clipped=summary.args_clipped || summary.result_clipped;
+  useEffect(()=>{
+    if (!isOpen || !clipped) return;
+    let active=true;
+    setLoading(true);
+    setDetailError(false);
+    apiRequest<{entry:AuditEntry}>('/api/audit/'+encodeURIComponent(summary.id))
+      .then(({entry})=>{ if(active) setFullEntry(entry) })
+      .catch(()=>{ if(active) setDetailError(true) })
+      .finally(()=>{ if(active) setLoading(false) });
+    return ()=>{active=false};
+  },[isOpen,clipped,summary.id,summary.status,attempt]);
   const entry = fullEntry ?? summary;
   const preview = useMemo(() => previewRequest(isOpen ? entry.args : ''), [isOpen, entry.args]);
   const raw = isOpen ? ['=== REQUEST ===', entry.args, '', '=== RESPONSE ===', entry.result ?? entry.error ?? ''].join('\n') : '';
@@ -143,9 +169,6 @@ const ActivityRow = memo(function ActivityRow({
                 {formatCount(tok.inVal)}/{formatCount(tok.outVal)}t
               </span>
             )}
-            {entry.cache_hit && (
-              <span className="rounded bg-teal-500/20 px-1 py-0.5 text-[10px] font-bold text-teal-300">HIT</span>
-            )}
             <span>{entry.status === 'running' || entry.status === 'waiting_approval' ? '...' : `${entry.ms}ms`}</span>
           </span>
     );
@@ -163,7 +186,7 @@ const ActivityRow = memo(function ActivityRow({
         <button
           type="button"
           onClick={() => onToggle(summary)}
-          aria-expanded={isOpen} className="call-row"
+          aria-expanded={isOpen} className="call-row" data-tone={tone}
         >
           {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
           <span className="font-mono-code tabular-nums" style={{ color: 'var(--text-muted)' }}>
@@ -185,9 +208,9 @@ const ActivityRow = memo(function ActivityRow({
           <span className="min-w-0">
             <span className="flex items-center gap-2">
               <strong className="truncate">{sourceLabel(entry)}</strong>
-              <span className="truncate text-[11px]" style={{color:'var(--text-secondary)'}}>{entry.ssh_profile || entry.device || 'local'} · {entry.model_id || 'unknown'}</span>
+              <span className="truncate text-[11px]" style={{color:'var(--text-secondary)'}}>{entry.ssh_profile || entry.device || 'local'} {entry.model_id && entry.model_id !== 'unknown' && '· ' + entry.model_id}</span>
             </span>
-            <span className="block truncate font-mono-code" style={{color: entry.error ? 'var(--danger)' : 'var(--text-secondary)'}}>
+            <span className="block truncate" style={{color: entry.error ? 'var(--danger)' : 'var(--text-secondary)'}}>
               {entry.error || summaryText || entry.descrip}
             </span>
           </span>
@@ -200,18 +223,13 @@ const ActivityRow = memo(function ActivityRow({
   function renderTabs() {
     return (
       <>
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="segmented">
           {(['overview', 'request', ...(preview.command ? ['command'] : []), 'response', 'raw'] as DetailTab[]).map((dt) => (
             <button
               key={dt}
               type="button"
               onClick={() => setTab(dt)}
-              className="rounded-md border px-2.5 py-1 text-[11px] font-semibold capitalize cursor-pointer"
-              style={{
-                backgroundColor: tab === dt ? 'var(--accent-strong)' : 'var(--bg-elevated)',
-                borderColor: tab === dt ? 'var(--accent)' : 'var(--border-subtle)',
-                color: tab === dt ? '#fff' : 'var(--text-secondary)',
-              }}
+              aria-pressed={tab === dt}
             >
               {dt === 'request' ? preview.format : dt}
             </button>
@@ -221,10 +239,11 @@ const ActivityRow = memo(function ActivityRow({
               <Loader2 className="h-3 w-3 animate-spin" /> Loading full payload...
             </span>
           )}
+          {detailError && <span role="alert">Full payload unavailable</span>}
           {(summary.args_clipped || summary.result_clipped) && !fullEntry && !isLoadingFull && (
             <button
               type="button"
-              onClick={() => onLoadFull(summary.id)}
+              onClick={() => loadFull()}
               className="ml-2 text-[11px] text-sky-400 underline cursor-pointer"
             >
               Load un-truncated
@@ -260,7 +279,7 @@ const ActivityRow = memo(function ActivityRow({
             }
             className="flex items-center gap-1 text-[11px] text-sky-400 hover:underline cursor-pointer"
           >
-            <Copy className="h-3 w-3" /> Copy {tab === "overview" ? preview.format : tab}
+            <Copy className="h-3 w-3" /> Copy {tab === "overview" || tab === "request" ? preview.format : tab}
           </button>
         </div>
       </>
@@ -297,7 +316,7 @@ const ActivityRow = memo(function ActivityRow({
           <span>Task <strong>{entry.task_id}</strong></span>
           <span>Model <strong>{entry.model_id || entry.usage?.model || 'unknown'}</strong></span>
           <span>{entry.descrip}</span>
-          <span>Mode: <strong>{entry.mode}</strong></span>
+          {entry.mode && <span>Mode <strong>{entry.mode}</strong></span>}
           {entry.decision && <span>Decision: <strong>{entry.decision}</strong></span>}
           <span>Exec: <strong>{entry.exec_ms ?? 0}ms</strong></span>
           <span>Gate: <strong>{entry.gate_wait_ms ?? 0}ms</strong></span>
@@ -340,15 +359,17 @@ const ActivityRow = memo(function ActivityRow({
       <>
         {tab === 'overview' && (
           <div className="space-y-2.5">
-            {renderCallFacts()}
-
-            {renderLocation()}
+            <details className="call-meta">
+              <summary>{entry.descrip || 'Call details'} <span>Details</span></summary>
+              {renderCallFacts()}
+              {renderLocation()}
+            </details>
 
             <div>
               <div className="mb-1 font-semibold" style={{ color: 'var(--text-muted)' }}>
                 Arguments · {preview.format}
               </div>
-              <SyntaxCode text={preview.text} mode="raw" wrap={wrap} maxHeightClass="max-h-56" />
+              <RequestPreview preview={preview} wrap={wrap} compact />
             </div>
 
             {entry.result && (
@@ -370,7 +391,7 @@ const ActivityRow = memo(function ActivityRow({
       <>
         {tab === 'command' && <CommandPreview command={preview.command} wrap={wrap} />}
         {tab === 'request' && (
-          <SyntaxCode text={preview.text} mode="raw" wrap={wrap} maxHeightClass="max-h-[32rem]" />
+          <RequestPreview preview={preview} wrap={wrap} />
         )}
 
         {tab === 'response' && (
@@ -396,14 +417,13 @@ const ActivityRow = memo(function ActivityRow({
 
   return (
     <div
-      className="overflow-hidden rounded-lg border"
-      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+      className="call-item"
     >
       {renderSummary()}
 
       {isOpen && (
         <div
-          className="space-y-2.5 border-t p-3 text-xs"
+          className="call-body space-y-3 text-xs"
           style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -441,8 +461,7 @@ function matchesKind(a: AuditEntry, kind: FilterKind) {
     case 'ok': return ['allowed', 'approved'].includes(a.status);
     case 'errors': return ['error', 'timeout'].includes(a.status);
     case 'approval': return ['waiting_approval', 'approved', 'denied', 'blocked_safety', 'blocked_jail', 'blocked_readonly'].includes(a.status);
-    case 'ssh': return Boolean(a.ssh_profile || a.ssh_target || a.device !== 'local');
-    case 'cache': return a.cache_hit;
+    case 'ssh': return Boolean(a.ssh_profile || a.ssh_target || (a.device && a.device !== 'local'));
     default: return true;
   }
 }
@@ -469,8 +488,6 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
   const [projectFilter, setProjectFilter] = useState('all');
   const [query, setQuery] = useState('');
   const [openIds, setOpenIds] = useState<Set<string>>(new Set());
-  const [fullCache, setFullCache] = useState<Record<string, AuditEntry>>({});
-  const [loadingIds, setLoadingIds] = useState<Set<string>>(new Set());
 
   const filterOptions = useMemo(() => {
     const devices = new Set<string>(['local']);
@@ -532,36 +549,13 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
     return slowFirst ? matches.sort((a,b) => b.ms - a.ms) : matches;
   }, [entries, service, slowFirst, filter, toolFilter, deviceFilter, sshFilter, sessionFilter, projectFilter, query]);
 
-  async function loadFullEntry(id: string) {
-    if (fullCache[id] || loadingIds.has(id)) return;
-    setLoadingIds((prev) => new Set(prev).add(id));
-    try {
-      const res = await apiRequest<{ entry: AuditEntry }>(`/api/audit/${encodeURIComponent(id)}`);
-      if (res.entry) {
-        setFullCache((prev) => ({ ...prev, [id]: res.entry }));
-      }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to load full MCP payload', 'error');
-    } finally {
-      setLoadingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
-    }
-  }
-
   function toggleOpen(entry: AuditEntry) {
-    const willOpen = !openIds.has(entry.id);
     setOpenIds((prev) => {
       const next = new Set(prev);
       if (next.has(entry.id)) next.delete(entry.id);
       else next.add(entry.id);
       return next;
     });
-    if (willOpen && (entry.args_clipped || entry.result_clipped)) {
-      void loadFullEntry(entry.id);
-    }
   }
 
   function expandAll() {
@@ -599,16 +593,21 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
     try {
       await apiRequest('/api/audit/clear', {});
       setOpenIds(new Set());
-      setFullCache({}); setSnapshot(null);
+      setSnapshot(null);
       onNotify('Execution history cleared', 'ok');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Clear failed', 'error');
     }
   }
 
-  function renderToolRow(t: { name: string; description: string; mode: string }, m?: ToolMetric) {
+  function toolTokens(m?: ToolMetric) {
     const inCell = formatTokenCell(m?.input_tokens ?? 0, m?.actual_input_tokens ?? 0, m?.estimated_input_tokens ?? 0);
     const outCell = formatTokenCell(m?.output_tokens ?? 0, m?.actual_output_tokens ?? 0, m?.estimated_output_tokens ?? 0);
+    return { inCell, outCell };
+  }
+
+  function renderToolRow(t: { name: string; description: string; mode: string }, m?: ToolMetric) {
+    const {inCell,outCell}=toolTokens(m);
     const accent = toolAccent(t.name);
     return (
       <tr key={t.name}>
@@ -678,7 +677,7 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
           >
             <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
               {perfExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-              MCP Tool Performance ({state.tools.length} Tools)
+              Performance by tool
             </span>
             <div className="flex flex-wrap items-center gap-3 font-mono-code text-xs tabular-nums">
               <span>Calls: <strong>{totals.calls}</strong></span>
@@ -724,14 +723,14 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
   function renderSearch() {
     return (
       <>
-        <div className="activity-search">
+        <div className="activity-search" data-open={advanced}>
           <label><Search size={16}/><input type="search" value={query} aria-label="Search activity"
-            onChange={e => setQuery(e.target.value)} placeholder="Search commands, errors, tasks or models" /></label>
-          <select aria-label="Filter source" value={service} onChange={e => setService(e.target.value)}>
+            onChange={e => setQuery(e.target.value)} placeholder="Search activity…" /></label>
+          <select aria-label="Filter source" data-filtered={service !== "all"} value={service} onChange={e => setService(e.target.value)}>
             <option value="all">All sources</option>
             {sources.map(name => <option key={name} value={name}>{name}</option>)}
           </select>
-          <select aria-label="Sort calls" value={slowFirst ? 'slow' : 'new'} onChange={e=>setSlowFirst(e.target.value==='slow')}>
+          <select aria-label="Sort calls" data-filtered={slowFirst} value={slowFirst ? 'slow' : 'new'} onChange={e=>setSlowFirst(e.target.value==='slow')}>
             <option value="new">Newest first</option><option value="slow">Slowest first</option>
           </select>
           <button className="relay-button" aria-expanded={advanced} onClick={()=>setAdvanced(!advanced)}>
@@ -740,20 +739,15 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
           <button className="relay-button" onClick={resetFilters} title="Reset all filters"><RotateCcw size={14}/> Reset</button>
         </div>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(['all', 'ok', 'errors', 'approval', 'ssh', 'cache'] as FilterKind[]).map((f) => (
+          <div className="segmented">
+            {(['all', 'ok', 'errors', 'approval', 'ssh'] as FilterKind[]).map((f) => (
               <button
                 key={f}
                 type="button"
                 onClick={() => setFilter(f)}
-                className="rounded-lg border px-2.5 py-1 text-xs font-medium capitalize cursor-pointer"
-                style={{
-                  backgroundColor: filter === f ? 'var(--accent-strong)' : 'var(--bg-elevated)',
-                  borderColor: filter === f ? 'var(--accent)' : 'var(--border-subtle)',
-                  color: filter === f ? '#fff' : 'var(--text-secondary)',
-                }}
+                aria-pressed={filter === f}
               >
-                {f === 'errors' ? 'Errors (' + failures + ')' : f}
+                {f === 'errors' ? 'Errors (' + failures + ')' : f === 'ssh' ? 'SSH' : f}
               </button>
             ))}
             <span className="ml-1 font-mono-code text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
@@ -761,7 +755,7 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="bulk-actions flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={visibleEntries.length === 0 || allExpanded}
@@ -797,7 +791,7 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
   function renderEntries() {
     return (
       <>
-        <div className="space-y-1.5">
+        <div className="call-list">
           {filtered.length === 0 ? (
             <div className="py-8 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
               {entries.length ? 'No matching calls.' : 'Waiting for the first tool call.'}
@@ -806,13 +800,10 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
           ) : (
             visibleEntries.map((summary) => (
               <ActivityRow
-                key={summary.id}
+                key={summary.id + (openIds.has(summary.id) ? ':open' : ':closed')}
                 summary={summary}
-                fullEntry={fullCache[summary.id]}
                 isOpen={openIds.has(summary.id)}
-                isLoadingFull={loadingIds.has(summary.id)}
                 onToggle={toggleOpen}
-                onLoadFull={(id) => void loadFullEntry(id)}
                 onCopy={(label, text) => void copyPayload(label, text)}
               />
             ))
@@ -872,10 +863,9 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
           </div>
         </section>
       )}
-      {renderPerformance()}
 
       <section
-        className="rounded-xl border p-4"
+        className="feed rounded-xl border p-4"
         style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
       >
         {renderSearch()}
@@ -954,6 +944,7 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
         </div>}
         {renderEntries()}
       </section>
+      {renderPerformance()}
     </div>
   );
 }

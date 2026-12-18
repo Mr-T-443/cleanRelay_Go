@@ -104,7 +104,6 @@ type AuditEntry struct {
 	DurationMs    int64        `json:"ms"`
 	GateWaitMs    int64        `json:"gate_wait_ms,omitempty"`
 	ExecMs        int64        `json:"exec_ms,omitempty"`
-	CacheHit      bool         `json:"cache_hit,omitempty"`
 	Usage         UsageMetrics `json:"usage,omitempty"`
 }
 
@@ -161,12 +160,6 @@ type SafetyEvent struct {
 	Reason    string `json:"reason"`
 }
 
-type secClockCache struct {
-	sec    int64
-	hms    string
-	logPfx string // "2006-01-02 15:04:05."
-}
-
 type Hub struct {
 	mu          sync.RWMutex
 	level       atomic.Int32
@@ -180,7 +173,6 @@ type Hub struct {
 	subSeq      atomic.Uint64
 	subCount    atomic.Int64
 	subNotify   chan struct{}
-	secClock    atomic.Pointer[secClockCache]
 	subs        map[uint64]chan Event
 	logSeq      atomic.Uint64
 	logs        []LogEntry
@@ -193,7 +185,7 @@ type Hub struct {
 	safety      []SafetyEvent
 	auditIdx    map[string]int
 	clients     map[string]*clientState
-	dnsCache    map[string]dnsCacheEntry
+	dnsPending  map[string]struct{}
 	toolMetrics map[string]*ToolMetric
 	scrubFn     atomic.Pointer[func(string) string]
 
@@ -226,7 +218,7 @@ func NewHub(levelStr string, jsonLogs, stdioQuiet bool, logPath string) (*Hub, e
 		audit:       make([]AuditEntry, maxAuditEntries),
 		auditIdx:    make(map[string]int, maxAuditEntries),
 		clients:     make(map[string]*clientState),
-		dnsCache:    make(map[string]dnsCacheEntry),
+		dnsPending:  make(map[string]struct{}),
 		toolMetrics: make(map[string]*ToolMetric),
 	}
 	h.SetLevel(levelStr)
@@ -352,35 +344,8 @@ func (h *Hub) WaitForSubscribers(ctx context.Context) bool {
 	}
 }
 
-func (h *Hub) cachedClock(now time.Time) *secClockCache {
-	sec := now.Unix()
-	if cur := h.secClock.Load(); cur != nil && cur.sec == sec {
-		return cur
-	}
-	var buf [24]byte
-	full := now.AppendFormat(buf[:0], "2006-01-02 15:04:05.")
-	c := &secClockCache{
-		sec:    sec,
-		hms:    string(full[11:19]),
-		logPfx: string(full),
-	}
-	h.secClock.Store(c)
-	return c
-}
-
-func (h *Hub) cachedHMS(now time.Time) string {
-	return h.cachedClock(now).hms
-}
-
 func (h *Hub) formatLogTimestamp(now time.Time) string {
-	pfx := h.cachedClock(now).logPfx
-	ms := now.Nanosecond() / 1_000_000
-	var buf [24]byte
-	n := copy(buf[:], pfx)
-	buf[n] = byte('0' + ms/100)
-	buf[n+1] = byte('0' + (ms/10)%10)
-	buf[n+2] = byte('0' + ms%10)
-	return string(buf[:n+3])
+	return now.Format("2006-01-02 15:04:05.000")
 }
 
 // HasSubscribers reports whether any live SSE/dashboard client is listening.
@@ -588,7 +553,7 @@ func (h *Hub) normalizeAuditStart(entry *AuditEntry, now time.Time) {
 		entry.ID = string(b)
 	}
 	if entry.Timestamp == "" {
-		entry.Timestamp = h.cachedHMS(now)
+		entry.Timestamp = now.Format("15:04:05")
 	}
 	if entry.Status == "" {
 		entry.Status = "running"
@@ -782,7 +747,7 @@ func (h *Hub) RecordSafety(ev SafetyEvent) {
 	ev.Target = h.scrub(ev.Target)
 	ev.Reason = h.scrub(ev.Reason)
 	if ev.Timestamp == "" {
-		ev.Timestamp = h.cachedHMS(time.Now())
+		ev.Timestamp = time.Now().Format("15:04:05")
 	}
 	if ev.Action == "block" {
 		h.safetyBlocks.Add(1)
@@ -938,9 +903,6 @@ func formatAuditOKMsg(u AuditEntry, tgt string) string {
 	b = append(b, " ("...)
 	b = strconv.AppendInt(b, u.DurationMs, 10)
 	b = append(b, "ms"...)
-	if u.CacheHit {
-		b = append(b, " · cache"...)
-	}
 	if u.GateWaitMs > 0 {
 		b = append(b, " · wait="...)
 		b = strconv.AppendInt(b, u.GateWaitMs, 10)

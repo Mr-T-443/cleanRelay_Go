@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"cleanrelay/internal/auth"
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
@@ -30,15 +31,14 @@ func newTestMCPServer(t *testing.T) (*Server, *config.Store) {
 	}
 	hub, _ := telemetry.NewHub("error", false, true, "")
 	t.Cleanup(hub.Close)
-	c := cache.New(8, nil)
-	fsSvc := fsops.NewService(st, c)
+	fsSvc := fsops.NewService(st)
 	execMgr := execx.NewManager(nil)
 	t.Cleanup(execMgr.StopAll)
 	gm := gate.NewManager(hub)
 	am := auth.NewManager(home, "tok", nil)
 	eval := safety.NewEvaluator(home, safety.DefaultPolicy())
 	sysCol := sysinfo.NewCollector()
-	return New(st, hub, c, fsSvc, execMgr, gm, am, eval, sysCol), st
+	return New(st, hub, fsSvc, execMgr, gm, am, eval, sysCol), st
 }
 
 func rpcPost(t *testing.T, srv *Server, payload string) map[string]any {
@@ -151,15 +151,15 @@ func TestParallelToolsAndBatchDAG(t *testing.T) {
 		t.Fatalf("expected parallel write success, got %q", wrTxt)
 	}
 
-	// 2. Parallel read(paths=[...]) twice -> second call hits cache
+	// 2. Parallel read(paths=[...]) after an external edit
 	_ = rpcPost(t, srv, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"paths":["a.txt","b.txt"]}}}`)
+	if err := os.WriteFile(filepath.Join(srv.store.ProjectRoot(), "a.txt"), []byte("fresh"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	rd := rpcPost(t, srv, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"paths":["a.txt","b.txt"]}}}`)
 	rdTxt := rd["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	if !strings.Contains(rdTxt, "alpha") || !strings.Contains(rdTxt, "beta") {
+	if !strings.Contains(rdTxt, "fresh") || !strings.Contains(rdTxt, "beta") {
 		t.Fatalf("expected parallel read contents, got %q", rdTxt)
-	}
-	if srv.cache.Stats().Hits == 0 {
-		t.Fatalf("expected cache hits after second parallel read, got %+v", srv.cache.Stats())
 	}
 
 	// 3. Parallel exec(cmds=[...]) & DAG batch(steps=[...])

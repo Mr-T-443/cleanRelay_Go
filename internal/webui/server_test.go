@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"cleanrelay/internal/auth"
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
@@ -36,8 +35,7 @@ func newTestWebUIOnPort(t *testing.T, port int) (http.Handler, string) {
 	}
 	hub, _ := telemetry.NewHub("error", false, true, "")
 	t.Cleanup(hub.Close)
-	c := cache.New(8, nil)
-	fsSvc := fsops.NewService(st, c)
+	fsSvc := fsops.NewService(st)
 	em := execx.NewManager(nil)
 	t.Cleanup(em.StopAll)
 	gm := gate.NewManager(hub)
@@ -45,8 +43,8 @@ func newTestWebUIOnPort(t *testing.T, port int) (http.Handler, string) {
 	am := auth.NewManager(home, "tok123", func(r *http.Request) string { return "http://127.0.0.1:9494" })
 	eval := safety.NewEvaluator(home, safety.DefaultPolicy())
 	sysCol := sysinfo.NewCollector()
-	ms := mcpserver.New(st, hub, c, fsSvc, em, gm, am, eval, sysCol)
-	return NewServer(port, st, hub, c, gm, em, tm, am, ms, eval, sysCol).Handler(), am.AdminSecret()
+	ms := mcpserver.New(st, hub, fsSvc, em, gm, am, eval, sysCol)
+	return NewServer(port, st, hub, gm, em, tm, am, ms, eval, sysCol).Handler(), am.AdminSecret()
 }
 
 func newTestWebUI(t *testing.T) (http.Handler, string) {
@@ -144,17 +142,16 @@ func TestLANModeAllowsPrivateAndRejectsTunnelAndPublicIP(t *testing.T) {
 	st, _ := config.Load(config.LoadOptions{ProjectDir: proj, TokenOverride: "tok123"})
 	hub, _ := telemetry.NewHub("error", false, true, "")
 	t.Cleanup(hub.Close)
-	c := cache.New(8, nil)
 	em := execx.NewManager(nil)
 	t.Cleanup(em.StopAll)
 	am := auth.NewManager(home, "tok123", nil)
 	eval := safety.NewEvaluator(home, safety.DefaultPolicy())
 	sysCol := sysinfo.NewCollector()
-	fsSvc := fsops.NewService(st, c)
+	fsSvc := fsops.NewService(st)
 	gm := gate.NewManager(hub)
 	tm := tunnel.NewManager(home, 9494, "", "", nil)
-	ms := mcpserver.New(st, hub, c, fsSvc, em, gm, am, eval, sysCol)
-	srv := NewServer(9494, st, hub, c, gm, em, tm, am, ms, eval, sysCol)
+	ms := mcpserver.New(st, hub, fsSvc, em, gm, am, eval, sysCol)
+	srv := NewServer(9494, st, hub, gm, em, tm, am, ms, eval, sysCol)
 	srv.SetLAN(true)
 	h := srv.Handler()
 
@@ -269,8 +266,7 @@ func TestTailscaleFunnelBaseURLAndSecurity(t *testing.T) {
 	}
 	hub, _ := telemetry.NewHub("error", false, true, "")
 	t.Cleanup(hub.Close)
-	c := cache.New(8, nil)
-	fsSvc := fsops.NewService(st, c)
+	fsSvc := fsops.NewService(st)
 	em := execx.NewManager(nil)
 	t.Cleanup(em.StopAll)
 	gm := gate.NewManager(hub)
@@ -279,8 +275,8 @@ func TestTailscaleFunnelBaseURLAndSecurity(t *testing.T) {
 	am := auth.NewManager(home, "tok123", func(r *http.Request) string { return srv.BaseURL(r) })
 	eval := safety.NewEvaluator(home, safety.DefaultPolicy())
 	sysCol := sysinfo.NewCollector()
-	ms := mcpserver.New(st, hub, c, fsSvc, em, gm, am, eval, sysCol)
-	srv = NewServer(9494, st, hub, c, gm, em, tm, am, ms, eval, sysCol)
+	ms := mcpserver.New(st, hub, fsSvc, em, gm, am, eval, sysCol)
+	srv = NewServer(9494, st, hub, gm, em, tm, am, ms, eval, sysCol)
 	srv.SetLAN(false)
 	tsHost := "box.tail1234.ts.net"
 	tsBase := "https://" + tsHost
@@ -342,5 +338,30 @@ func TestTailscaleFunnelBaseURLAndSecurity(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 on direct tailnet host=%s remote=%s, got %d", tc.host, tc.remote, rec.Code)
 		}
+	}
+}
+
+func TestStateReadsAreFresh(t *testing.T) {
+	h, admin := newTestWebUI(t)
+	var prev string
+	for range 2 {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9494/api/state", nil)
+		req.RemoteAddr = "127.0.0.1:55555"
+		req.Header.Set("X-Web2Pc-Admin", admin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("state: %d", rec.Code)
+		}
+		var payload struct {
+			Host struct {
+				LiveAt string `json:"live_at"`
+			} `json:"host_info"`
+			Removed json.RawMessage `json:"cache"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || payload.Removed != nil || payload.Host.LiveAt == prev {
+			t.Fatalf("unexpected state: %v, %s", err, payload.Host.LiveAt)
+		}
+		prev = payload.Host.LiveAt
 	}
 }

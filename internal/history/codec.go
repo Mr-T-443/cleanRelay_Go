@@ -184,9 +184,6 @@ func appendOptionalEntryFields(dst []byte, rec EntryRecord) []byte {
 	if rec.WorkingDir != "" {
 		dst = appendJSONFieldString(dst, `,"working_dir":`, rec.WorkingDir)
 	}
-	if rec.CacheHit {
-		dst = append(dst, `,"cache_hit":true`...)
-	}
 	return dst
 }
 
@@ -345,10 +342,6 @@ func applyFastEntryField(key, b []byte, pos int, dst *EntryRecord) (int, bool) {
 	case "elevated":
 		v, n, ok := parseFastBool(b, pos)
 		dst.Elevated = v
-		return n, ok
-	case "cache_hit":
-		v, n, ok := parseFastBool(b, pos)
-		dst.CacheHit = v
 		return n, ok
 	default:
 		return applyFastEntryStringField(key, b, pos, dst)

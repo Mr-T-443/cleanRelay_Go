@@ -144,7 +144,7 @@ perf-stat:
 profile:
 	@mkdir -p profiles
 	$(GO) test -run=^$$ -bench=BenchmarkMCP -benchtime=1s -cpuprofile=profiles/mcp.cpu -memprofile=profiles/mcp.mem ./internal/mcpserver
-	$(GO) test -run=^$$ -bench=BenchmarkFSReadCached -benchtime=1s -cpuprofile=profiles/fs.cpu -memprofile=profiles/fs.mem ./internal/fsops
+	$(GO) test -run=^$$ -bench=BenchmarkFSReadDirect -benchtime=1s -cpuprofile=profiles/fs.cpu -memprofile=profiles/fs.mem ./internal/fsops
 	$(GO) test -run=^$$ -bench=BenchmarkHistoryRecordAndSearch -benchtime=1s -cpuprofile=profiles/history.cpu -memprofile=profiles/history.mem ./internal/history
 	$(GO) tool pprof -top -nodecount=15 profiles/mcp.cpu
 	$(GO) tool pprof -top -alloc_space -nodecount=15 profiles/fs.mem
@@ -152,7 +152,7 @@ profile:
 pgo:
 	@mkdir -p profiles
 	$(GO) test -run=^$$ -bench=BenchmarkMCP -benchtime=1s -cpuprofile=profiles/mcp.pgo ./internal/mcpserver
-	$(GO) test -run=^$$ -bench=BenchmarkFSReadCached -benchtime=1s -cpuprofile=profiles/fs.pgo ./internal/fsops
+	$(GO) test -run=^$$ -bench=BenchmarkFSReadDirect -benchtime=1s -cpuprofile=profiles/fs.pgo ./internal/fsops
 	$(GO) test -run=^$$ -bench=BenchmarkHistoryRecordAndSearch -benchtime=1s -cpuprofile=profiles/hist.pgo ./internal/history
 	$(GO) run ./cmd/cr-bench -workers=8 -duration=750ms -cpuprofile=profiles/stress.pgo > /dev/null
 	$(GO) tool pprof -proto profiles/mcp.pgo profiles/fs.pgo profiles/hist.pgo profiles/stress.pgo > $(PKG)/default.pgo

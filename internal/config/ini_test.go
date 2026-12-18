@@ -77,8 +77,8 @@ func assertLoadedINISettings(t *testing.T, st *Store, iniPath string) {
 	if st.ConfigINIPath() != iniPath || got.Mode != ModeYOLO || !got.FolderJail {
 		t.Fatalf("unexpected INI settings/precedence: %+v", got)
 	}
-	if got.CacheMB != 32 || got.MaxConcurrency != 4 || got.CFToken != "cf-from-env" {
-		t.Fatalf("unexpected cache/concurrency/tunnel from INI: %+v", got)
+	if got.MaxConcurrency != 4 || got.CFToken != "cf-from-env" {
+		t.Fatalf("unexpected concurrency/tunnel from INI: %+v", got)
 	}
 	if got.Safety.StrictGit || !strings.Contains(got.SystemInstructionsText, "Line 1\nLine 2") {
 		t.Fatalf("unexpected safety/instructions from INI: %+v", got)

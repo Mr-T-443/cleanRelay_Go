@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"cleanrelay/internal/auth"
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/fsops"
 	"cleanrelay/internal/gate"
@@ -56,7 +55,6 @@ type cliFlags struct {
 	allowSudo              bool
 	cfToken                string
 	cfBin                  string
-	cacheMB                int
 	maxConcurrency         int
 	logLevel               string
 	logJSON                bool
@@ -104,7 +102,6 @@ func parseFlags() (cliFlags, string) {
 	flag.BoolVar(&f.allowSudo, "allow-sudo", false, "explicit opt-in: allow non-interactive sudo execution")
 	flag.StringVar(&f.cfToken, "cf-token", envFirst("CLEANRELAY_CF_TOKEN", "WEB2PC_CF_TOKEN"), "optional Cloudflare Named Tunnel token")
 	flag.StringVar(&f.cfBin, "cf-bin", envFirst("CLEANRELAY_CF_BIN", "WEB2PC_CF_BIN"), "optional custom path to cloudflared binary")
-	flag.IntVar(&f.cacheMB, "cache-mb", 0, "workspace cache memory cap in MB (default 64)")
 	flag.IntVar(&f.maxConcurrency, "max-concurrency", 0, "max concurrent parallel tasks (default 8, range 1-64)")
 	flag.StringVar(&f.logLevel, "log-level", "", "log level: trace, debug, info, warn, error")
 	flag.BoolVar(&f.logJSON, "log-json", false, "emit JSON log lines")
@@ -226,7 +223,6 @@ func loadStore(f cliFlags, proj string) (*config.Store, error) {
 		RotateToken:            f.rotateToken,
 		FolderJail:             jailPtr,
 		AllowSudo:              sudoPtr,
-		CacheMB:                f.cacheMB,
 		MaxConcurrency:         f.maxConcurrency,
 		LogLevel:               f.logLevel,
 		CFToken:                f.cfToken,
@@ -254,22 +250,10 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 		defer histStore.Close()
 	}
 
-	var wsCache *cache.WorkspaceCache
-	wsCache = cache.New(st.CacheMB, func(n int) {
-		hub.Log(telemetry.LevelDebug, "CACH", "fsnotify auto-invalidated %d item(s)", n)
-		if hub.HasSubscribers() {
-			hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: wsCache.Stats()})
-		}
-	})
-	_ = wsCache.StartWatcher(st.ProjectRoot)
-	defer wsCache.StopWatcher()
-	go wsCache.RefreshAll(st.ProjectRoot, true)
-
 	var uiSrv *webui.Server
 	store.SetOnChange(func(_ config.Settings) {
 		redactor.Update(store.Secrets())
 		if uiSrv != nil {
-			uiSrv.SyncCacheTargets(false)
 			uiSrv.BroadcastSettings()
 		} else {
 			hub.Broadcast(telemetry.Event{Type: "state", Data: map[string]bool{"ok": true}})
@@ -297,14 +281,14 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 		}
 		return fmt.Sprintf("http://127.0.0.1:%d", port)
 	})
-	fsSvc := fsops.NewService(store, wsCache)
+	fsSvc := fsops.NewService(store)
 	safetyEval := safety.NewEvaluator(store.HomeDir(), st.Safety)
 	sysCol := sysinfo.NewCollector()
-	mcpSrv := mcpserver.New(store, hub, wsCache, fsSvc, execMgr, gateMgr, authMgr, safetyEval, sysCol)
+	mcpSrv := mcpserver.New(store, hub, fsSvc, execMgr, gateMgr, authMgr, safetyEval, sysCol)
 	mcpSrv.SetHistory(histStore)
 	mcpSrv.SetRedactor(redactor)
 	mcpSrv.SetInbox(liveInbox)
-	uiSrv = webui.NewServer(port, store, hub, wsCache, gateMgr, execMgr, tunMgr, authMgr, mcpSrv, safetyEval, sysCol)
+	uiSrv = webui.NewServer(port, store, hub, gateMgr, execMgr, tunMgr, authMgr, mcpSrv, safetyEval, sysCol)
 	uiSrv.SetRedactor(redactor)
 	uiSrv.SetHistory(histStore)
 	uiSrv.SetInbox(liveInbox)
@@ -313,7 +297,6 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	uiSrv.SetStdio(f.stdio)
 	uiSrv.SetPprof(f.pprof)
 	uiSrv.SetAccess(access)
-	uiSrv.SyncCacheTargets(true)
 
 	httpSrv := &http.Server{Handler: uiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -389,7 +372,6 @@ func logStartup(f cliFlags, st config.Settings, store *config.Store, fsSvc *fsop
 			Mode:       string(st.Mode),
 			Project:    st.ProjectRoot,
 			ConfigPath: store.ConfigINIPath(),
-			CacheMB:    st.CacheMB,
 			HistoryOn:  st.History.Enabled,
 			SSHCount:   len(st.SSHProfiles),
 			PublicURL:  pub,
@@ -402,8 +384,8 @@ func logStartup(f cliFlags, st config.Settings, store *config.Store, fsSvc *fsop
 	if bannerPrinted {
 		lvl = telemetry.LevelDebug
 	}
-	hub.Log(lvl, "SYS", "cleanRelay_Go v%s (%s/%s) mode=%s port=%d lan=%v dual_stack=%v cache=%dMB",
-		mcpserver.ServerVersion, runtime.GOOS, runtime.GOARCH, st.Mode, access.Port, f.lan, access.DualStack, st.CacheMB)
+	hub.Log(lvl, "SYS", "cleanRelay_Go v%s (%s/%s) mode=%s port=%d lan=%v dual_stack=%v",
+		mcpserver.ServerVersion, runtime.GOOS, runtime.GOARCH, st.Mode, access.Port, f.lan, access.DualStack)
 	hub.Log(lvl, "SYS", "Project:   %s (rules=%v)", st.ProjectRoot, fsSvc.DetectInstructionFiles())
 	hub.Log(lvl, "SYS", "Dashboard: %s", access.PrimaryURL)
 	if pub != "" {

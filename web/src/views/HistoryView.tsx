@@ -1,3 +1,4 @@
+import { HistoryRequest } from "../components/RequestPreview";
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CaseSensitive,
@@ -15,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { SyntaxCode } from '../components/SyntaxCode';
-import { apiRequest, copyToClipboard, formatBytes, formatCount, getAdminSecret, prettyJSON } from '../lib/api';
+import { apiRequest, copyToClipboard, formatBytes, formatCount, getAdminSecret } from '../lib/api';
 import type {
   DashboardState,
   HistoryEntryRecord,
@@ -518,11 +519,6 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
                                 SUDO
                               </span>
                             )}
-                            {e.cache_hit && (
-                              <span className="rounded bg-teal-500/20 px-1 py-0.5 text-[10px] font-bold text-teal-300">
-                                HIT
-                              </span>
-                            )}
                           </div>
                           <span className="font-mono-code text-[10px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                             {e.duration_ms}ms
@@ -639,13 +635,13 @@ export function HistoryView({ state, onNotify }: HistoryViewProps) {
                       <span>Arguments</span>
                       <button
                         type="button"
-                        onClick={() => void handleCopy('Arguments', prettyJSON(selected.arguments_json))}
+                        onClick={() => void handleCopy('Arguments', selected.arguments_json)}
                         className="inline-flex items-center gap-1 text-sky-400 hover:underline cursor-pointer"
                       >
-                        <Copy className="h-3 w-3" /> Copy
+                        <Copy className="h-3 w-3" /> Copy JSON
                       </button>
                     </div>
-                    <SyntaxCode text={prettyJSON(selected.arguments_json)} mode="json" wrap={wrap} maxHeightClass="max-h-56" />
+                    <HistoryRequest raw={selected.arguments_json} wrap={wrap} />
                   </div>
 
                   <div>

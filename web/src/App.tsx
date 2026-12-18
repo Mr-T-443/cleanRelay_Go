@@ -41,7 +41,7 @@ export function App() {
   if (!state) {
     return (
       <div className="flex h-full items-center justify-center text-sm" style={{ color: 'var(--text-secondary)' }}>
-        Connecting to cleanRelay_Go control plane...
+        Connecting to CleanRelay…
       </div>
     );
   }
@@ -86,7 +86,7 @@ export function App() {
             )}
             {activeTab === 'history' && <HistoryView state={state} onNotify={notify} />}
             {activeTab === 'system' && (
-              <SystemView state={state} onNotify={notify} onRefresh={() => void refresh()} />
+              <SystemView state={state} />
             )}
             {activeTab === 'logs' && (
               <LogsView state={state} onNotify={notify} onRefresh={() => void refresh()} />

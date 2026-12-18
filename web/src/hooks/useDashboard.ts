@@ -4,7 +4,6 @@ import type {
   ActiveExec,
   ApprovalRule,
   AuditEntry,
-  CacheMetrics,
   ClientRecord,
   DashboardState,
   ExecSession,
@@ -37,10 +36,6 @@ function normalizeState(data: DashboardState): DashboardState {
       ...data.host_info,
       disks: data.host_info?.disks ?? [],
       nets: data.host_info?.nets ?? [],
-    },
-    cache: {
-      ...data.cache,
-      hot_files: data.cache?.hot_files ?? [],
     },
     timeseries: data.timeseries ?? [],
     clients: data.clients ?? [],
@@ -248,7 +243,6 @@ export function useDashboard() {
           runtime: tick.runtime,
           stats: tick.stats,
           history_stats: tick.history_stats ?? prev.history_stats,
-          cache: { ...tick.cache, hot_files: tick.cache?.hot_files ?? [] },
           sessions: tick.sessions,
           connection_modes: {
             ...prev.connection_modes,
@@ -264,10 +258,6 @@ export function useDashboard() {
       setState((prev) => (prev ? { ...prev, stats } : prev));
     });
 
-    es.addEventListener('cache_changed', (e) => {
-      const cache = JSON.parse((e as MessageEvent).data) as CacheMetrics;
-      setState((prev) => (prev ? { ...prev, cache: { ...cache, hot_files: cache?.hot_files ?? [] } } : prev));
-    });
 
     es.addEventListener('clients_changed', (e) => {
       const clients = JSON.parse((e as MessageEvent).data) as ClientRecord[];

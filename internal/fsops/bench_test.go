@@ -6,11 +6,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 )
 
-func BenchmarkFSReadCached(b *testing.B) {
+func BenchmarkFSReadDirect(b *testing.B) {
 	home := b.TempDir()
 	proj := b.TempDir()
 	b.Setenv("WEB2PC_HOME", home)
@@ -20,13 +19,13 @@ func BenchmarkFSReadCached(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	svc := NewService(st, cache.New(8, nil))
-	_, _, _ = svc.Read(context.Background(), ReadParams{Path: "sample.txt"})
+	svc := NewService(st)
+	_, _ = svc.Read(context.Background(), ReadParams{Path: "sample.txt"})
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, _, err := svc.Read(context.Background(), ReadParams{Path: "sample.txt"}); err != nil {
+		if _, err := svc.Read(context.Background(), ReadParams{Path: "sample.txt"}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -41,17 +40,13 @@ func BenchmarkFSSearchLiteral(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	c := cache.New(16, nil)
-	_ = c.StartWatcher(st.ProjectRoot())
-	defer c.StopWatcher()
-	svc := NewService(st, c)
-	// Warm tree once
-	_, _, _ = svc.Search(context.Background(), SearchParams{Query: "WorkspaceCache", CaseSensitive: true})
+	svc := NewService(st)
+	_, _ = svc.Search(context.Background(), SearchParams{Query: "ProjectRoot", CaseSensitive: true})
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, _, err := svc.Search(context.Background(), SearchParams{Query: "WorkspaceCache", CaseSensitive: true}); err != nil {
+		if _, err := svc.Search(context.Background(), SearchParams{Query: "ProjectRoot", CaseSensitive: true}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -66,16 +61,13 @@ func BenchmarkFSSearchCaseInsensitive(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	c := cache.New(16, nil)
-	_ = c.StartWatcher(st.ProjectRoot())
-	defer c.StopWatcher()
-	svc := NewService(st, c)
-	_, _, _ = svc.Search(context.Background(), SearchParams{Query: "workspacecache", CaseSensitive: false})
+	svc := NewService(st)
+	_, _ = svc.Search(context.Background(), SearchParams{Query: "projectroot", CaseSensitive: false})
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, _, err := svc.Search(context.Background(), SearchParams{Query: "workspacecache", CaseSensitive: false}); err != nil {
+		if _, err := svc.Search(context.Background(), SearchParams{Query: "projectroot", CaseSensitive: false}); err != nil {
 			b.Fatal(err)
 		}
 	}

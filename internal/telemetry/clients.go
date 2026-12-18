@@ -11,9 +11,7 @@ import (
 )
 
 const (
-	dnsCacheTTL      = 10 * time.Minute
 	dnsLookupTimeout = 1500 * time.Millisecond
-	maxDNSCacheSize  = 256
 )
 
 // ClientRecord holds rich metadata, capabilities, network info, and live activity for a connected MCP client.
@@ -76,13 +74,6 @@ type clientState struct {
 	totalRespBytes atomic.Int64
 }
 
-type dnsCacheEntry struct {
-	hostname  string
-	status    string
-	expiresAt time.Time
-	inFlight  bool
-}
-
 // RecordClient updates basic client identity and activity (backward-compatible wrapper).
 func (h *Hub) RecordClient(id, name, version, protocol, transport, remote string) {
 	h.RecordClientMeta(id, ClientUpdate{
@@ -114,7 +105,7 @@ func (h *Hub) RecordClientMeta(id string, u ClientUpdate) {
 	}
 	st.lastSeenNs.Store(nowNs)
 	st.requests.Add(1)
-	lookupIP = h.applyCachedOrScheduleDNSLocked(&st.rec, now)
+	lookupIP = h.scheduleDNSLocked(&st.rec)
 	h.mu.Unlock()
 
 	if lookupIP != "" {
@@ -270,22 +261,16 @@ func snapshotClientState(st *clientState) ClientRecord {
 	return cp
 }
 
-// RefreshClientDNS clears the rDNS cache and re-triggers asynchronous hostname lookups for connected clients.
+// RefreshClientDNS re-triggers asynchronous hostname lookups for connected clients.
 func (h *Hub) RefreshClientDNS() int {
-	now := time.Now()
 	var ips []string
 	h.mu.Lock()
-	clear(h.dnsCache)
-	seen := make(map[string]struct{}, len(h.clients))
 	for _, st := range h.clients {
 		st.rec.Hostname = ""
 		st.rec.DNSStatus = ""
-		ip := h.applyCachedOrScheduleDNSLocked(&st.rec, now)
+		ip := h.scheduleDNSLocked(&st.rec)
 		if ip != "" {
-			if _, dup := seen[ip]; !dup {
-				seen[ip] = struct{}{}
-				ips = append(ips, ip)
-			}
+			ips = append(ips, ip)
 		}
 	}
 	h.mu.Unlock()
@@ -299,7 +284,7 @@ func (h *Hub) RefreshClientDNS() int {
 	return len(ips)
 }
 
-func (h *Hub) applyCachedOrScheduleDNSLocked(rec *ClientRecord, now time.Time) string {
+func (h *Hub) scheduleDNSLocked(rec *ClientRecord) string {
 	ip := normalizeLookupIP(rec.Remote)
 	if ip == "" {
 		if rec.DNSStatus == "" {
@@ -312,15 +297,16 @@ func (h *Hub) applyCachedOrScheduleDNSLocked(rec *ClientRecord, now time.Time) s
 		rec.DNSStatus = "ok"
 		return ""
 	}
-	if ent, ok := h.dnsCache[ip]; ok && (ent.inFlight || now.Before(ent.expiresAt)) {
-		rec.Hostname = ent.hostname
-		rec.DNSStatus = ent.status
+	rec.Hostname = ""
+	if _, pending := h.dnsPending[ip]; pending {
+		rec.DNSStatus = "pending"
 		return ""
 	}
-	if len(h.dnsCache) >= maxDNSCacheSize {
-		clear(h.dnsCache)
+	if len(h.dnsPending) >= 256 {
+		rec.DNSStatus = "skipped"
+		return ""
 	}
-	h.dnsCache[ip] = dnsCacheEntry{status: "pending", inFlight: true}
+	h.dnsPending[ip] = struct{}{}
 	rec.DNSStatus = "pending"
 	return ip
 }
@@ -352,10 +338,9 @@ func (h *Hub) resolveClientDNSAsync(ip string) {
 			status = "ok"
 		}
 	}
-	exp := time.Now().Add(dnsCacheTTL)
 
 	h.mu.Lock()
-	h.dnsCache[ip] = dnsCacheEntry{hostname: host, status: status, expiresAt: exp, inFlight: false}
+	delete(h.dnsPending, ip)
 	changed := false
 	for _, st := range h.clients {
 		if normalizeLookupIP(st.rec.Remote) == ip {

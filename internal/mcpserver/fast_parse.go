@@ -160,10 +160,6 @@ func applyReadInputScalar(key, b []byte, pos int, dst *readInput) (int, bool) {
 		v, n, ok := parseRPCBool(b, pos)
 		dst.Info = v
 		return n, ok
-	case "refresh":
-		v, n, ok := parseRPCBool(b, pos)
-		dst.Refresh = v
-		return n, ok
 	default:
 		return applyInfoField(key, b, pos, &dst.CallInfo)
 	}
@@ -211,10 +207,6 @@ func applySearchInputScalar(key, b []byte, pos int, dst *searchInput) (int, bool
 	case "names_only":
 		v, n, ok := parseRPCBool(b, pos)
 		dst.NamesOnly = v
-		return n, ok
-	case "refresh":
-		v, n, ok := parseRPCBool(b, pos)
-		dst.Refresh = v
 		return n, ok
 	case "context":
 		v, n, ok := parseRPCInt(b, pos)

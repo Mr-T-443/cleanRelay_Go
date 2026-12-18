@@ -15,7 +15,6 @@ public_url =                  # Explicit public HTTPS base URL (e.g. Tailscale F
 project_root =                # Default workspace root (blank = cwd)
 data_dir =                    # Default: ~/.cleanrelay
 mode = yolo                   # yolo | permission | readonly
-cache_mb = 64
 no_tunnel = false
 no_qr = false
 quiet = false
@@ -106,9 +105,5 @@ strict_git = true
 # allow_sudo = false
 # connect_timeout_sec = 15
 # insecure_host_key = false
-# cache_enabled = false
-# cache_ttl_sec = 60
-# indexed_paths = /etc/config,/root
-# exclude_globs = *.log,*.tmp
 # tags = router,openwrt
 # description = OpenWrt router (16MB flash / 128MB RAM)

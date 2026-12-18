@@ -555,7 +555,7 @@ export function SettingsView({ state, onNotify, onRefresh }: SettingsViewProps) 
             style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div className="font-mono-code text-xs" style={{ color: 'var(--text-muted)' }}>
-              Cache Cap: {state.settings.cache_mb} MB · Max File: {formatBytes(state.settings.max_file_size_bytes)}
+              Max File: {formatBytes(state.settings.max_file_size_bytes)}
               {state.connection_modes.config_ini_path ? ` · INI: ${state.connection_modes.config_ini_path}` : ''}
             </div>
 

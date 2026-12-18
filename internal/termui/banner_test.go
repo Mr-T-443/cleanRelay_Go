@@ -15,17 +15,16 @@ func sampleBannerData() BannerData {
 		Mode:       "yolo",
 		Project:    "/home/shuhaib/cleanRelay_Go",
 		ConfigPath: "/home/shuhaib/.cleanrelay/config.ini",
-		CacheMB:    64,
 		HistoryOn:  true,
 		SSHCount:   2,
 		ShowQR:     true,
 		Access: netinfo.AccessInfo{
-			Port:      9494,
-			LAN:       true,
-			DualStack: true,
-			LocalURLs: []string{"http://127.0.0.1:9494/"},
+			Port:        9494,
+			LAN:         true,
+			DualStack:   true,
+			LocalURLs:   []string{"http://127.0.0.1:9494/"},
 			LANIPv4URLs: []string{"http://192.168.1.50:9494/"},
-			QRURL:     "http://192.168.1.50:9494/",
+			QRURL:       "http://192.168.1.50:9494/",
 		},
 	}
 }

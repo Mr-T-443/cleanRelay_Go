@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"cleanrelay/internal/auth"
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
@@ -26,17 +25,16 @@ func newBenchWebUIServer(b *testing.B, home, proj string) (http.Handler, string)
 	}
 	hub, _ := telemetry.NewHub("error", false, true, "")
 	b.Cleanup(hub.Close)
-	c := cache.New(8, nil)
 	em := execx.NewManager(nil)
 	b.Cleanup(em.StopAll)
 	am := auth.NewManager(home, "tok123", nil)
 	eval := safety.NewEvaluator(home, safety.DefaultPolicy())
 	sysCol := sysinfo.NewCollector()
-	fsSvc := fsops.NewService(st, c)
+	fsSvc := fsops.NewService(st)
 	gm := gate.NewManager(hub)
 	tm := tunnel.NewManager(home, 9494, "", "", nil)
-	ms := mcpserver.New(st, hub, c, fsSvc, em, gm, am, eval, sysCol)
-	srv := NewServer(9494, st, hub, c, gm, em, tm, am, ms, eval, sysCol)
+	ms := mcpserver.New(st, hub, fsSvc, em, gm, am, eval, sysCol)
+	srv := NewServer(9494, st, hub, gm, em, tm, am, ms, eval, sysCol)
 	srv.SetLAN(true)
 	return srv.Handler(), am.AdminSecret()
 }

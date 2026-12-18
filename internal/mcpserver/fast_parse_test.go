@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/history"
 	"cleanrelay/internal/telemetry"
@@ -19,13 +18,13 @@ func TestFastParsersParity(t *testing.T) {
 
 func assertFastReadParse(t *testing.T) {
 	t.Helper()
-	raw := []byte(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"read","arguments":{"paths":["a.go","b.go"],"start":1,"end":10,"numbered":false,"refresh":true}}}`)
+	raw := []byte(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"read","arguments":{"paths":["a.go","b.go"],"start":1,"end":10,"numbered":false}}}`)
 	env, ok := parseFastEnvelopeNoReflect(raw)
 	if !ok || env.Params.Name != "read" || string(env.ID) != "42" {
 		t.Fatalf("envelope parse failed: ok=%v env=%+v", ok, env)
 	}
 	var ri readInput
-	if !parseReadInputFast(env.Params.Arguments, &ri) || len(ri.Paths) != 2 || ri.Numbered == nil || *ri.Numbered || !ri.Refresh {
+	if !parseReadInputFast(env.Params.Arguments, &ri) || len(ri.Paths) != 2 || ri.Numbered == nil || *ri.Numbered {
 		t.Fatalf("readInput fast parse mismatch: %+v", ri)
 	}
 }
@@ -58,13 +57,6 @@ func TestManageStatusJSONParity(t *testing.T) {
 		Service: ServerName, Version: ServerVersion, Mode: config.ModeYOLO,
 		ProjectRoot: "/tmp/proj", FolderJail: true, AllowSudo: false,
 		ActiveSessions: 2, Terminals: 1, SSHProfiles: 3,
-		Cache: cache.Metrics{
-			FilesCached: 4, WatchRoot: "/tmp/proj", HotFiles: []cache.HotFile{{Path: "a.go", Hits: 9, Bytes: 120}},
-			Targets: []cache.TargetCacheMetrics{{
-				Target: "local", Mode: "fsnotify", Enabled: true, Files: 4,
-				Roots: []cache.RootStatus{{Path: "/tmp/proj", Enabled: true, Watch: true, Status: "watching", ExcludeGlobs: []string{"*.tmp"}, MaxDepth: 3}},
-			}},
-		},
 		Stats:   telemetry.StatsSnapshot{TotalCalls: 10, ErrorRatePct: 1.5, TotalCostUSD: 0.025},
 		History: &history.Stats{Enabled: true, StorageFormat: "jsonl", DBPath: "/tmp/h", TotalEntries: 99},
 	}

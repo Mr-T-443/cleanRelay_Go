@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"golang.org/x/sync/singleflight"
 	"io/fs"
 	"net"
 	"net/http"
@@ -23,7 +24,6 @@ import (
 	"time"
 
 	"cleanrelay/internal/auth"
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/gate"
@@ -69,42 +69,14 @@ var (
 	tailscaleV6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 )
 
-type cachedLANPrefixes struct {
-	exp      time.Time
-	prefixes []netip.Prefix
-}
-
-type cachedStateSnap struct {
-	key    stateCacheKey
-	ver    string
-	verHdr []string
-	at     time.Time
-	raw    []byte
-	rawLen []string
-	gzOnce sync.Once
-	gz     []byte
-	gzLen  []string
-}
-
-func (snap *cachedStateSnap) gzipPayload() ([]byte, []string) {
-	snap.gzOnce.Do(func() {
-		gz := compressGzipFast(snap.raw)
-		if len(gz) > 0 {
-			snap.gz = gz
-			snap.gzLen = []string{strconv.Itoa(len(gz))}
-		}
-	})
-	return snap.gz, snap.gzLen
-}
-
 type Server struct {
+	stateBuild   singleflight.Group
 	port         int
 	loopV4Port   string
 	loopHostPort string
 	loopV6Port   string
 	store        *config.Store
 	hub          *telemetry.Hub
-	cache        *cache.WorkspaceCache
 	gate         *gate.Manager
 	exec         *execx.Manager
 	tunnel       *tunnel.Manager
@@ -126,18 +98,10 @@ type Server struct {
 	picking      atomic.Bool
 	series       seriesRing
 
-	lanNetsMu sync.Mutex
-	lanCache  atomic.Pointer[cachedLANPrefixes]
-
-	uiVer           atomic.Uint64
-	stateBuildMu    sync.Mutex
-	stateRefreshing atomic.Bool
-	stateCache      atomic.Pointer[cachedStateSnap]
+	uiVer atomic.Uint64
 }
 
-const stateCacheTTL = 250 * time.Millisecond
-
-type stateCacheKey struct {
+type stateRevision struct {
 	hubVer      uint64
 	storeVer    uint64
 	inboxVer    uint64
@@ -178,7 +142,6 @@ func NewServer(
 	port int,
 	store *config.Store,
 	hub *telemetry.Hub,
-	c *cache.WorkspaceCache,
 	gm *gate.Manager,
 	em *execx.Manager,
 	tm *tunnel.Manager,
@@ -190,7 +153,7 @@ func NewServer(
 	p := strconv.Itoa(port)
 	return &Server{
 		port: port, loopV4Port: "127.0.0.1:" + p, loopHostPort: "localhost:" + p, loopV6Port: "[::1]:" + p,
-		store: store, hub: hub, cache: c,
+		store: store, hub: hub,
 		gate: gm, exec: em, tunnel: tm, auth: am, mcp: ms, safety: eval, sys: sysCol,
 	}
 }
@@ -310,7 +273,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /assets/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.Header().Set("Cache-Control", "no-store")
 		assetServer.ServeHTTP(w, r)
 	})
 	mux.HandleFunc("GET /favicon.svg", assetServer.ServeHTTP)
@@ -346,13 +309,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/pick-folder", s.handlePickFolder)
 	mux.HandleFunc("POST /api/service/restart", s.handleServiceRestart)
 	mux.HandleFunc("POST /api/tunnel/restart", s.handleRestartTunnel)
-	mux.HandleFunc("POST /api/cache/refresh", s.handleRefreshCache)
-	mux.HandleFunc("POST /api/cache/clear", s.handleClearCache)
-	mux.HandleFunc("GET /api/cache/targets", s.handleCacheTargets)
-	mux.HandleFunc("POST /api/cache/target/config", s.handleCacheTargetConfig)
-	mux.HandleFunc("POST /api/cache/target/refresh", s.handleCacheTargetRefresh)
-	mux.HandleFunc("POST /api/cache/target/clear", s.handleCacheTargetClear)
-	mux.HandleFunc("POST /api/cache/pick-path", s.handlePickCachePath)
 	mux.HandleFunc("POST /api/approvals/{id}", s.handleApproval)
 	mux.HandleFunc("DELETE /api/approvals/rules/{id}", s.handleDeleteApprovalRule)
 	mux.HandleFunc("POST /api/approvals/rules/clear", s.handleClearApprovalRules)
@@ -565,7 +521,6 @@ type stateResponse struct {
 	Stats             telemetry.StatsSnapshot    `json:"stats"`
 	HistoryStats      history.Stats              `json:"history_stats"`
 	Inbox             inbox.Snapshot             `json:"inbox"`
-	Cache             cache.Metrics              `json:"cache"`
 	Clients           []telemetry.ClientRecord   `json:"clients"`
 	Tools             []mcpserver.ToolDescriptor `json:"tools"`
 	ToolMetrics       []telemetry.ToolMetric     `json:"tool_metrics"`
@@ -622,7 +577,7 @@ func (s *Server) connectionModes() connectionModesResponse {
 	}
 }
 
-func (k stateCacheKey) tag() string {
+func (k stateRevision) tag() string {
 	var buf [96]byte
 	b := strconv.AppendUint(buf[:0], k.hubVer, 10)
 	b = append(b, '-')
@@ -638,8 +593,8 @@ func (k stateCacheKey) tag() string {
 	return string(b)
 }
 
-func (s *Server) currentStateCacheKey(tun tunnel.State, histStats history.Stats) stateCacheKey {
-	return stateCacheKey{
+func (s *Server) currentStateRevision(tun tunnel.State, histStats history.Stats) stateRevision {
+	return stateRevision{
 		hubVer:      s.hub.Version(),
 		storeVer:    s.store.Version(),
 		inboxVer:    s.inbox.Version(),
@@ -656,41 +611,50 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	if s.history != nil {
 		histStats = s.history.Stats()
 	}
-	key := s.currentStateCacheKey(tun, histStats)
+	key := s.currentStateRevision(tun, histStats)
 	sinceVer := extractSinceVer(r.URL.RawQuery)
 	wantsGzip := !isLoopbackRemote(r.RemoteAddr) && strings.Contains(firstHeaderVal(r.Header, hdrKeyAcceptEnc), "gzip")
-	if s.serveCachedState(w, key, sinceVer, wantsGzip, tun, histStats) {
-		return
-	}
 	ver := key.tag()
 	w.Header()["X-State-Ver"] = []string{ver}
+	w.Header().Set("Cache-Control", "no-store")
 	if sinceVer != "" && sinceVer == ver {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	snap, err := s.rebuildStateSingleflight(key, ver, tun, histStats)
+	// Share JSON encoding only while identical requests overlap. No bytes
+	// survive for reuse by a subsequent request.
+	result, err, _ := s.stateBuild.Do(ver+"|"+tun.PublicURL, func() (any, error) {
+		return encodeState(s.buildStateResponse(ver, tun, histStats))
+	})
 	if err != nil {
-		http.Error(w, `{"error":"encode failed"}`, http.StatusInternalServerError)
+		http.Error(w, "encode failed", http.StatusInternalServerError)
 		return
 	}
-	writeStateSnap(w, snap, wantsGzip)
+	writeState(w, result.([]byte), wantsGzip)
 }
 
-func (s *Server) serveCachedState(w http.ResponseWriter, key stateCacheKey, sinceVer string, wantsGzip bool, tun tunnel.State, histStats history.Stats) bool {
-	snap, stale := s.getCachedState(key)
-	if snap == nil {
-		return false
+func encodeState(state stateResponse) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(state); err != nil {
+		return nil, err
 	}
-	if stale && s.stateRefreshing.CompareAndSwap(false, true) {
-		go s.refreshStateAsync(key, snap.ver, tun, histStats)
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func writeState(w http.ResponseWriter, data []byte, gzipOK bool) {
+	h := w.Header()
+	h["Content-Type"] = hdrJSONContent
+	h["Vary"] = hdrVaryAcceptEncoding
+	if gzipOK {
+		if gz := compressGzipFast(data); len(gz) > 0 {
+			data = gz
+			h["Content-Encoding"] = hdrGzipEncoding
+		}
 	}
-	w.Header()["X-State-Ver"] = snap.verHdr
-	if sinceVer != "" && sinceVer == snap.ver {
-		w.WriteHeader(http.StatusNotModified)
-		return true
-	}
-	writeStateSnap(w, snap, wantsGzip)
-	return true
+	h.Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 func extractSinceVer(rawQuery string) string {
@@ -705,65 +669,6 @@ func extractSinceVer(rawQuery string) string {
 		return ""
 	}
 	return strings.TrimSpace(q.Get("since_ver"))
-}
-
-func (s *Server) refreshStateAsync(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) {
-	defer s.stateRefreshing.Store(false)
-	s.stateBuildMu.Lock()
-	defer s.stateBuildMu.Unlock()
-	if snap, stale := s.getCachedState(key); snap != nil && !stale {
-		return
-	}
-	_, _ = s.buildAndStoreStateLocked(key, ver, tun, histStats)
-}
-
-func (s *Server) rebuildStateSingleflight(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) (*cachedStateSnap, error) {
-	s.stateBuildMu.Lock()
-	defer s.stateBuildMu.Unlock()
-	if snap, _ := s.getCachedState(key); snap != nil {
-		return snap, nil
-	}
-	return s.buildAndStoreStateLocked(key, ver, tun, histStats)
-}
-
-func (s *Server) buildAndStoreStateLocked(key stateCacheKey, ver string, tun tunnel.State, histStats history.Stats) (*cachedStateSnap, error) {
-	buf := jsonBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	enc := json.NewEncoder(buf)
-	enc.SetEscapeHTML(false)
-	err := enc.Encode(s.buildStateResponse(ver, tun, histStats))
-	if err != nil {
-		if buf.Cap() <= 1024*1024 {
-			jsonBufPool.Put(buf)
-		}
-		return nil, err
-	}
-	rawSlice := buf.Bytes()
-	if len(rawSlice) > 0 && rawSlice[len(rawSlice)-1] == '\n' {
-		rawSlice = rawSlice[:len(rawSlice)-1]
-	}
-	b := bytes.Clone(rawSlice)
-	if buf.Cap() <= 1024*1024 {
-		jsonBufPool.Put(buf)
-	}
-	snap := &cachedStateSnap{
-		key:    key,
-		ver:    ver,
-		verHdr: []string{ver},
-		at:     time.Now(),
-		raw:    b,
-		rawLen: []string{strconv.Itoa(len(b))},
-	}
-	s.stateCache.Store(snap)
-	return snap, nil
-}
-
-func (s *Server) getCachedState(key stateCacheKey) (*cachedStateSnap, bool) {
-	snap := s.stateCache.Load()
-	if snap == nil || snap.key != key {
-		return nil, false
-	}
-	return snap, time.Since(snap.at) >= stateCacheTTL
 }
 
 func (s *Server) buildStateResponse(ver string, tun tunnel.State, histStats history.Stats) stateResponse {
@@ -803,7 +708,6 @@ func (s *Server) buildStateResponse(ver string, tun tunnel.State, histStats hist
 		Stats:             statsSnap,
 		HistoryStats:      histStats,
 		Inbox:             inboxSnap,
-		Cache:             s.cache.Stats(),
 		Clients:           s.hub.ListClients(),
 		Tools:             s.mcp.Tools(),
 		ToolMetrics:       s.hub.ListToolMetrics(),
@@ -867,7 +771,6 @@ func (s *Server) liveSnapshot() map[string]any {
 		"runtime":         rtSnap,
 		"sample":          pt,
 		"stats":           statsSnap,
-		"cache":           s.cache.Stats(),
 		"sessions":        s.mcp.ActiveSessions(),
 		"sse_subscribers": s.hub.SubscriberCount(),
 	}
@@ -1028,11 +931,6 @@ func (s *Server) handleSetProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	root := s.store.ProjectRoot()
-	_ = s.cache.StartWatcher(root)
-	go func() {
-		s.cache.RefreshAll(root, true)
-		s.hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: s.cache.Stats()})
-	}()
 	s.hub.Log(telemetry.LevelInfo, "SYS", "Workspace switched -> %s", root)
 	writeJSON(w, http.StatusOK, map[string]any{"settings": s.store.Redacted()})
 }
@@ -1055,29 +953,7 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	root := s.store.ProjectRoot()
-	_ = s.cache.StartWatcher(root)
-	go func() {
-		s.cache.RefreshAll(root, true)
-		s.hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: s.cache.Stats()})
-	}()
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "settings": s.store.Redacted()})
-}
-
-func (s *Server) handleRefreshCache(w http.ResponseWriter, _ *http.Request) {
-	s.SyncCacheTargets(false)
-	s.cache.RefreshLocalRoots(toWatchRoots(s.store.EffectiveLocalIndexedPaths()), true)
-	m := s.cache.Stats()
-	s.hub.Log(telemetry.LevelInfo, "CACH", "Manual cache refresh (%d files, %d KB)", m.FilesCached, m.BytesUsed/1024)
-	s.hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: m})
-	writeJSON(w, http.StatusOK, map[string]any{"cache": m})
-}
-
-func (s *Server) handleClearCache(w http.ResponseWriter, _ *http.Request) {
-	s.cache.RefreshLocalRoots(toWatchRoots(s.store.EffectiveLocalIndexedPaths()), false)
-	m := s.cache.Stats()
-	s.hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: m})
-	writeJSON(w, http.StatusOK, map[string]any{"cache": m})
 }
 
 func (s *Server) handleApproval(w http.ResponseWriter, r *http.Request) {
@@ -1296,7 +1172,7 @@ func parseRemoteAddr(remoteAddr string) (netip.Addr, bool) {
 }
 
 func (s *Server) inLocalInterfaceSubnet(addr netip.Addr) bool {
-	for _, pfx := range s.cachedLocalPrefixes() {
+	for _, pfx := range s.localPrefixes() {
 		if pfx.Contains(addr) {
 			return true
 		}
@@ -1304,24 +1180,8 @@ func (s *Server) inLocalInterfaceSubnet(addr netip.Addr) bool {
 	return false
 }
 
-func (s *Server) cachedLocalPrefixes() []netip.Prefix {
-	now := time.Now()
-	if cur := s.lanCache.Load(); cur != nil && now.Before(cur.exp) {
-		return cur.prefixes
-	}
-	s.lanNetsMu.Lock()
-	defer s.lanNetsMu.Unlock()
-	if cur := s.lanCache.Load(); cur != nil && now.Before(cur.exp) {
-		return cur.prefixes
-	}
-	out, ok := collectLocalInterfacePrefixes()
-	if !ok {
-		if cur := s.lanCache.Load(); cur != nil {
-			return cur.prefixes
-		}
-		return nil
-	}
-	s.lanCache.Store(&cachedLANPrefixes{exp: now.Add(15 * time.Second), prefixes: out})
+func (s *Server) localPrefixes() []netip.Prefix {
+	out, _ := collectLocalInterfacePrefixes()
 	return out
 }
 
@@ -1427,24 +1287,6 @@ func compressGzipFast(raw []byte) []byte {
 		return nil
 	}
 	return buf.Bytes()
-}
-
-func writeStateSnap(w http.ResponseWriter, snap *cachedStateSnap, wantsGzip bool) {
-	h := w.Header()
-	h["Content-Type"] = hdrJSONContent
-	h["Vary"] = hdrVaryAcceptEncoding
-	if wantsGzip {
-		if gz, gzLen := snap.gzipPayload(); len(gz) > 0 {
-			h["Content-Encoding"] = hdrGzipEncoding
-			h["Content-Length"] = gzLen
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(gz)
-			return
-		}
-	}
-	h["Content-Length"] = snap.rawLen
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(snap.raw)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -3,10 +3,11 @@ package fsops
 import (
 	"context"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 )
 
@@ -22,10 +23,10 @@ func newTestFS(t *testing.T) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewService(st, cache.New(8, nil))
+	return NewService(st)
 }
 
-func TestReadAndWriteCache(t *testing.T) {
+func TestReadAfterExternalWrite(t *testing.T) {
 	svc := newTestFS(t)
 	ctx := context.Background()
 
@@ -33,12 +34,15 @@ func TestReadAndWriteCache(t *testing.T) {
 	if _, err := svc.Write(WriteParams{Path: "src/app.txt", Content: &content}); err != nil {
 		t.Fatal(err)
 	}
-	out1, hit1, err := svc.Read(ctx, ReadParams{Path: "src/app.txt", Start: 2, End: 3})
-	if err != nil || hit1 || !strings.Contains(out1, "beta") || strings.Contains(out1, "alpha") {
-		t.Fatalf("read1 hit=%v out=%q err=%v", hit1, out1, err)
+	out1, err := svc.Read(ctx, ReadParams{Path: "src/app.txt", Start: 2, End: 3})
+	if err != nil || !strings.Contains(out1, "beta") || strings.Contains(out1, "alpha") {
+		t.Fatalf("read1 out=%q err=%v", out1, err)
 	}
-	if _, hit2, err := svc.Read(ctx, ReadParams{Path: "src/app.txt", Start: 1, End: 2}); err != nil || !hit2 {
-		t.Fatalf("read2 expected cache hit, got hit=%v err=%v", hit2, err)
+	if err := os.WriteFile(filepath.Join(svc.store.ProjectRoot(), "src/app.txt"), []byte("alpha\nBETA\ngamma\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := svc.Read(ctx, ReadParams{Path: "src/app.txt"}); err != nil || !strings.Contains(out, "BETA") {
+		t.Fatalf("external edit missing: %q %v", out, err)
 	}
 }
 
@@ -55,7 +59,7 @@ func TestEditSearchAndManage(t *testing.T) {
 	if _, err := svc.Write(WriteParams{Path: "src/app.txt", Old: "beta", New: &rep}); err != nil {
 		t.Fatal(err)
 	}
-	if sOut, _, err := svc.Search(ctx, SearchParams{Query: "BETA"}); err != nil || !strings.Contains(sOut, "src/app.txt:2: BETA") {
+	if sOut, err := svc.Search(ctx, SearchParams{Query: "BETA"}); err != nil || !strings.Contains(sOut, "src/app.txt:2: BETA") {
 		t.Fatalf("search got %q err=%v", sOut, err)
 	}
 	if _, err := svc.Manage(ctx, ManageParams{Op: "rm", Path: ".", Recursive: true}); err == nil {
@@ -94,5 +98,60 @@ func TestManageMutatingGit(t *testing.T) {
 	}
 	if !svc.ManageMutating("git", "commit", "-m", "hi") {
 		t.Fatal("git commit must be mutating")
+	}
+}
+
+func TestDirectReadLimits(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		ok    bool
+	}{{"", true}, {"abcd", true}, {"abcde", false}} {
+		data, err := readContents(strings.NewReader(tc.input), 4)
+		if (err == nil) != tc.ok || tc.ok && string(data) != tc.input {
+			t.Fatalf("limit for %q: %v %q", tc.input, err, data)
+		}
+	}
+}
+
+func TestFreshDirectoryAndSearch(t *testing.T) {
+	svc := newTestFS(t)
+	ctx := context.Background()
+	name := "live.txt"
+	path := filepath.Join(svc.store.ProjectRoot(), name)
+	for _, exists := range []bool{false, true, false} {
+		listing, err := svc.Read(ctx, ReadParams{Path: "."})
+		if err != nil || strings.Contains(listing, name) != exists {
+			t.Fatalf("listing: %v %q", err, listing)
+		}
+		found, err := svc.Search(ctx, SearchParams{Query: "needle"})
+		if err != nil || strings.Contains(found, name) != exists {
+			t.Fatalf("search: %v %q", err, found)
+		}
+		if exists {
+			err = os.Remove(path)
+		} else {
+			err = os.WriteFile(path, []byte("needle\r\n"), 0600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBinaryAndCRLF(t *testing.T) {
+	svc := newTestFS(t)
+	path := filepath.Join(svc.store.ProjectRoot(), "sample")
+	if err := os.WriteFile(path, []byte("first\r\nsecond\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.Read(context.Background(), ReadParams{Path: "sample", Start: 2, End: 2})
+	if err != nil || !strings.Contains(got, "second") || strings.ContainsAny(got, "\r") {
+		t.Fatalf("%q: %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte("x\x00y"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Read(context.Background(), ReadParams{Path: "sample"}); err == nil {
+		t.Fatal("expected binary error")
 	}
 }

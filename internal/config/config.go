@@ -25,7 +25,6 @@ const (
 )
 
 const (
-	defaultCacheMB             = 64
 	defaultMaxConcurrency      = 8
 	defaultMaxFileSizeBytes    = int64(10 * 1024 * 1024)
 	defaultMaxOutputChars      = 40_000
@@ -44,15 +43,6 @@ const (
 	maxRecentProjects          = 10
 	tokenRandomBytes           = 24
 )
-
-// IndexedPath configures one local or remote root indexed and/or watched by WorkspaceCache.
-type IndexedPath struct {
-	Path         string   `json:"path"`
-	Enabled      bool     `json:"enabled"`
-	Watch        bool     `json:"watch"`
-	ExcludeGlobs []string `json:"exclude_globs,omitempty"`
-	MaxDepth     int      `json:"max_depth,omitempty"`
-}
 
 // HistoryConfig controls persistent SQLite WAL + FTS5 execution history.
 type HistoryConfig struct {
@@ -95,8 +85,6 @@ type Settings struct {
 	SudoCommand            string            `json:"sudo_command,omitempty"`
 	ExtraAllowedHosts      []string          `json:"extra_allowed_hosts,omitempty"`
 	RedactionPatterns      []string          `json:"redaction_patterns,omitempty"`
-	CacheMB                int               `json:"cache_mb"`
-	IndexedPaths           []IndexedPath     `json:"indexed_paths,omitempty"`
 	MaxConcurrency         int               `json:"max_concurrency"`
 	MaxFileSizeBytes       int64             `json:"max_file_size_bytes"`
 	MaxOutputChars         int               `json:"max_output_chars"`
@@ -126,7 +114,6 @@ type LoadOptions struct {
 	RotateToken            bool
 	FolderJail             *bool
 	AllowSudo              *bool
-	CacheMB                int
 	MaxConcurrency         int
 	MaxOutChars            int
 	LogLevel               string
@@ -149,8 +136,6 @@ type Store struct {
 	settings   Settings
 	onChange   func(Settings)
 	version    atomic.Uint64
-	instrMu    sync.Mutex
-	instrCache instrCacheEntry
 }
 
 // ParseMode normalizes mode aliases (auto->yolo, perma->permission).
@@ -184,7 +169,6 @@ func defaultSettings() Settings {
 		BlockAdminOnTunnels:  true,
 		AllowSudo:            false,
 		SudoCommand:          "sudo -n",
-		CacheMB:              defaultCacheMB,
 		MaxConcurrency:       defaultMaxConcurrency,
 		MaxFileSizeBytes:     defaultMaxFileSizeBytes,
 		MaxOutputChars:       defaultMaxOutputChars,
@@ -354,7 +338,6 @@ func (s *Store) applyPersistedSectionFlags(keyMap map[string]json.RawMessage, lo
 }
 
 func (s *Store) applyPersistedLimits(loaded Settings) {
-	applyPositiveInt(&s.settings.CacheMB, loaded.CacheMB)
 	applyPositiveInt(&s.settings.MaxOutputChars, loaded.MaxOutputChars)
 	applyPositiveInt(&s.settings.ApprovalTimeoutSec, loaded.ApprovalTimeoutSec)
 	applyPositiveInt(&s.settings.DefaultCmdTimeoutSec, loaded.DefaultCmdTimeoutSec)
@@ -402,9 +385,6 @@ func (s *Store) applyOverrides(opts LoadOptions) error {
 	}
 	if opts.AllowSudo != nil {
 		s.settings.AllowSudo = *opts.AllowSudo
-	}
-	if opts.CacheMB > 0 {
-		s.settings.CacheMB = opts.CacheMB
 	}
 	if opts.MaxConcurrency > 0 {
 		s.settings.MaxConcurrency = max(1, min(opts.MaxConcurrency, 64))

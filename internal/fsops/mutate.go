@@ -170,7 +170,6 @@ func (s *Service) Write(p WriteParams) (string, error) {
 	if err := writePreservingMode(resolved, []byte(newText)); err != nil {
 		return "", err
 	}
-	s.cache.InvalidatePath(resolved)
 	return FormatWriteAck("", rel, newText, diff, false, p.Diff), nil
 }
 
@@ -185,14 +184,14 @@ func (s *Service) readExistingText(resolved string) (string, error) {
 	if st.IsDir() {
 		return "", fmt.Errorf("%s is a directory", s.store.RelOf(resolved))
 	}
-	snap, _, err := s.cache.GetFile(resolved, false, s.store.Get().MaxFileSizeBytes)
+	raw, err := s.fileBytes(resolved)
 	if err != nil {
 		return "", err
 	}
-	if snap.IsBinary {
+	if isBinaryBytes(raw) {
 		return "", fmt.Errorf("cannot write/edit binary file %s", s.store.RelOf(resolved))
 	}
-	return string(snap.Raw), nil
+	return string(raw), nil
 }
 
 // ComputeNewText applies WriteParams (full write, append, line patch, or snippet edits) to oldText.
@@ -477,8 +476,6 @@ func (s *Service) opCD(path string) (string, error) {
 		return "", err
 	}
 	root := s.store.Get().ProjectRoot
-	_ = s.cache.StartWatcher(root)
-	s.cache.RefreshAll(root, true)
 	return "Workspace: " + root, nil
 }
 
@@ -500,7 +497,6 @@ func (s *Service) opMkdir(path string) (string, error) {
 	if err := os.MkdirAll(res, 0o755); err != nil {
 		return "", err
 	}
-	s.cache.InvalidatePath(res)
 	return "Created " + s.store.RelOf(res), nil
 }
 
@@ -523,7 +519,6 @@ func (s *Service) opRemove(path string, recursive bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s.cache.InvalidatePath(res)
 	return "Deleted " + s.store.RelOf(res), nil
 }
 
@@ -548,8 +543,6 @@ func (s *Service) opMove(src, dst string) (string, error) {
 	if err := os.Rename(r1, r2); err != nil {
 		return "", err
 	}
-	s.cache.InvalidatePath(r1)
-	s.cache.InvalidatePath(r2)
 	return fmt.Sprintf("Moved %s -> %s", s.store.RelOf(r1), s.store.RelOf(r2)), nil
 }
 
@@ -568,7 +561,6 @@ func (s *Service) opCopy(src, dst string, overwrite bool) (string, error) {
 	if err := copyRecursive(r1, r2, overwrite); err != nil {
 		return "", err
 	}
-	s.cache.InvalidatePath(r2)
 	return fmt.Sprintf("Copied %s -> %s", s.store.RelOf(r1), s.store.RelOf(r2)), nil
 }
 

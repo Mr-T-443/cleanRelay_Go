@@ -17,7 +17,6 @@ type entryScratch struct {
 	durationMs   int64
 	isError      bool
 	elevated     bool
-	cacheHit     bool
 	sessionID    []byte
 	timestampUTC []byte
 	toolName     []byte
@@ -112,10 +111,6 @@ func applyScratchEntryField(key, b []byte, pos int, sc *entryScratch) (int, bool
 	case "elevated":
 		v, n, ok := parseFastBool(b, pos)
 		sc.elevated = v
-		return n, ok
-	case "cache_hit":
-		v, n, ok := parseFastBool(b, pos)
-		sc.cacheHit = v
 		return n, ok
 	default:
 		return applyScratchStringField(key, b, pos, sc)
@@ -278,10 +273,6 @@ func applySummaryField(key, b []byte, pos int, dst *EntrySummary) (int, bool) {
 	case "elevated":
 		v, n, ok := parseFastBool(b, pos)
 		dst.Elevated = v
-		return n, ok
-	case "cache_hit":
-		v, n, ok := parseFastBool(b, pos)
-		dst.CacheHit = v
 		return n, ok
 	case "output_text":
 		v, n, ok := parseTruncatedSnippet(b, pos)
@@ -481,9 +472,6 @@ func skipIndexMetaField(key, b []byte, pos int) (int, bool) {
 	case "duration_ms":
 		_, n, ok := parseFastInt64(b, pos)
 		return n, ok
-	case "cache_hit":
-		_, n, ok := parseFastBool(b, pos)
-		return n, ok
 	case "output_text", "arguments_json", "status", "decision", "error_code", "working_dir":
 		return skipFastJSONString(b, pos)
 	default:
@@ -553,7 +541,7 @@ func validateExportField(key, b []byte, pos int) (int, bool, bool) {
 	case "duration_ms":
 		_, n, ok := parseFastInt64(b, pos)
 		return n, false, ok
-	case "is_error", "elevated", "cache_hit":
+	case "is_error", "elevated":
 		_, n, ok := parseFastBool(b, pos)
 		return n, false, ok
 	case "session_id", "timestamp_utc", "tool_name", "target",

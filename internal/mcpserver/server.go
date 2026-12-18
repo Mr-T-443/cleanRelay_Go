@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"cleanrelay/internal/auth"
-	"cleanrelay/internal/cache"
 	"cleanrelay/internal/config"
 	"cleanrelay/internal/execx"
 	"cleanrelay/internal/fsops"
@@ -52,7 +51,6 @@ type readInput struct {
 	Depth    int      `json:"depth,omitempty" jsonschema:"Tree max depth (default 4)"`
 	Info     bool     `json:"info,omitempty" jsonschema:"Return metadata & SHA-256"`
 	DiffWith string   `json:"diff_with,omitempty" jsonschema:"Compare against file path or HEAD"`
-	Refresh  bool     `json:"refresh,omitempty" jsonschema:"Bypass cache and reload"`
 }
 
 type writeInput struct {
@@ -82,7 +80,6 @@ type searchInput struct {
 	NamesOnly     bool   `json:"names_only,omitempty" jsonschema:"Search filenames only"`
 	Context       int    `json:"context,omitempty" jsonschema:"Context lines around hits"`
 	MaxResults    int    `json:"max_results,omitempty" jsonschema:"Max results (default 200)"`
-	Refresh       bool   `json:"refresh,omitempty" jsonschema:"Refresh cached workspace tree"`
 }
 
 type manageInput struct {
@@ -118,7 +115,6 @@ type execInput struct {
 type Server struct {
 	store     *config.Store
 	hub       *telemetry.Hub
-	cache     *cache.WorkspaceCache
 	fs        *fsops.Service
 	exec      *execx.Manager
 	gate      *gate.Manager
@@ -152,7 +148,6 @@ const (
 func New(
 	store *config.Store,
 	hub *telemetry.Hub,
-	c *cache.WorkspaceCache,
 	fsSvc *fsops.Service,
 	execMgr *execx.Manager,
 	gateMgr *gate.Manager,
@@ -163,7 +158,6 @@ func New(
 	s := &Server{
 		store:         store,
 		hub:           hub,
-		cache:         c,
 		fs:            fsSvc,
 		exec:          execMgr,
 		gate:          gateMgr,
@@ -179,7 +173,6 @@ func New(
 
 	opts := &mcp.ServerOptions{
 		Instructions: s.buildInstructions(),
-		SchemaCache:  mcp.NewSchemaCache(),
 		Capabilities: &mcp.ServerCapabilities{
 			Tools:     &mcp.ToolCapabilities{},
 			Resources: &mcp.ResourceCapabilities{},
@@ -432,41 +425,41 @@ func (s *Server) registerTools() {
 
 func (s *Server) handleSearch(ctx context.Context, in searchInput) (*mcp.CallToolResult, any, error) {
 	var hint resolvedPathHint
-	return s.runToolWithHint(ctx, "search", in.Query, in, false, nil, &hint, func() (string, bool, error) {
+	return s.runToolWithHint(ctx, "search", in.Query, in, false, nil, &hint, func() (string, error) {
 		if execx.IsRemoteTarget(in.Target) {
-			return s.remoteSearchCached(ctx, in)
+			return s.exec.RemoteSearch(ctx, in.Target, in.Query, in.Path, in.Glob, in.Regex, in.CaseSensitive, in.NamesOnly, in.Context, in.MaxResults)
 		}
 		p := fsops.SearchParams{
 			Query: in.Query, Path: in.Path, Glob: in.Glob, Regex: in.Regex,
 			CaseSensitive: in.CaseSensitive, NamesOnly: in.NamesOnly, Context: in.Context,
-			MaxResults: in.MaxResults, Refresh: in.Refresh,
+			MaxResults: in.MaxResults,
 		}
 		if hint.ok && hint.raw == in.Path {
-			out, hits, err := s.fs.SearchResolved(ctx, p, hint.resolved, hint.stat)
-			return out, hits > 0, err
+			out, err := s.fs.SearchResolved(ctx, p, hint.resolved, hint.stat)
+			return out, err
 		}
-		out, hits, err := s.fs.Search(ctx, p)
-		return out, hits > 0, err
+		out, err := s.fs.Search(ctx, p)
+		return out, err
 	})
 }
 
 func (s *Server) handleManage(ctx context.Context, in manageInput) (*mcp.CallToolResult, any, error) {
 	op := strings.ToLower(strings.TrimSpace(in.Op))
 	if op == "devices" {
-		return s.runTool(ctx, "manage", "devices", in, false, nil, func() (string, bool, error) {
+		return s.runTool(ctx, "manage", "devices", in, false, nil, func() (string, error) {
 			out, err := s.handleManageDevices()
-			return out, false, err
+			return out, err
 		})
 	}
 	if op == "status" {
-		return s.runTool(ctx, "manage", "status", in, false, nil, func() (string, bool, error) {
+		return s.runTool(ctx, "manage", "status", in, false, nil, func() (string, error) {
 			out, err := s.handleManageStatus()
-			return out, false, err
+			return out, err
 		})
 	}
 	if op == "ack" {
-		return s.runTool(ctx, "manage", "ack "+in.Path, in, false, nil, func() (string, bool, error) {
-			return s.handleManageAck(in.Path, in.Dest), false, nil
+		return s.runTool(ctx, "manage", "ack "+in.Path, in, false, nil, func() (string, error) {
+			return s.handleManageAck(in.Path, in.Dest), nil
 		})
 	}
 	if op == "push" || op == "pull" {
@@ -478,33 +471,29 @@ func (s *Server) handleManage(ctx context.Context, in manageInput) (*mcp.CallToo
 	mut := s.fs.ManageMutating(op, in.Args...)
 	return s.runTool(ctx, "manage", op+" "+in.Path, in, mut,
 		func() (string, string, string, error) { return s.fs.PreviewManage(p) },
-		func() (string, bool, error) {
+		func() (string, error) {
 			if execx.IsRemoteTarget(in.Target) {
 				out, err := s.exec.RemoteManage(ctx, in.Target, op, in.Path, in.Dest, in.Recursive, in.Overwrite, in.Args)
-				if err == nil && mut {
-					s.cache.InvalidateTarget(in.Target)
-				}
-				return out, false, err
+				return out, err
 			}
 			if mut {
 				unlock := s.pathLock.Lock(s.resolveForSafety(in.Path), s.resolveForSafety(in.Dest))
 				defer unlock()
 			}
 			out, err := s.fs.Manage(ctx, p)
-			return out, false, err
+			return out, err
 		})
 }
 
 func (s *Server) registerResources() {
 	s.sdk.AddResource(&mcp.Resource{
 		URI:      "config://status",
-		Name:     "Server Status & Cache Metrics",
+		Name:     "Server Status",
 		MIMEType: "application/json",
 	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		b, _ := json.Marshal(map[string]any{
 			"settings":         s.store.Redacted(),
 			"mode_instruction": modeInstruction(s.store.Get().Mode),
-			"cache":            s.cache.Stats(),
 			"stats":            s.hub.Stats(),
 		})
 		return &mcp.ReadResourceResult{
@@ -526,7 +515,7 @@ func (s *Server) runTool(
 	args any,
 	mutating bool,
 	previewFn func() (string, string, string, error),
-	execFn func() (string, bool, error),
+	execFn func() (string, error),
 ) (*mcp.CallToolResult, any, error) {
 	return s.runToolWithHint(ctx, name, target, args, mutating, previewFn, nil, execFn)
 }
@@ -538,7 +527,7 @@ func (s *Server) runToolWithHint(
 	mutating bool,
 	previewFn func() (string, string, string, error),
 	hint *resolvedPathHint,
-	execFn func() (string, bool, error),
+	execFn func() (string, error),
 ) (*mcp.CallToolResult, any, error) {
 	t0 := time.Now()
 	mode, maxOutChars, approvalSec, _ := s.store.FastLimits()
@@ -570,16 +559,13 @@ func (s *Server) runToolWithHint(
 	}
 
 	execT0 := time.Now()
-	out, cacheHit, err := execFn()
+	out, err := execFn()
 	execMs := time.Since(execT0).Milliseconds()
-	if s.hub.HasSubscribers() {
-		s.hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: s.cache.Stats()})
-	}
 	if err != nil {
 		te := classifyError(name, target, err)
 		dec := deriveDecision(mode, "error", verdict)
 		s.finishToolErrorWithTiming(auditID, "error", dec, te.Message, te.Hint, gateWaitMs, execMs, t0)
-		s.recordToolHistory(sessID, name, args, argsStr, te.Message, true, time.Since(t0).Milliseconds(), "error", dec, te.Code, workDir, false)
+		s.recordToolHistory(sessID, name, args, argsStr, te.Message, true, time.Since(t0).Milliseconds(), "error", dec, te.Code, workDir)
 		return errResultStructured(te), nil, nil
 	}
 	if s.redactor != nil {
@@ -597,15 +583,14 @@ func (s *Server) runToolWithHint(
 		e.GateWaitMs = gateWaitMs
 		e.ExecMs = execMs
 		e.Result = fullOut
-		e.CacheHit = cacheHit
 		e.Usage = usage
 	})
-	s.recordToolHistory(sessID, name, args, argsStr, fullOut, false, totalMs, status, dec, "", workDir, cacheHit)
+	s.recordToolHistory(sessID, name, args, argsStr, fullOut, false, totalMs, status, dec, "", workDir)
 	injected := s.injectOrDeferHostContext(ctx, sessID, name, llmOut)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: injected}}}, nil, nil
 }
 
-func (s *Server) recordToolHistory(sessID, name string, args any, argsJSON, output string, isErr bool, ms int64, status, decision string, errCode ErrorCode, workDir string, cacheHit bool) {
+func (s *Server) recordToolHistory(sessID, name string, args any, argsJSON, output string, isErr bool, ms int64, status, decision string, errCode ErrorCode, workDir string) {
 	if s.history == nil || name == "history" {
 		return
 	}
@@ -623,7 +608,6 @@ func (s *Server) recordToolHistory(sessID, name string, args any, argsJSON, outp
 		Decision:      decision,
 		ErrorCode:     string(errCode),
 		WorkingDir:    workDir,
-		CacheHit:      cacheHit,
 	})
 }
 
@@ -732,7 +716,7 @@ func deriveDecision(mode config.PermissionMode, status string, v safety.Verdict)
 }
 
 // injectOrDeferHostContext defers the [HostTime] header into encodeFastRPCResponse when
-// serving via tryFastMCPPost, avoiding a full-body string copy on every cached MCP call.
+// serving via tryFastMCPPost, avoiding a full-body string copy on every MCP call.
 func (s *Server) injectOrDeferHostContext(ctx context.Context, sessID, toolName, body string) string {
 	if nested, _ := ctx.Value(inBatchCtxKey).(bool); nested {
 		return body
@@ -924,7 +908,7 @@ func (s *Server) enforceModeGate(
 		tgt, summary, prev, pErr = previewFn()
 		if pErr != nil {
 			s.finishToolError(auditID, "error", pErr.Error(), "", started)
-			s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, pErr.Error(), true, time.Since(started).Milliseconds(), "error", "preview-error", ErrInvalidArgs, workDir, false)
+			s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, pErr.Error(), true, time.Since(started).Milliseconds(), "error", "preview-error", ErrInvalidArgs, workDir)
 			return "", errResult(pErr.Error())
 		}
 	}
@@ -934,7 +918,7 @@ func (s *Server) enforceModeGate(
 		hint := "Switch mode to YOLO in WebUI to run directly"
 		ms := time.Since(started).Milliseconds()
 		s.finishToolErrorWithTiming(auditID, status, dec, gErr.Error(), hint, ms, 0, started)
-		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, gErr.Error(), true, ms, status, dec, code, workDir, false)
+		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, gErr.Error(), true, ms, status, dec, code, workDir)
 		return "", errResultStructured(ToolError{
 			Code: code, Retryable: retryable, Tool: name, Target: target, Message: gErr.Error(), Hint: hint,
 		})
@@ -983,7 +967,7 @@ func (s *Server) runSafetyHook(
 	if v.Action == safety.ActionBlock {
 		msg := "blocked by safety hook (" + v.RuleID + "): " + v.Reason
 		s.finishToolErrorWithTiming(auditID, "blocked_safety", "safety-blocked", v.Reason, v.Hint, 0, 0, started)
-		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, msg, true, time.Since(started).Milliseconds(), "blocked_safety", "safety-blocked", ErrSafetyBlocked, workDir, false)
+		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, msg, true, time.Since(started).Milliseconds(), "blocked_safety", "safety-blocked", ErrSafetyBlocked, workDir)
 		return v, errResultStructured(ToolError{
 			Code: ErrSafetyBlocked, Retryable: false, Tool: name, Target: target,
 			Message: msg,
@@ -1011,7 +995,7 @@ func (s *Server) confirmSafetyAction(
 	if mutating && mode == config.ModeReadOnly {
 		msg := fmt.Sprintf("server is in read-only mode; %q is not permitted", name)
 		s.finishToolErrorWithTiming(auditID, "blocked_readonly", "blocked_readonly", msg, "", 0, 0, started)
-		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, msg, true, time.Since(started).Milliseconds(), "blocked_readonly", "blocked_readonly", ErrReadOnlyMode, workDir, false)
+		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, msg, true, time.Since(started).Milliseconds(), "blocked_readonly", "blocked_readonly", ErrReadOnlyMode, workDir)
 		return errResult(msg)
 	}
 	dec, err := s.gate.RequestApproval(ctx, auditID, name, target, "SAFETY ESCALATION: "+v.Reason, argsJSON, argsJSON, time.Duration(approvalSec)*time.Second)
@@ -1022,7 +1006,7 @@ func (s *Server) confirmSafetyAction(
 		}
 		ms := time.Since(started).Milliseconds()
 		s.finishToolErrorWithTiming(auditID, "denied", "webui-denied", reason, v.Hint, ms, 0, started)
-		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, "safety approval denied: "+reason, true, ms, "denied", "webui-denied", ErrPermissionDenied, workDir, false)
+		s.recordToolHistory(s.sessionKey(ctx), name, args, argsJSON, "safety approval denied: "+reason, true, ms, "denied", "webui-denied", ErrPermissionDenied, workDir)
 		return errResult("safety approval denied: " + reason)
 	}
 	return nil

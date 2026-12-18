@@ -733,7 +733,6 @@ func (st *scanState) scratchToSummary(sc *entryScratch, fallbackID int64, snippe
 		Decision:      bytesToInternedString(sc.decision),
 		ErrorCode:     bytesToInternedString(sc.errorCode),
 		WorkingDir:    string(sc.workingDir),
-		CacheHit:      sc.cacheHit,
 	}
 }
 
@@ -1040,7 +1039,6 @@ func toEntrySummary(rec EntryRecord, snippet string) EntrySummary {
 		Decision:      rec.Decision,
 		ErrorCode:     rec.ErrorCode,
 		WorkingDir:    rec.WorkingDir,
-		CacheHit:      rec.CacheHit,
 	}
 }
 
