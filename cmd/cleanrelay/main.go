@@ -170,11 +170,19 @@ func main() {
 		os.Exit(1)
 	}
 	if runServer(f, store, hub, ln, actualPort, dual) {
-		if err := syscall.Exec("/proc/self/exe", os.Args, os.Environ()); err != nil {
-			hub.Log(telemetry.LevelError, "SYS", "restart failed: %v", err)
-			os.Exit(1)
-		}
+		restartRelay(hub)
 	}
+}
+
+func restartRelay(hub *telemetry.Hub) {
+	if err := syscall.Exec("/proc/self/exe", os.Args, os.Environ()); err != nil {
+		hub.Log(telemetry.LevelError, "SYS", "restart failed: %v", err)
+		os.Exit(1)
+	}
+}
+
+func supportsRestart(f cliFlags) bool {
+	return runtime.GOOS == "linux" && !f.stdio && !f.rotateToken && !f.randomPort && f.port > 0
 }
 
 func handleEarlyCommands(f cliFlags, proj string) bool {
@@ -312,7 +320,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	defer stop()
 
 	var restart atomic.Bool
-	if runtime.GOOS == "linux" && !f.stdio && !f.rotateToken && !f.randomPort && f.port > 0 {
+	if supportsRestart(f) {
 		uiSrv.SetRestart(func() { restart.Store(true); stop() })
 	}
 	go uiSrv.StartTelemetryLoop(ctx)

@@ -20,3 +20,7 @@ web/node_modules/
 internal/webui/dist/
 cmd/cleanrelay/default.pgo
 profiles/
+
+!scripts/
+!scripts/relay_upgrade.py
+!scripts/test_relay_upgrade.py

@@ -99,6 +99,8 @@ uninstall:
 
 test: $(WEB_DIST)/index.html
 	$(GO) test -race -v ./...
+	python3 -m unittest discover -s scripts
+	cd $(WEB_DIR) && node --test test/*.mjs
 
 clean:
 	rm -rf $(BIN) $(BIN).exe dist profiles $(PKG)/default.pgo *.test *.out coverage.txt
@@ -110,7 +112,7 @@ audit:
 ifeq ($(LIZARD),)
 	$(error "lizard not found in PATH — install lizard to run complexity audit")
 endif
-	$(LIZARD) -C 10 -w -x "*/vendor/*" -x "*/dist/*" cmd/ internal/
+	$(LIZARD) -C 10 -w -x "*/vendor/*" -x "*/dist/*" cmd/ internal/ scripts/
 	$(GO) vet ./...
 	@if [ -d "$(WEB_DIR)/node_modules" ]; then cd $(WEB_DIR) && $(NPM) run typecheck; fi
 

@@ -62,6 +62,11 @@ func TestOAuthPKCEAndTokens(t *testing.T) {
 
 	authed := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	authed.Header.Set("Authorization", "Bearer "+at)
+	assertRegisteredToken(t, mgr, authed, at, cid)
+}
+
+func assertRegisteredToken(t *testing.T, mgr *Manager, authed *http.Request, at, cid string) {
+	t.Helper()
 	id, host := mgr.RegistrationHint(authed)
 	if id == "" || id == at || id == cid || host != "127.0.0.1" {
 		t.Fatal("bad registration hint")
@@ -72,6 +77,11 @@ func TestOAuthPKCEAndTokens(t *testing.T) {
 	if mgr.Authorized(httptest.NewRequest(http.MethodGet, "/mcp", nil), "bad") {
 		t.Fatal("expected bad token rejected")
 	}
+	assertRevokedToken(t, mgr, authed)
+}
+
+func assertRevokedToken(t *testing.T, mgr *Manager, authed *http.Request) {
+	t.Helper()
 	if n := mgr.RevokeAllTokens(); n < 2 {
 		t.Fatalf("expected >=2 revoked tokens, got %d", n)
 	}

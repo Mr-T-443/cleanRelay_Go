@@ -41,7 +41,7 @@
 ## Quick Start
 
 ```bash
-# Build static release binary (Go 1.24+ & Node.js 20+ required at build time only)
+# Build static release binary (Go 1.27.1+ and Node.js 22.18+ for development, Python 3.11+ for upgrade tests)
 make release
 
 # Validate or inspect effective configuration
@@ -149,3 +149,31 @@ make install      # Install ./cleanrelay into ~/.local/bin
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Measuring MCP activity
+
+Use the same Go toolchain, assets, history setting and CPU count for both builds. Keep profiles local. The synthetic HTTP benchmark creates a temporary workspace and runs eleven scenarios. The fixed-state test seeds the same 400 reads before measuring dashboard requests.
+
+```sh
+make web
+make test
+make audit
+go test ./internal/mcpserver -run '^$' -bench 'MCP|Attributed' -benchmem -benchtime=500ms -count=5
+go test ./cmd/cr-bench -run '^$' -bench FixedState -benchmem -benchtime=2s -count=5
+go run ./cmd/cr-bench -workers 4 -duration 800ms -history=true
+go test ./internal/mcpserver -run '^$' -bench Attributed -benchtime=3s -cpuprofile=cpu.out -memprofile=heap.out
+go tool pprof -top -cum cpu.out
+```
+
+## Detached Linux upgrades
+
+The optional `scripts/relay_upgrade.py` targets a user-owned `~/.local/bin/cleanrelay`, system unit `cleanrelay.service`, `Restart=always`, and a loopback admin dashboard on port 9494. It requires Python 3.11+, pidfds, and a separate running user systemd manager. Back up configuration first. Provide a verified native binary, its expected SHA-256 and the installed SHA-256. The preflight checks both hashes, the running image and dashboard health.
+
+```sh
+python3 scripts/relay_upgrade.py "$candidate" "$new_sha" "$old_sha" --check
+systemd-run --user --on-active=30s --timer-property=AccuracySec=1s \
+  --unit=cleanrelay-upgrade /usr/bin/python3 "$PWD/scripts/relay_upgrade.py" "$candidate" "$new_sha" "$old_sha"
+journalctl --user -u cleanrelay-upgrade.service
+```
+
+The second command arms a real replacement. The script retains the old image alongside the executable, swaps atomically and signals only the verified process. Systemd starts the new image. Two consecutive health checks must pass for that PID. Failed startup triggers restoration of the previous image. Configuration and tunnel settings stay in place. Active sessions may disconnect. A local health check cannot verify an external tunnel.
