@@ -24,3 +24,6 @@ profiles/
 !scripts/
 !scripts/relay_upgrade.py
 !scripts/test_relay_upgrade.py
+
+!docs/
+!docs/direct-reads.md

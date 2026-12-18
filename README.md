@@ -16,9 +16,9 @@
   - `read` — File/line-slice reads, concurrent `paths[]`, directory listings/trees, metadata + SHA-256, unified `diff_with`, or SSRF-safe `https://` fetch across `local` or SSH targets (SFTP + SSH fallback, opt-in per-profile TTL caching).
   - `search` — Parallel zero-regex literal fast path or regex content search and filename search on `local` or SSH targets.
   - `write` — Atomic full writes, `append`, line patches, snippet `old`/`new` or `edits[]` (with nearest-line fuzzy `ERR_EDIT_MISMATCH` hints), compact JSON `WriteAck` by default (`dry_run`/`diff` for full unified diffs), and concurrent `files[]` with deadlock-free per-path locks locally and atomic SFTP temp+rename remotely.
-- **Structured AI Ergonomics & Multi-Target Cache:**
+- **Structured AI Ergonomics & Direct Reads:**
   - Unified JSON `ToolError` envelope across 12 stable error codes (`ERR_INVALID_ARGS`, `ERR_NOT_FOUND`, `ERR_JAIL_VIOLATION`, `ERR_SAFETY_BLOCKED`, `ERR_READONLY_MODE`, `ERR_PERMISSION_DENIED`, `ERR_APPROVAL_TIMEOUT`, `ERR_EDIT_MISMATCH`, `ERR_CMD_TIMEOUT`, `ERR_SSH_CONNECTION`, `ERR_USER_CONTROL`, `ERR_INTERNAL`) with `retryable`, `hint`, and `details`.
-  - Target-namespaced `WorkspaceCache` with shared global memory cap: direct `syscall.Stat`-validated LRU + multi-root `fsnotify` watcher with custom exclude globs/depth locally, plus opt-in per-SSH-profile TTL caching with instant auto-invalidation on remote mutations.
+  - Local and SSH reads and searches query the requested target directly. The file watcher, background workspace indexing, cache settings, cache endpoints and refresh tool argument have been removed. Remove the retired -cache-mb flag from launch commands. Older INI settings are ignored.
 - **High-Throughput & Low-Resource Runtime (PC, Edge & Android):**
   - Pooled-buffer JSON-RPC 2.0 `tools/call` fast path with transparent `go-sdk` fallback, pooled 256 KiB sliding-window JSONL search with whole-window pre-check, true in-place circular terminal ring buffers, lock-free atomic secret redaction, and SIMD-assisted case-insensitive search.
   - Battery- and mobile-friendly idle behavior: zero background telemetry timer wakeups when no WebUI dashboard tab is connected, and automatic hardware/OS-scaled soft `GOMEMLIMIT` (`64–128 MiB` on Android / ≤2 GiB RAM, `256–512 MiB` on desktop/server; overridable via `GOMEMLIMIT`).
@@ -30,7 +30,7 @@
   - Dual-stack IPv4/IPv6 listener, Cloudflare Quick/Named Tunnel supervisor, native Tailscale Funnel (`-public-url`, `-no-tunnel`), and OAuth 2.1 (DCR + PKCE).
 - **Embedded TypeScript WebUI (`web/` → `internal/webui/dist`):**
   - React 19 + Tailwind CSS v4 + `xterm.js` + `uPlot` compiled into static assets and embedded via `//go:embed`, synced via payload-carrying delta SSE events, 80ms burst micro-batching, and conditional `/api/state?since_ver=` (`304 Not Modified`).
-  - **10 Views:** **Overview** (KPIs, execution mode, active command cancellation, multi-endpoint copy panel, compact connected clients summary, live `uPlot` charts), **MCP Clients** (ingress classification, IP + async cached rDNS hostnames, negotiated capabilities, User-Agent/Origin, live per-client call/error/latency/IO metrics), **Terminal** (full-screen multi-tab human `xterm.js` PTY + SSH terminal with persistent mounted tabs, rename/clear/font-size/signal/respawn), **Live Guidance**, **Approvals & Safety** (live countdown timers + session auto-approval rules), **MCP Activity** (Expand All / Collapse All, active command cancellation, syntax highlighting), **History** (redesigned JSONL search with regex/case toggles, master-detail inspector, JSONL export), **System & Cache**, **Diagnostic Logs**, and tabbed **Settings & SSH** (fleet SSH diagnostics + host-key pinning).
+  - **10 Views:** **Overview** (KPIs, execution mode, active command cancellation, multi-endpoint copy panel, compact connected clients summary, live `uPlot` charts), **MCP Clients** (ingress classification, IP + async rDNS hostnames, negotiated capabilities, User-Agent/Origin, live per-client call/error/latency/IO metrics), **Terminal** (full-screen multi-tab human `xterm.js` PTY + SSH terminal with persistent mounted tabs, rename/clear/font-size/signal/respawn), **Live Guidance**, **Approvals & Safety** (live countdown timers + session auto-approval rules), **MCP Activity** (Expand All / Collapse All, active command cancellation, syntax highlighting), **History** (redesigned JSONL search with regex/case toggles, master-detail inspector, JSONL export), **System**, **Diagnostic Logs**, and tabbed **Settings & SSH** (fleet SSH diagnostics + host-key pinning).
 - **Modern CLI & Single-File INI Config:**
   - TTY, terminal-width, and `NO_COLOR`-aware side-by-side startup banner + half-block QR, single-line colorized runtime activity logs, masked tokens in logs, shutdown summary, `cleanrelay doctor`, and grouped `--help`.
   - Every knob configurable via `config.ini` (`[server]`, `[limits]`, `[security]`, `[mcp]`, `[instructions]`, `[history]`, `[terminal]`, `[tunnel]`, `[logging]`, `[safety]`, `[ssh.<name>]`).
@@ -68,7 +68,7 @@ make release
 
 ## Activity and guidance
 
-Open **MCP Activity** and expand a call for an Hjson preview. **Command** shows a decoded Bash command when a single `cmd` is available. **Raw** shows the recorded request and response, subject to redaction. Preview formatting never changes the executed request. Oversized, clipped, or unsupported previews fall back to the recorded text.
+Use Ctrl+K or Cmd+K to jump to any section. Open **MCP Activity** and expand a call for a color-coded Hjson preview with inline Bash highlighting. **Command** shows a decoded Bash command when a single `cmd` is available. **Raw** shows the recorded request and response, subject to redaction. Preview formatting never changes the executed request. Oversized, clipped, or unsupported previews fall back to the recorded text.
 
 All seven tools accept optional `task_id`, `model_id`, `from`, and `descrip` strings in arguments or request `_meta`. For example, a client can send
 
@@ -84,7 +84,7 @@ Dashboard errors count tool errors and timeouts. Policy blocks and denials have 
 
 ## Restart controls
 
-**Overview** offers an authenticated CleanRelay restart for fixed-port Linux HTTP processes with /proc mounted. Stdio, random ports, and startup token rotation disable it. Restart re-executes the current process image with its original arguments, disconnecting active tools and terminals. Use the service manager to deploy a replacement binary.
+**Overview → Connections → Restart services** offers an authenticated CleanRelay restart for fixed-port Linux HTTP processes with /proc mounted. Stdio, random ports, and startup token rotation disable it. Restart re-executes the current process image with its original arguments, disconnecting active tools and terminals. Use the service manager to deploy a replacement binary.
 
 A running Cloudflare tunnel restarts with the relay. Quick Tunnel URLs can change. A configured `.ts.net` public URL enables Tailscale controls. **Restart Both** restarts tailscaled first and then the relay. This requires existing noninteractive systemd permission for tailscaled.service and can interrupt other tailnet connections. No privileges are granted automatically.
 
@@ -177,3 +177,5 @@ journalctl --user -u cleanrelay-upgrade.service
 ```
 
 The second command arms a real replacement. The script retains the old image alongside the executable, swaps atomically and signals only the verified process. Systemd starts the new image. Two consecutive health checks must pass for that PID. Failed startup triggers restoration of the previous image. Configuration and tunnel settings stay in place. Active sessions may disconnect. A local health check cannot verify an external tunnel.
+
+[Direct-read migration and performance results](docs/direct-reads.md)
