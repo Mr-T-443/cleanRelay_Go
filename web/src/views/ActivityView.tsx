@@ -1,6 +1,6 @@
 import { memo, useMemo, useState } from 'react';
 import {
-  Activity,
+  Activity, Pause, Play, Search, SlidersHorizontal, RotateCcw,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
@@ -127,80 +127,279 @@ const ActivityRow = memo(function ActivityRow({
   const [wrap, setWrap] = useState(true);
   const entry = fullEntry ?? summary;
   const preview = useMemo(() => previewRequest(isOpen ? entry.args : ''), [isOpen, entry.args]);
+  const raw = isOpen ? ['=== REQUEST ===', entry.args, '', '=== RESPONSE ===', entry.result ?? entry.error ?? ''].join('\n') : '';
   const requestText = tab === 'command' ? preview.command : preview.text;
   const tone = statusTone(entry.status);
   const tok = callTokens(entry.usage);
   const tAccent = toolAccent(entry.tool);
   const summaryText = useMemo(() => summarizeCall(entry), [entry]);
 
-  const badgeColor =
-    tone === 'ok'
-      ? 'bg-emerald-500/15 text-emerald-400'
-      : tone === 'warn'
-        ? 'bg-amber-500/15 text-amber-300'
-        : tone === 'info'
-          ? 'bg-sky-500/15 text-sky-300'
-          : 'bg-red-500/15 text-red-400';
+  function renderTiming() {
+    return (
+          <span className="flex items-center gap-1.5 font-mono-code text-right tabular-nums" style={{ color: 'var(--text-muted)' }}>
+            {tok.inVal + tok.outVal > 0 && (
+              <span>
+                {tok.source === 'actual' ? '' : '~'}
+                {formatCount(tok.inVal)}/{formatCount(tok.outVal)}t
+              </span>
+            )}
+            {entry.cache_hit && (
+              <span className="rounded bg-teal-500/20 px-1 py-0.5 text-[10px] font-bold text-teal-300">HIT</span>
+            )}
+            <span>{entry.status === 'running' || entry.status === 'waiting_approval' ? '...' : `${entry.ms}ms`}</span>
+          </span>
+    );
+  }
+
+  function renderSummary() {
+    const badgeColor = {
+      ok: 'bg-emerald-500/15 text-emerald-400',
+      warn: 'bg-amber-500/15 text-amber-300',
+      info: 'bg-sky-500/15 text-sky-300',
+      danger: 'bg-red-500/15 text-red-400',
+    }[tone];
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => onToggle(summary)}
+          aria-expanded={isOpen} className="call-row"
+        >
+          {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          <span className="font-mono-code tabular-nums" style={{ color: 'var(--text-muted)' }}>
+            {entry.ts}
+          </span>
+          <span>
+            <span
+              className="rounded px-1.5 py-0.5 font-mono-code text-[11px] font-bold"
+              style={{ backgroundColor: tAccent.bg, color: tAccent.fg }}
+            >
+              {entry.tool}
+            </span>
+          </span>
+          <span>
+            <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${badgeColor}`}>
+              {entry.status}
+            </span>
+          </span>
+          <span className="min-w-0">
+            <span className="flex items-center gap-2">
+              <strong className="truncate">{sourceLabel(entry)}</strong>
+              <span className="truncate text-[11px]" style={{color:'var(--text-secondary)'}}>{entry.ssh_profile || entry.device || 'local'} · {entry.model_id || 'unknown'}</span>
+            </span>
+            <span className="block truncate font-mono-code" style={{color: entry.error ? 'var(--danger)' : 'var(--text-secondary)'}}>
+              {entry.error || summaryText || entry.descrip}
+            </span>
+          </span>
+          {renderTiming()}
+        </button>
+      </>
+    );
+  }
+
+  function renderTabs() {
+    return (
+      <>
+        <div className="flex flex-wrap items-center gap-1">
+          {(['overview', 'request', ...(preview.command ? ['command'] : []), 'response', 'raw'] as DetailTab[]).map((dt) => (
+            <button
+              key={dt}
+              type="button"
+              onClick={() => setTab(dt)}
+              className="rounded-md border px-2.5 py-1 text-[11px] font-semibold capitalize cursor-pointer"
+              style={{
+                backgroundColor: tab === dt ? 'var(--accent-strong)' : 'var(--bg-elevated)',
+                borderColor: tab === dt ? 'var(--accent)' : 'var(--border-subtle)',
+                color: tab === dt ? '#fff' : 'var(--text-secondary)',
+              }}
+            >
+              {dt === 'request' ? preview.format : dt}
+            </button>
+          ))}
+          {isLoadingFull && (
+            <span className="ml-2 inline-flex items-center gap-1 text-[11px] text-sky-400">
+              <Loader2 className="h-3 w-3 animate-spin" /> Loading full payload...
+            </span>
+          )}
+          {(summary.args_clipped || summary.result_clipped) && !fullEntry && !isLoadingFull && (
+            <button
+              type="button"
+              onClick={() => onLoadFull(summary.id)}
+              className="ml-2 text-[11px] text-sky-400 underline cursor-pointer"
+            >
+              Load un-truncated
+            </button>
+          )}
+        </div>
+      </>
+    );
+  }
+
+  function renderCopyControls() {
+    return (
+      <>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setWrap((w) => !w)}
+            className="flex items-center gap-1 rounded border px-2 py-1 text-[11px] cursor-pointer"
+            style={{
+              backgroundColor: wrap ? 'rgba(56,189,248,0.12)' : 'var(--bg-elevated)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <WrapText className="h-3 w-3" /> {wrap ? 'Wrap ON' : 'No Wrap'}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onCopy(
+                tab === 'response' ? 'MCP Response' : 'Request',
+                tab === 'response' ? entry.result ?? entry.error ?? '' : tab === 'raw' ? raw : requestText,
+              )
+            }
+            className="flex items-center gap-1 text-[11px] text-sky-400 hover:underline cursor-pointer"
+          >
+            <Copy className="h-3 w-3" /> Copy {tab === "overview" ? preview.format : tab}
+          </button>
+        </div>
+      </>
+    );
+  }
+
+  function renderUsage() {
+    return (
+      <>
+        <span>
+          Payload: <strong>{formatBytes(entry.usage?.req_bytes ?? entry.args_len ?? 0)}</strong> in /{' '}
+          <strong>{formatBytes(entry.usage?.resp_bytes ?? entry.result_len ?? 0)}</strong> out
+        </span>
+        <span>
+          Tokens:{' '}
+          <strong>
+            {tok.inActual ? '' : '~'}
+            {formatCount(tok.inVal)}
+          </strong>{' '}
+          /{' '}
+          <strong>
+            {tok.outActual ? '' : '~'}
+            {formatCount(tok.outVal)}
+          </strong>
+        </span>
+      </>
+    );
+  }
+
+  function renderCallFacts() {
+    return (
+      <>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5" style={{ color: 'var(--text-secondary)' }}>
+          <span>Task <strong>{entry.task_id}</strong></span>
+          <span>Model <strong>{entry.model_id || entry.usage?.model || 'unknown'}</strong></span>
+          <span>{entry.descrip}</span>
+          <span>Mode: <strong>{entry.mode}</strong></span>
+          {entry.decision && <span>Decision: <strong>{entry.decision}</strong></span>}
+          <span>Exec: <strong>{entry.exec_ms ?? 0}ms</strong></span>
+          <span>Gate: <strong>{entry.gate_wait_ms ?? 0}ms</strong></span>
+          {renderUsage()}
+        </div>
+      </>
+    );
+  }
+
+  function renderLocation() {
+    return (
+      <>
+        <div
+          className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border px-2.5 py-1.5 font-mono-code text-[11px]"
+          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+        >
+          <span className="inline-flex items-center gap-1">
+            <Server className="h-3 w-3 text-sky-400" />
+            Device: <strong>{entry.device || 'local'}</strong>
+            {entry.ssh_target && ` · ${entry.ssh_target}`}
+          </span>
+          {entry.working_dir && (
+            <span className="inline-flex items-center gap-1">
+              <Folder className="h-3 w-3 text-amber-400" />
+              CWD: <strong>{entry.working_dir}</strong>
+            </span>
+          )}
+          {entry.session_id && (
+            <span>
+              Session: <strong>{entry.client_name ? `${entry.client_name} · ` : ''}{entry.session_id}</strong>
+            </span>
+          )}
+        </div>
+      </>
+    );
+  }
+
+  function renderOverview() {
+    return (
+      <>
+        {tab === 'overview' && (
+          <div className="space-y-2.5">
+            {renderCallFacts()}
+
+            {renderLocation()}
+
+            <div>
+              <div className="mb-1 font-semibold" style={{ color: 'var(--text-muted)' }}>
+                Arguments · {preview.format}
+              </div>
+              <SyntaxCode text={preview.text} mode="raw" wrap={wrap} maxHeightClass="max-h-56" />
+            </div>
+
+            {entry.result && (
+              <div>
+                <div className="mb-1 font-semibold" style={{ color: 'var(--text-muted)' }}>
+                  Response ({formatBytes(entry.result_len ?? entry.result.length)})
+                </div>
+                <SyntaxCode text={entry.result} mode="auto" wrap={wrap} maxHeightClass="max-h-[26rem]" />
+              </div>
+            )}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  function renderPayload() {
+    return (
+      <>
+        {tab === 'command' && <CommandPreview command={preview.command} wrap={wrap} />}
+        {tab === 'request' && (
+          <SyntaxCode text={preview.text} mode="raw" wrap={wrap} maxHeightClass="max-h-[32rem]" />
+        )}
+
+        {tab === 'response' && (
+          <SyntaxCode
+            text={entry.result || entry.error || '(no response body)'}
+            mode="auto"
+            wrap={wrap}
+            maxHeightClass="max-h-[34rem]"
+          />
+        )}
+
+        {tab === 'raw' && (
+          <SyntaxCode
+            text={raw}
+            mode="raw"
+            wrap={wrap}
+            maxHeightClass="max-h-[34rem]"
+          />
+        )}
+      </>
+    );
+  }
 
   return (
     <div
       className="overflow-hidden rounded-lg border"
       style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
     >
-      <button
-        type="button"
-        onClick={() => onToggle(summary)}
-        className="grid w-full grid-cols-[18px_62px_68px_94px_1fr_auto] items-center gap-2 px-3 py-2 text-left text-xs cursor-pointer"
-      >
-        {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-        <span className="font-mono-code tabular-nums" style={{ color: 'var(--text-muted)' }}>
-          {entry.ts}
-        </span>
-        <span>
-          <span
-            className="rounded px-1.5 py-0.5 font-mono-code text-[11px] font-bold"
-            style={{ backgroundColor: tAccent.bg, color: tAccent.fg }}
-          >
-            {entry.tool}
-          </span>
-        </span>
-        <span>
-          <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${badgeColor}`}>
-            {entry.status}
-          </span>
-        </span>
-        <span className="flex min-w-0 items-center gap-1.5 truncate font-mono-code">
-          <span
-            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
-            style={{
-              backgroundColor: entry.ssh_profile ? 'rgba(249,115,22,0.18)' : 'rgba(56,189,248,0.12)',
-              color: entry.ssh_profile ? '#fb923c' : '#38bdf8',
-            }}
-          >
-            {entry.ssh_profile ? `ssh:${entry.ssh_profile}` : entry.device || 'local'}
-          </span>
-          {(entry.from || entry.client_name) && (
-            <span className="shrink-0 rounded bg-purple-500/15 px-1.5 py-0.5 text-[10px] text-purple-300">
-              {entry.from === 'unknown' ? entry.client_name || 'unknown' : entry.from || entry.client_name}
-            </span>
-          )}
-          <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
-            {summaryText}
-          </span>
-        </span>
-        <span className="flex items-center gap-1.5 font-mono-code text-right tabular-nums" style={{ color: 'var(--text-muted)' }}>
-          {tok.inVal + tok.outVal > 0 && (
-            <span>
-              {tok.source === 'actual' ? '' : '~'}
-              {formatCount(tok.inVal)}/{formatCount(tok.outVal)}t
-            </span>
-          )}
-          {entry.cache_hit && (
-            <span className="rounded bg-teal-500/20 px-1 py-0.5 text-[10px] font-bold text-teal-300">HIT</span>
-          )}
-          <span>{entry.status === 'running' || entry.status === 'waiting_approval' ? '...' : `${entry.ms}ms`}</span>
-        </span>
-      </button>
+      {renderSummary()}
 
       {isOpen && (
         <div
@@ -208,63 +407,9 @@ const ActivityRow = memo(function ActivityRow({
           style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1">
-              {(['overview', 'request', ...(preview.command ? ['command'] : []), 'response', 'raw'] as DetailTab[]).map((dt) => (
-                <button
-                  key={dt}
-                  type="button"
-                  onClick={() => setTab(dt)}
-                  className="rounded-md border px-2.5 py-1 text-[11px] font-semibold capitalize cursor-pointer"
-                  style={{
-                    backgroundColor: tab === dt ? 'var(--accent-strong)' : 'var(--bg-elevated)',
-                    borderColor: tab === dt ? 'var(--accent)' : 'var(--border-subtle)',
-                    color: tab === dt ? '#fff' : 'var(--text-secondary)',
-                  }}
-                >
-                  {dt === 'request' ? preview.format : dt}
-                </button>
-              ))}
-              {isLoadingFull && (
-                <span className="ml-2 inline-flex items-center gap-1 text-[11px] text-sky-400">
-                  <Loader2 className="h-3 w-3 animate-spin" /> Loading full payload...
-                </span>
-              )}
-              {(summary.args_clipped || summary.result_clipped) && !fullEntry && !isLoadingFull && (
-                <button
-                  type="button"
-                  onClick={() => onLoadFull(summary.id)}
-                  className="ml-2 text-[11px] text-sky-400 underline cursor-pointer"
-                >
-                  Load un-truncated
-                </button>
-              )}
-            </div>
+            {renderTabs()}
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setWrap((w) => !w)}
-                className="flex items-center gap-1 rounded border px-2 py-1 text-[11px] cursor-pointer"
-                style={{
-                  backgroundColor: wrap ? 'rgba(56,189,248,0.12)' : 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                }}
-              >
-                <WrapText className="h-3 w-3" /> {wrap ? 'Wrap ON' : 'No Wrap'}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onCopy(
-                    tab === 'response' ? 'MCP Response' : 'Request',
-                    tab === 'response' ? entry.result ?? entry.error ?? '' : tab === 'raw' ? entry.args : requestText,
-                  )
-                }
-                className="flex items-center gap-1 text-[11px] text-sky-400 hover:underline cursor-pointer"
-              >
-                <Copy className="h-3 w-3" /> Copy
-              </button>
-            </div>
+            {renderCopyControls()}
           </div>
 
           {entry.error && (
@@ -274,103 +419,47 @@ const ActivityRow = memo(function ActivityRow({
             </div>
           )}
 
-          {tab === 'overview' && (
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5" style={{ color: 'var(--text-secondary)' }}>
-                <span>Task <strong>{entry.task_id}</strong></span>
-                <span>Model <strong>{entry.model_id || entry.usage?.model || 'unknown'}</strong></span>
-                <span>{entry.descrip}</span>
-                <span>Mode: <strong>{entry.mode}</strong></span>
-                {entry.decision && <span>Decision: <strong>{entry.decision}</strong></span>}
-                <span>Exec: <strong>{entry.exec_ms ?? 0}ms</strong></span>
-                <span>Gate: <strong>{entry.gate_wait_ms ?? 0}ms</strong></span>
-                <span>
-                  Payload: <strong>{formatBytes(entry.usage?.req_bytes ?? entry.args_len ?? 0)}</strong> in /{' '}
-                  <strong>{formatBytes(entry.usage?.resp_bytes ?? entry.result_len ?? 0)}</strong> out
-                </span>
-                <span>
-                  Tokens:{' '}
-                  <strong>
-                    {tok.inActual ? '' : '~'}
-                    {formatCount(tok.inVal)}
-                  </strong>{' '}
-                  /{' '}
-                  <strong>
-                    {tok.outActual ? '' : '~'}
-                    {formatCount(tok.outVal)}
-                  </strong>
-                </span>
-              </div>
+          {renderOverview()}
 
-              <div
-                className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border px-2.5 py-1.5 font-mono-code text-[11px]"
-                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-              >
-                <span className="inline-flex items-center gap-1">
-                  <Server className="h-3 w-3 text-sky-400" />
-                  Device: <strong>{entry.device || 'local'}</strong>
-                  {entry.ssh_target && ` · ${entry.ssh_target}`}
-                </span>
-                {entry.working_dir && (
-                  <span className="inline-flex items-center gap-1">
-                    <Folder className="h-3 w-3 text-amber-400" />
-                    CWD: <strong>{entry.working_dir}</strong>
-                  </span>
-                )}
-                {entry.session_id && (
-                  <span>
-                    Session: <strong>{entry.client_name ? `${entry.client_name} · ` : ''}{entry.session_id}</strong>
-                  </span>
-                )}
-              </div>
-
-              <div>
-                <div className="mb-1 font-semibold" style={{ color: 'var(--text-muted)' }}>
-                  Arguments · {preview.format}
-                </div>
-                <SyntaxCode text={preview.text} mode="raw" wrap={wrap} maxHeightClass="max-h-56" />
-              </div>
-
-              {entry.result && (
-                <div>
-                  <div className="mb-1 font-semibold" style={{ color: 'var(--text-muted)' }}>
-                    Response ({formatBytes(entry.result_len ?? entry.result.length)})
-                  </div>
-                  <SyntaxCode text={entry.result} mode="auto" wrap={wrap} maxHeightClass="max-h-[26rem]" />
-                </div>
-              )}
-            </div>
-          )}
-
-          {tab === 'command' && <CommandPreview command={preview.command} wrap={wrap} />}
-          {tab === 'request' && (
-            <SyntaxCode text={preview.text} mode="raw" wrap={wrap} maxHeightClass="max-h-[32rem]" />
-          )}
-
-          {tab === 'response' && (
-            <SyntaxCode
-              text={entry.result || '(no response body)'}
-              mode="auto"
-              wrap={wrap}
-              maxHeightClass="max-h-[34rem]"
-            />
-          )}
-
-          {tab === 'raw' && (
-            <SyntaxCode
-              text={`=== REQUEST ===\n${entry.args}\n\n=== RESPONSE ===\n${entry.result ?? ''}`}
-              mode="raw"
-              wrap={wrap}
-              maxHeightClass="max-h-[34rem]"
-            />
-          )}
+          {renderPayload()}
         </div>
       )}
     </div>
   );
 });
 
+function sourceLabel(a: AuditEntry) {
+  return a.from && a.from !== 'unknown' ? a.from : a.client_name || 'Unknown';
+}
+
+function matchesValue(filter: string, value?: string) {
+  return filter === 'all' || filter === value;
+}
+
+function matchesKind(a: AuditEntry, kind: FilterKind) {
+  switch (kind) {
+    case 'ok': return ['allowed', 'approved'].includes(a.status);
+    case 'errors': return ['error', 'timeout'].includes(a.status);
+    case 'approval': return ['waiting_approval', 'approved', 'denied', 'blocked_safety', 'blocked_jail', 'blocked_readonly'].includes(a.status);
+    case 'ssh': return Boolean(a.ssh_profile || a.ssh_target || a.device !== 'local');
+    case 'cache': return a.cache_hit;
+    default: return true;
+  }
+}
+
+function matchesQuery(a: AuditEntry, q: string) {
+  return [a.tool, a.target, a.status, a.decision, a.error, a.device, a.ssh_profile,
+    a.ssh_target, a.working_dir, a.session_id, a.client_name, a.from, a.task_id,
+    a.model_id, a.descrip, a.paths?.join(' '), a.args].join(' ').toLowerCase().includes(q);
+}
+
 export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) {
+  const [snapshot, setSnapshot] = useState<AuditEntry[] | null>(null);
+  const [limit, setLimit] = useState(50);
+  const [service, setService] = useState('all');
+  const [slowFirst, setSlowFirst] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
+  const entries = snapshot ?? state.audit;
   const [perfExpanded, setPerfExpanded] = useState(false);
   const [filter, setFilter] = useState<FilterKind>('all');
   const [toolFilter, setToolFilter] = useState('all');
@@ -394,12 +483,12 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
       devices.add(p.name);
       sshProfiles.add(p.name);
     }
-    for (const a of state.audit) {
+    for (const a of entries) {
       tools.add(a.tool);
       if (a.device) devices.add(a.device);
       if (a.ssh_profile) sshProfiles.add(a.ssh_profile);
       if (a.session_id) {
-        sessions.set(a.session_id, `${a.from && a.from !== 'unknown' ? a.from : a.client_name || 'Client'} · ${a.session_id.slice(-12)}`);
+        sessions.set(a.session_id, `${sourceLabel(a)} · ${a.session_id.slice(-12)}`);
       }
       if (a.working_dir) projects.add(a.working_dir);
     }
@@ -410,7 +499,7 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
       sessions: Array.from(sessions.entries()),
       projects: Array.from(projects).sort(),
     };
-  }, [state.audit, state.settings.ssh_profiles, state.tools]);
+  }, [entries, state.settings.ssh_profiles, state.tools]);
 
   const totals = useMemo(() => {
     const agg = { calls: 0, errors: 0, bytes: 0, inTok: 0, outTok: 0, actIn: 0, actOut: 0, estIn: 0, estOut: 0 };
@@ -430,40 +519,18 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return state.audit.filter((a) => {
-      if (filter === 'ok' && a.status !== 'allowed' && a.status !== 'approved') return false;
-      if (filter === 'errors' && !['error', 'timeout'].includes(a.status)) return false;
-      if (filter === 'approval' && !['waiting_approval', 'approved', 'denied', 'blocked_safety', 'blocked_jail', 'blocked_readonly'].includes(a.status)) return false;
-      if (filter === 'ssh' && !a.ssh_profile && !a.ssh_target && a.device === 'local') return false;
-      if (filter === 'cache' && !a.cache_hit) return false;
-      if (toolFilter !== 'all' && a.tool !== toolFilter) return false;
-      if (deviceFilter !== 'all' && (a.device || 'local') !== deviceFilter) return false;
-      if (sshFilter !== 'all' && (a.ssh_profile || '') !== sshFilter) return false;
-      if (sessionFilter !== 'all' && (a.session_id || '') !== sessionFilter) return false;
-      if (projectFilter !== 'all' && (a.working_dir || '') !== projectFilter) return false;
-      if (q) {
-        const hay = [
-          a.tool,
-          a.target,
-          a.status,
-          a.decision ?? '',
-          a.error ?? '',
-          a.device ?? '',
-          a.ssh_profile ?? '',
-          a.ssh_target ?? '',
-          a.working_dir ?? '',
-          a.session_id ?? '',
-          a.client_name ?? '', a.from ?? '', a.task_id ?? '', a.model_id ?? '', a.descrip ?? '',
-          (a.paths ?? []).join(' '),
-          a.args,
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+    const matches = entries.filter((a) => {
+      if (!matchesKind(a, filter)) return false;
+      if (!matchesValue(service, sourceLabel(a))) return false;
+      if (!matchesValue(toolFilter, a.tool)) return false;
+      if (!matchesValue(deviceFilter, a.device || 'local')) return false;
+      if (!matchesValue(sshFilter, a.ssh_profile)) return false;
+      if (!matchesValue(sessionFilter, a.session_id)) return false;
+      if (!matchesValue(projectFilter, a.working_dir)) return false;
+      return !q || matchesQuery(a, q);
     });
-  }, [state.audit, filter, toolFilter, deviceFilter, sshFilter, sessionFilter, projectFilter, query]);
+    return slowFirst ? matches.sort((a,b) => b.ms - a.ms) : matches;
+  }, [entries, service, slowFirst, filter, toolFilter, deviceFilter, sshFilter, sessionFilter, projectFilter, query]);
 
   async function loadFullEntry(id: string) {
     if (fullCache[id] || loadingIds.has(id)) return;
@@ -498,7 +565,7 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
   }
 
   function expandAll() {
-    const visible = filtered.slice(0, 200);
+    const visible = filtered.slice(0, limit);
     setOpenIds(new Set(visible.map((e) => e.id)));
   }
 
@@ -521,11 +588,18 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
     onNotify(ok ? `${label} copied` : 'Clipboard unavailable', ok ? 'ok' : 'error');
   }
 
+  function resetFilters() {
+    setQuery(''); setService('all'); setFilter('all'); setSlowFirst(false);
+    setToolFilter('all'); setSshFilter('all'); setSessionFilter('all');
+    setDeviceFilter('all'); setProjectFilter('all'); setLimit(50);
+  }
+
   async function clearHistory() {
+    if (!window.confirm('Clear recent activity for everyone viewing this relay?')) return;
     try {
       await apiRequest('/api/audit/clear', {});
       setOpenIds(new Set());
-      setFullCache({});
+      setFullCache({}); setSnapshot(null);
       onNotify('Execution history cleared', 'ok');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Clear failed', 'error');
@@ -565,12 +639,193 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
 
   const totalInFmt = formatTokenCell(totals.inTok, totals.actIn, totals.estIn);
   const totalOutFmt = formatTokenCell(totals.outTok, totals.actOut, totals.estOut);
+  const sources = [...new Set(entries.map(sourceLabel))].sort();
+  const failures = entries.filter(a => ['error', 'timeout'].includes(a.status)).length;
+  const pausedIds = new Set(snapshot?.map(a=>a.id));
+  const pendingCount = snapshot ? state.audit.filter(a => !pausedIds.has(a.id)).length : 0;
   const activeExecs = state.active_execs ?? [];
-  const visibleEntries = filtered.slice(0, 200);
+  const visibleEntries = filtered.slice(0, limit);
   const allExpanded = visibleEntries.length > 0 && visibleEntries.every((e) => openIds.has(e.id));
+
+  function renderFeedHeading() {
+    return (
+      <>
+        <div className="section-lead">
+          <div>
+            <h1>MCP activity</h1>
+            <p>{entries.length} recent calls · {sources.length} sources · {failures} errors</p>
+          </div>
+          <button type="button" className="relay-button" onClick={() => setSnapshot(snapshot ? null : entries)}>
+            {snapshot ? <Play size={14}/> : <Pause size={14}/>}
+            {snapshot ? 'Resume feed' + (pendingCount ? ' (' + pendingCount + ' new)' : '') : 'Pause feed'}
+          </button>
+        </div>
+      </>
+    );
+  }
+
+  function renderPerformance() {
+    return (
+      <>
+        <section
+          className="rounded-xl border"
+          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+        >
+          <button
+            type="button"
+            onClick={() => setPerfExpanded((v) => !v)}
+            className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left cursor-pointer"
+          >
+            <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+              {perfExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+              MCP Tool Performance ({state.tools.length} Tools)
+            </span>
+            <div className="flex flex-wrap items-center gap-3 font-mono-code text-xs tabular-nums">
+              <span>Calls: <strong>{totals.calls}</strong></span>
+              <span style={{ color: totals.errors ? 'var(--danger)' : 'var(--text-secondary)' }}>
+                Errors: <strong>{totals.errors}</strong>
+              </span>
+              <span>Avg: <strong>{state.stats.avg_latency_ms}ms</strong></span>
+              <span>Payload: <strong>{formatBytes(totals.bytes)}</strong></span>
+              <span>
+                Tokens: <strong>{formatCount(totals.inTok + totals.outTok)}</strong> ({totalInFmt.text} / {totalOutFmt.text})
+              </span>
+            </div>
+          </button>
+
+          {perfExpanded && (
+            <div className="overflow-x-auto border-t px-4 py-3" style={{ borderColor: 'var(--border-subtle)' }}>
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                    <th className="py-2 pr-3">Tool</th>
+                    <th className="py-2 pr-3">Category</th>
+                    <th className="py-2 pr-3 text-right">Calls</th>
+                    <th className="py-2 pr-3 text-right">Errors</th>
+                    <th className="py-2 pr-3 text-right">Avg</th>
+                    <th className="py-2 pr-3 text-right">P95</th>
+                    <th className="py-2 pr-3 text-right">Max</th>
+                    <th className="py-2 pr-3 text-right">Payload</th>
+                    <th className="py-2 pr-3 text-right">In Tok</th>
+                    <th className="py-2 text-right">Out Tok</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+                  {state.tools.map((t) => renderToolRow(t, state.tool_metrics.find((x) => x.name === t.name)))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </>
+    );
+  }
+
+  function renderSearch() {
+    return (
+      <>
+        <div className="activity-search">
+          <label><Search size={16}/><input type="search" value={query} aria-label="Search activity"
+            onChange={e => setQuery(e.target.value)} placeholder="Search commands, errors, tasks or models" /></label>
+          <select aria-label="Filter source" value={service} onChange={e => setService(e.target.value)}>
+            <option value="all">All sources</option>
+            {sources.map(name => <option key={name} value={name}>{name}</option>)}
+          </select>
+          <select aria-label="Sort calls" value={slowFirst ? 'slow' : 'new'} onChange={e=>setSlowFirst(e.target.value==='slow')}>
+            <option value="new">Newest first</option><option value="slow">Slowest first</option>
+          </select>
+          <button className="relay-button" aria-expanded={advanced} onClick={()=>setAdvanced(!advanced)}>
+            <SlidersHorizontal size={14}/> Filters { [toolFilter, deviceFilter, sshFilter, sessionFilter, projectFilter].filter(x=>x!=='all').length || '' }
+          </button>
+          <button className="relay-button" onClick={resetFilters} title="Reset all filters"><RotateCcw size={14}/> Reset</button>
+        </div>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['all', 'ok', 'errors', 'approval', 'ssh', 'cache'] as FilterKind[]).map((f) => (
+              <button
+                key={f}
+                type="button"
+                onClick={() => setFilter(f)}
+                className="rounded-lg border px-2.5 py-1 text-xs font-medium capitalize cursor-pointer"
+                style={{
+                  backgroundColor: filter === f ? 'var(--accent-strong)' : 'var(--bg-elevated)',
+                  borderColor: filter === f ? 'var(--accent)' : 'var(--border-subtle)',
+                  color: filter === f ? '#fff' : 'var(--text-secondary)',
+                }}
+              >
+                {f === 'errors' ? 'Errors (' + failures + ')' : f}
+              </button>
+            ))}
+            <span className="ml-1 font-mono-code text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
+              {filtered.length} / {entries.length}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={visibleEntries.length === 0 || allExpanded}
+              onClick={expandAll}
+              className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <ChevronsUpDown className="h-3.5 w-3.5" /> Expand All
+            </button>
+            <button
+              type="button"
+              disabled={openIds.size === 0}
+              onClick={collapseAll}
+              className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <ChevronsDownUp className="h-3.5 w-3.5" /> Collapse All
+            </button>
+            <button
+              type="button"
+              onClick={() => void clearHistory()}
+              className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs hover:opacity-85 cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Clear
+            </button>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  function renderEntries() {
+    return (
+      <>
+        <div className="space-y-1.5">
+          {filtered.length === 0 ? (
+            <div className="py-8 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
+              {entries.length ? 'No matching calls.' : 'Waiting for the first tool call.'}
+              {entries.length > 0 && <button className="ml-2 underline" onClick={resetFilters}>Reset filters</button>}
+            </div>
+          ) : (
+            visibleEntries.map((summary) => (
+              <ActivityRow
+                key={summary.id}
+                summary={summary}
+                fullEntry={fullCache[summary.id]}
+                isOpen={openIds.has(summary.id)}
+                isLoadingFull={loadingIds.has(summary.id)}
+                onToggle={toggleOpen}
+                onLoadFull={(id) => void loadFullEntry(id)}
+                onCopy={(label, text) => void copyPayload(label, text)}
+              />
+            ))
+          )}
+        </div>
+        {filtered.length > limit && <button className="relay-button mx-auto mt-3" onClick={()=>setLimit(limit+50)}>Show more · {filtered.length-limit} remaining</button>}
+      </>
+    );
+  }
 
   return (
     <div className="space-y-4">
+      {renderFeedHeading()}
       {activeExecs.length > 0 && (
         <section
           className="rounded-xl border p-3.5"
@@ -617,114 +872,15 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
           </div>
         </section>
       )}
-      <section
-        className="rounded-xl border"
-        style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
-      >
-        <button
-          type="button"
-          onClick={() => setPerfExpanded((v) => !v)}
-          className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left cursor-pointer"
-        >
-          <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-            {perfExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-            MCP Tool Performance ({state.tools.length} Tools)
-          </span>
-          <div className="flex flex-wrap items-center gap-3 font-mono-code text-xs tabular-nums">
-            <span>Calls: <strong>{totals.calls}</strong></span>
-            <span style={{ color: totals.errors ? 'var(--danger)' : 'var(--text-secondary)' }}>
-              Errors: <strong>{totals.errors}</strong>
-            </span>
-            <span>Avg: <strong>{state.stats.avg_latency_ms}ms</strong></span>
-            <span>Payload: <strong>{formatBytes(totals.bytes)}</strong></span>
-            <span>
-              Tokens: <strong>{formatCount(totals.inTok + totals.outTok)}</strong> ({totalInFmt.text} / {totalOutFmt.text})
-            </span>
-          </div>
-        </button>
-
-        {perfExpanded && (
-          <div className="overflow-x-auto border-t px-4 py-3" style={{ borderColor: 'var(--border-subtle)' }}>
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
-                  <th className="py-2 pr-3">Tool</th>
-                  <th className="py-2 pr-3">Category</th>
-                  <th className="py-2 pr-3 text-right">Calls</th>
-                  <th className="py-2 pr-3 text-right">Errors</th>
-                  <th className="py-2 pr-3 text-right">Avg</th>
-                  <th className="py-2 pr-3 text-right">P95</th>
-                  <th className="py-2 pr-3 text-right">Max</th>
-                  <th className="py-2 pr-3 text-right">Payload</th>
-                  <th className="py-2 pr-3 text-right">In Tok</th>
-                  <th className="py-2 text-right">Out Tok</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-                {state.tools.map((t) => renderToolRow(t, state.tool_metrics.find((x) => x.name === t.name)))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      {renderPerformance()}
 
       <section
         className="rounded-xl border p-4"
         style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
       >
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(['all', 'ok', 'errors', 'approval', 'ssh', 'cache'] as FilterKind[]).map((f) => (
-              <button
-                key={f}
-                type="button"
-                onClick={() => setFilter(f)}
-                className="rounded-lg border px-2.5 py-1 text-xs font-medium capitalize cursor-pointer"
-                style={{
-                  backgroundColor: filter === f ? 'var(--accent-strong)' : 'var(--bg-elevated)',
-                  borderColor: filter === f ? 'var(--accent)' : 'var(--border-subtle)',
-                  color: filter === f ? '#fff' : 'var(--text-secondary)',
-                }}
-              >
-                {f}
-              </button>
-            ))}
-            <span className="ml-1 font-mono-code text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
-              {filtered.length} / {state.audit.length}
-            </span>
-          </div>
+        {renderSearch()}
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              disabled={visibleEntries.length === 0 || allExpanded}
-              onClick={expandAll}
-              className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer"
-              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-            >
-              <ChevronsUpDown className="h-3.5 w-3.5" /> Expand All
-            </button>
-            <button
-              type="button"
-              disabled={openIds.size === 0}
-              onClick={collapseAll}
-              className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer"
-              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-            >
-              <ChevronsDownUp className="h-3.5 w-3.5" /> Collapse All
-            </button>
-            <button
-              type="button"
-              onClick={() => void clearHistory()}
-              className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs hover:opacity-85 cursor-pointer"
-              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Clear
-            </button>
-          </div>
-        </div>
-
-        <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-6">
+        {advanced && <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
           <select
             value={toolFilter}
             onChange={(e) => setToolFilter(e.target.value)}
@@ -795,35 +951,8 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
             ))}
           </select>
 
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search args, paths, target, error..."
-            className="rounded-lg border px-3 py-1.5 text-xs"
-            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-          />
-        </div>
-
-        <div className="space-y-1.5">
-          {filtered.length === 0 ? (
-            <div className="py-8 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
-              No matching MCP tool executions.
-            </div>
-          ) : (
-            visibleEntries.map((summary) => (
-              <ActivityRow
-                key={summary.id}
-                summary={summary}
-                fullEntry={fullCache[summary.id]}
-                isOpen={openIds.has(summary.id)}
-                isLoadingFull={loadingIds.has(summary.id)}
-                onToggle={toggleOpen}
-                onLoadFull={(id) => void loadFullEntry(id)}
-                onCopy={(label, text) => void copyPayload(label, text)}
-              />
-            ))
-          )}
-        </div>
+        </div>}
+        {renderEntries()}
       </section>
     </div>
   );
