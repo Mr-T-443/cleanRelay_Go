@@ -65,7 +65,7 @@ export function ClientsView({ state, onNotify, onRefresh }: ClientsViewProps) {
       if (!q) return true;
       const hay = [
         c.id,
-        c.name,
+        c.name, c.service ?? "",
         c.version,
         c.remote,
         c.peer_addr ?? '',
@@ -140,7 +140,7 @@ export function ClientsView({ state, onNotify, onRefresh }: ClientsViewProps) {
                 title={active ? 'Active within last 5 minutes' : 'Idle'}
               />
               <h3 className="text-sm font-semibold tracking-tight">
-                {c.name || 'Anonymous MCP Client'}
+                {[c.service, c.name].filter(Boolean).join(' · ') || 'Anonymous MCP Client'}
                 {c.version && (
                   <span className="ml-1.5 font-mono-code text-xs font-normal" style={{ color: 'var(--text-muted)' }}>
                     v{c.version}

@@ -13,8 +13,9 @@ import {
   Trash2,
   WrapText,
 } from 'lucide-react';
+import { previewRequest, CommandPreview } from '../components/RequestPreview';
 import { SyntaxCode } from '../components/SyntaxCode';
-import { apiRequest, copyToClipboard, formatBytes, formatCount, prettyJSON, statusTone } from '../lib/api';
+import { apiRequest, copyToClipboard, formatBytes, formatCount, statusTone } from '../lib/api';
 import type { AuditEntry, DashboardState, ToolMetric, UsageMetrics } from '../types/api';
 
 interface ActivityViewProps {
@@ -24,7 +25,7 @@ interface ActivityViewProps {
 }
 
 type FilterKind = 'all' | 'ok' | 'errors' | 'approval' | 'ssh' | 'cache';
-type DetailTab = 'overview' | 'request' | 'response' | 'raw';
+type DetailTab = 'overview' | 'request' | 'command' | 'response' | 'raw';
 
 function formatTokenCell(total: number, actual: number, estimated: number) {
   if (total === 0) return { text: '0', tag: '' };
@@ -124,6 +125,8 @@ const ActivityRow = memo(function ActivityRow({
   const [tab, setTab] = useState<DetailTab>('overview');
   const [wrap, setWrap] = useState(true);
   const entry = fullEntry ?? summary;
+  const preview = useMemo(() => previewRequest(isOpen ? entry.args : ''), [isOpen, entry.args]);
+  const requestText = tab === 'command' ? preview.command : preview.text;
   const tone = statusTone(entry.status);
   const tok = callTokens(entry.usage);
   const tAccent = toolAccent(entry.tool);
@@ -175,9 +178,9 @@ const ActivityRow = memo(function ActivityRow({
           >
             {entry.ssh_profile ? `ssh:${entry.ssh_profile}` : entry.device || 'local'}
           </span>
-          {entry.client_name && (
+          {(entry.from || entry.client_name) && (
             <span className="shrink-0 rounded bg-purple-500/15 px-1.5 py-0.5 text-[10px] text-purple-300">
-              {entry.client_name}
+              {entry.from === 'unknown' ? entry.client_name || 'unknown' : entry.from || entry.client_name}
             </span>
           )}
           <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
@@ -205,7 +208,7 @@ const ActivityRow = memo(function ActivityRow({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1">
-              {(['overview', 'request', 'response', 'raw'] as DetailTab[]).map((dt) => (
+              {(['overview', 'request', ...(preview.command ? ['command'] : []), 'response', 'raw'] as DetailTab[]).map((dt) => (
                 <button
                   key={dt}
                   type="button"
@@ -217,7 +220,7 @@ const ActivityRow = memo(function ActivityRow({
                     color: tab === dt ? '#fff' : 'var(--text-secondary)',
                   }}
                 >
-                  {dt}
+                  {dt === 'request' ? preview.format : dt}
                 </button>
               ))}
               {isLoadingFull && (
@@ -225,7 +228,7 @@ const ActivityRow = memo(function ActivityRow({
                   <Loader2 className="h-3 w-3 animate-spin" /> Loading full payload...
                 </span>
               )}
-              {summary.result_clipped && !fullEntry && !isLoadingFull && (
+              {(summary.args_clipped || summary.result_clipped) && !fullEntry && !isLoadingFull && (
                 <button
                   type="button"
                   onClick={() => onLoadFull(summary.id)}
@@ -252,8 +255,8 @@ const ActivityRow = memo(function ActivityRow({
                 type="button"
                 onClick={() =>
                   onCopy(
-                    tab === 'request' ? 'Request Arguments' : 'MCP Response',
-                    tab === 'request' ? prettyJSON(entry.args) : entry.result ?? prettyJSON(entry.args),
+                    tab === 'response' ? 'MCP Response' : 'Request',
+                    tab === 'response' ? entry.result ?? entry.error ?? '' : tab === 'raw' ? entry.args : requestText,
                   )
                 }
                 className="flex items-center gap-1 text-[11px] text-sky-400 hover:underline cursor-pointer"
@@ -273,6 +276,9 @@ const ActivityRow = memo(function ActivityRow({
           {tab === 'overview' && (
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5" style={{ color: 'var(--text-secondary)' }}>
+                <span>Task <strong>{entry.task_id}</strong></span>
+                <span>Model <strong>{entry.model_id || entry.usage?.model || 'unknown'}</strong></span>
+                <span>{entry.descrip}</span>
                 <span>Mode: <strong>{entry.mode}</strong></span>
                 {entry.decision && <span>Decision: <strong>{entry.decision}</strong></span>}
                 <span>Exec: <strong>{entry.exec_ms ?? 0}ms</strong></span>
@@ -319,9 +325,9 @@ const ActivityRow = memo(function ActivityRow({
 
               <div>
                 <div className="mb-1 font-semibold" style={{ color: 'var(--text-muted)' }}>
-                  Arguments
+                  Arguments · {preview.format}
                 </div>
-                <SyntaxCode text={prettyJSON(entry.args)} mode="json" wrap={wrap} maxHeightClass="max-h-56" />
+                <SyntaxCode text={preview.text} mode="raw" wrap={wrap} maxHeightClass="max-h-56" />
               </div>
 
               {entry.result && (
@@ -335,8 +341,9 @@ const ActivityRow = memo(function ActivityRow({
             </div>
           )}
 
+          {tab === 'command' && <CommandPreview command={preview.command} wrap={wrap} />}
           {tab === 'request' && (
-            <SyntaxCode text={prettyJSON(entry.args)} mode="json" wrap={wrap} maxHeightClass="max-h-[32rem]" />
+            <SyntaxCode text={preview.text} mode="raw" wrap={wrap} maxHeightClass="max-h-[32rem]" />
           )}
 
           {tab === 'response' && (
@@ -424,8 +431,8 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
     const q = query.trim().toLowerCase();
     return state.audit.filter((a) => {
       if (filter === 'ok' && a.status !== 'allowed' && a.status !== 'approved') return false;
-      if (filter === 'errors' && (a.status === 'allowed' || a.status === 'approved' || a.status === 'running')) return false;
-      if (filter === 'approval' && !['waiting_approval', 'approved', 'denied', 'blocked_safety'].includes(a.status)) return false;
+      if (filter === 'errors' && !['error', 'timeout'].includes(a.status)) return false;
+      if (filter === 'approval' && !['waiting_approval', 'approved', 'denied', 'blocked_safety', 'blocked_jail', 'blocked_readonly'].includes(a.status)) return false;
       if (filter === 'ssh' && !a.ssh_profile && !a.ssh_target && a.device === 'local') return false;
       if (filter === 'cache' && !a.cache_hit) return false;
       if (toolFilter !== 'all' && a.tool !== toolFilter) return false;
@@ -445,7 +452,7 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
           a.ssh_target ?? '',
           a.working_dir ?? '',
           a.session_id ?? '',
-          a.client_name ?? '',
+          a.client_name ?? '', a.from ?? '', a.task_id ?? '', a.model_id ?? '', a.descrip ?? '',
           (a.paths ?? []).join(' '),
           a.args,
         ]

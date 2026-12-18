@@ -121,7 +121,7 @@ export function OverviewView({
     {
       label: 'Error Rate',
       value: `${state.stats.error_rate_pct}%`,
-      sub: `${state.stats.total_errors} err · ${state.stats.safety_blocks} safe`,
+      sub: `${state.stats.total_errors} errors · ${state.stats.total_blocked} blocked · ${state.stats.total_denied} denied`,
       tone: state.stats.error_rate_pct > 5 ? 'var(--danger)' : 'var(--ok)',
     },
     {
@@ -324,7 +324,7 @@ export function OverviewView({
                   >
                     <div className="min-w-0">
                       <div className="truncate font-semibold">
-                        {c.name || 'MCP Client'}
+                        {c.service || c.name || 'MCP Client'}
                         {c.version ? ` v${c.version}` : ''}
                       </div>
                       <div className="truncate font-mono-code text-[11px]" style={{ color: 'var(--text-muted)' }}>

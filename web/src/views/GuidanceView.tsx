@@ -24,6 +24,10 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'delivered' | 'acknowledged'>('all');
   const [sending, setSending] = useState(false);
 
+  const services = new Map<string, number>();
+  for (const { service } of state.clients) {
+    if (service) services.set(service, (services.get(service) ?? 0) + 1);
+  }
   const inbox = state.inbox ?? { messages: [], counts: { pending: 0, delivered: 0, acknowledged: 0, total: 0 } };
   const filtered = inbox.messages.filter((m) => statusFilter === 'all' || m.status === statusFilter);
 
@@ -105,7 +109,8 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
               </h2>
               <p className="mt-0.5 text-xs" style={{ color: 'var(--text-muted)' }}>
                 Queue instructions, corrections, or feature requests without interrupting active work. Persists in
-                JSONL history across restarts and can target a specific MCP session.
+                JSONL history across restarts. Choose a service for rotating IPs. The next matching client receives it once.
+                Service names are inferred or self-reported and can include multiple chats. Use an exact session for private guidance.
               </p>
             </div>
           </div>
@@ -147,16 +152,23 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
               <select
                 value={targetSession}
                 onChange={(e) => setTargetSession(e.target.value)}
-                className="max-w-[210px] rounded-lg border px-2 py-1 font-mono-code text-xs"
+                className="max-w-full sm:max-w-[360px] rounded-lg border px-2 py-1 font-mono-code text-xs"
                 style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
                 title="Target a specific AI session or deliver to the next calling session"
               >
-                <option value="">Target: Any Active Session</option>
+                <option value="">Next call from any client</option>
+                <optgroup label="Next response across IPs">
+                  {[...services].sort().map(([name, count]) => (
+                    <option key={name} value={`service:${name}`}>{name} · {count} endpoints</option>
+                  ))}
+                </optgroup>
+                <optgroup label="Specific session or endpoint">
                 {state.clients.map((cl) => (
                   <option key={cl.id} value={cl.id}>
-                    {cl.name || cl.id.slice(0, 12)} ({cl.remote})
+                    {cl.service || cl.name || 'Unknown'} · {cl.remote} · {cl.id.slice(-8)} · {cl.last_tool || cl.last_method}
                   </option>
                 ))}
+                </optgroup>
               </select>
 
               <button
@@ -276,7 +288,7 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
                     )}
                     {m.target_session && (
                       <span className="rounded bg-purple-500/20 px-1.5 py-0.5 font-mono-code text-[10px] text-purple-300">
-                        target:{m.target_session.slice(0, 12)}
+                        target: {m.target_session}
                       </span>
                     )}
                   </div>

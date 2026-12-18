@@ -302,6 +302,7 @@ export interface CacheMetrics {
 }
 
 export interface ClientRecord {
+  service?: string;
   id: string;
   name: string;
   version: string;
@@ -561,6 +562,10 @@ export interface UsageMetrics {
 }
 
 export interface AuditEntry {
+  task_id?: string;
+  model_id?: string;
+  from?: string;
+  descrip?: string;
   id: string;
   ts: string;
   tool: string;
