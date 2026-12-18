@@ -594,3 +594,26 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
+
+// RegistrationHint groups a stateless OAuth integration across changing IPs.
+// Never include access tokens or redirect paths in client telemetry.
+func (m *Manager) RegistrationHint(r *http.Request) (string, string) {
+	token := ExtractToken(r, "")
+	if token == "" || SafeEqual(token, m.masterTokenSnapshot()) {
+		return "", ""
+	}
+	m.mu.RLock()
+	rec, ok := m.tokens[sha256Hex(token)]
+	client := m.clients[rec.ClientID]
+	m.mu.RUnlock()
+	if !ok || rec.Type != "access" || rec.ClientID == "" || (rec.Exp != 0 && rec.Exp <= time.Now().UnixMilli()) {
+		return "", ""
+	}
+	host := ""
+	if len(client.RedirectURIs) > 0 {
+		if u, err := url.Parse(client.RedirectURIs[0]); err == nil {
+			host = u.Hostname()
+		}
+	}
+	return sha256Hex(rec.ClientID)[:24], host
+}

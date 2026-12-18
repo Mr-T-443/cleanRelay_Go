@@ -89,7 +89,7 @@ func (s *Server) tryFastMCPPost(w http.ResponseWriter, r *http.Request) bool {
 		restoreRequestBody(r, bytes.Clone(buf.Bytes()))
 		return false
 	}
-	meta := extractRemoteMeta(r, "streamable-http")
+	meta := s.requestMeta(r, "streamable-http")
 	dm := &directCallMeta{
 		remote:  meta,
 		meta:    env.Params.Meta,

@@ -268,7 +268,7 @@ func (s *Server) HandleLegacySSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveWithMeta(w http.ResponseWriter, r *http.Request, transport string, h http.Handler) {
-	ctx := context.WithValue(r.Context(), remoteCtxKey, extractRemoteMeta(r, transport))
+	ctx := context.WithValue(r.Context(), remoteCtxKey, s.requestMeta(r, transport))
 	h.ServeHTTP(w, r.WithContext(ctx))
 }
 
@@ -280,6 +280,10 @@ func (s *Server) telemetryMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 			meta = remoteMeta{remote: "stdio", transport: "stdio", ingress: "Stdio"}
 		}
 		sid := s.recordSessionMeta(method, req, meta)
+		if sid != "" {
+			meta.sessionKey = sid
+			ctx = context.WithValue(ctx, remoteCtxKey, meta)
+		}
 		if s.hub.Enabled(telemetry.LevelDebug) {
 			s.hub.LogCtx(telemetry.LevelDebug, "MCP", telemetry.LogContext{
 				SessionID:  sid,

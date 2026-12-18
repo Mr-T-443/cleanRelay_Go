@@ -62,6 +62,10 @@ func TestOAuthPKCEAndTokens(t *testing.T) {
 
 	authed := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	authed.Header.Set("Authorization", "Bearer "+at)
+	id, host := mgr.RegistrationHint(authed)
+	if id == "" || id == at || id == cid || host != "127.0.0.1" {
+		t.Fatal("bad registration hint")
+	}
 	if !mgr.Authorized(authed, "") || !mgr.Authorized(httptest.NewRequest(http.MethodGet, "/mcp", nil), "master-secret") {
 		t.Fatal("expected valid tokens to authorize")
 	}
@@ -70,6 +74,9 @@ func TestOAuthPKCEAndTokens(t *testing.T) {
 	}
 	if n := mgr.RevokeAllTokens(); n < 2 {
 		t.Fatalf("expected >=2 revoked tokens, got %d", n)
+	}
+	if id, _ := mgr.RegistrationHint(authed); id != "" {
+		t.Fatal("revoked registration exposed")
 	}
 	if mgr.Authorized(authed, "") {
 		t.Fatal("expected revoked OAuth token to fail authorization")

@@ -140,7 +140,7 @@ export function ClientsView({ state, onNotify, onRefresh }: ClientsViewProps) {
                 title={active ? 'Active within last 5 minutes' : 'Idle'}
               />
               <h3 className="text-sm font-semibold tracking-tight">
-                {[c.service, c.name].filter(Boolean).join(' · ') || 'Anonymous MCP Client'}
+                {[...new Set([c.service, c.name].filter(Boolean))].join(' · ') || 'Anonymous MCP Client'}
                 {c.version && (
                   <span className="ml-1.5 font-mono-code text-xs font-normal" style={{ color: 'var(--text-muted)' }}>
                     v{c.version}

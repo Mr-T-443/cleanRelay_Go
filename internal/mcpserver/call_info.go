@@ -1,12 +1,14 @@
 package mcpserver
 
 import (
-	"cleanrelay/internal/telemetry"
 	"context"
 	"fmt"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"strings"
 	"time"
+
+	"cleanrelay/internal/telemetry"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const infoKey ctxKey = "call_info"
@@ -27,13 +29,7 @@ func invoke[T any](s *Server, ctx context.Context, tool string, info telemetry.C
 }
 
 func (s *Server) resolveCall(ctx context.Context, tool string, i telemetry.CallInfo) telemetry.CallInfo {
-	var meta map[string]any
-	if dm, _ := ctx.Value(directMetaCtxKey).(*directCallMeta); dm != nil {
-		meta = dm.meta
-	}
-	if req, _ := ctx.Value(reqCtxKey).(*mcp.CallToolRequest); req != nil && req.Params != nil {
-		meta = req.Params.GetMeta()
-	}
+	meta := requestFields(ctx)
 	field := func(key, v string) string {
 		if strings.TrimSpace(v) == "" {
 			v, _ = meta[key].(string)
@@ -59,29 +55,54 @@ func (s *Server) resolveCall(ctx context.Context, tool string, i telemetry.CallI
 	if i.ModelID == "" {
 		i.ModelID = "unknown"
 	}
-	i.From = resolveSource(field("from", i.From), s.hub.ClientForCall(s.sessionKey(ctx)))
+	client := s.hub.ClientForCall(s.sessionKey(ctx))
+	i.From = resolveSource(field("from", i.From), client)
+	if i.From == "unknown" && strings.HasPrefix(s.sessionKey(ctx), "oauth:") && client.Service != "" {
+		i.From = client.Service
+	}
 	return i
 }
 
 // Attribution is a display and routing hint, never an authentication factor.
 func resolveSource(declared string, c telemetry.ClientRecord) string {
-	for _, value := range []string{declared, c.Origin, c.UserAgent, c.Name, c.Hostname} {
-		low := strings.ToLower(value)
-		for _, pair := range services {
-			if strings.Contains(low, pair.signal) {
-				return pair.name
-			}
+	if declared != "" && !strings.EqualFold(declared, "unknown") {
+		if canonical := serviceSignal(declared); canonical != "" {
+			return canonical
 		}
-	}
-	if declared != "" {
 		return declared
 	}
+	for _, value := range []string{c.Origin, c.UserAgent, c.Name, c.Hostname} {
+		if name := serviceSignal(value); name != "" {
+			return name
+		}
+	}
 	return "unknown"
+}
+
+func serviceSignal(value string) string {
+	low := strings.ToLower(value)
+	for _, pair := range services {
+		if strings.Contains(low, pair.signal) {
+			return pair.name
+		}
+	}
+	return ""
 }
 
 var services = []struct{ signal, name string }{
 	{"codex", "Codex"}, {"claude-code", "Claude Code"}, {"claude code", "Claude Code"}, {"claude_cli", "Claude Code"},
 	{"gemini-cli", "Gemini CLI"}, {"gemini cli", "Gemini CLI"}, {"chatgpt", "chatgpt.com"}, {"openai", "OpenAI"},
-	{"claude.ai", "claude.ai"}, {"claude", "Claude"}, {"anthropic", "Anthropic"}, {"gemini", "gemini.google.com"},
+	{"claude.ai", "claude.ai"}, {"claude.com", "claude.com"}, {"claude", "Claude"}, {"anthropic", "Anthropic"}, {"gemini", "gemini.google.com"},
 	{"cursor", "Cursor"}, {"copilot", "GitHub Copilot"}, {"vscode", "VS Code"}, {"windsurf", "Windsurf"},
+}
+
+func requestFields(ctx context.Context) map[string]any {
+	var meta map[string]any
+	if dm, _ := ctx.Value(directMetaCtxKey).(*directCallMeta); dm != nil {
+		meta = dm.meta
+	}
+	if req, _ := ctx.Value(reqCtxKey).(*mcp.CallToolRequest); req != nil && req.Params != nil {
+		meta = req.Params.GetMeta()
+	}
+	return meta
 }

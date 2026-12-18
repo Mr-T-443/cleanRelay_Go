@@ -13,21 +13,22 @@ import (
 )
 
 var (
-	hdrKeyCFIP        = http.CanonicalHeaderKey("Cf-Connecting-Ip")
-	hdrKeyCFRay       = http.CanonicalHeaderKey("Cf-Ray")
-	hdrKeyCFCountry   = http.CanonicalHeaderKey("Cf-Ipcountry")
-	hdrKeyXFF         = http.CanonicalHeaderKey("X-Forwarded-For")
-	hdrKeyTSFunnel    = http.CanonicalHeaderKey("Tailscale-Funnel-Request")
-	hdrKeyTSUser      = http.CanonicalHeaderKey("Tailscale-User-Login")
-	hdrKeyMCPSessID   = http.CanonicalHeaderKey("Mcp-Session-Id")
-	hdrKeyMCPProto    = http.CanonicalHeaderKey("Mcp-Protocol-Version")
-	hdrKeyUserAgent   = http.CanonicalHeaderKey("User-Agent")
-	hdrKeyOrigin      = http.CanonicalHeaderKey("Origin")
-	tsV4Range         = netip.MustParsePrefix("100.64.0.0/10")
-	tsV6Range         = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	hdrKeyCFIP      = http.CanonicalHeaderKey("Cf-Connecting-Ip")
+	hdrKeyCFRay     = http.CanonicalHeaderKey("Cf-Ray")
+	hdrKeyCFCountry = http.CanonicalHeaderKey("Cf-Ipcountry")
+	hdrKeyXFF       = http.CanonicalHeaderKey("X-Forwarded-For")
+	hdrKeyTSFunnel  = http.CanonicalHeaderKey("Tailscale-Funnel-Request")
+	hdrKeyTSUser    = http.CanonicalHeaderKey("Tailscale-User-Login")
+	hdrKeyMCPSessID = http.CanonicalHeaderKey("Mcp-Session-Id")
+	hdrKeyMCPProto  = http.CanonicalHeaderKey("Mcp-Protocol-Version")
+	hdrKeyUserAgent = http.CanonicalHeaderKey("User-Agent")
+	hdrKeyOrigin    = http.CanonicalHeaderKey("Origin")
+	tsV4Range       = netip.MustParsePrefix("100.64.0.0/10")
+	tsV6Range       = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 )
 
 type remoteMeta struct {
+	service       string
 	remote        string
 	peerAddr      string
 	transport     string
@@ -170,7 +171,14 @@ func (m remoteMeta) toClientUpdate(name, ver, proto, method, tool string, caps [
 	if proto == "" {
 		proto = m.protocol
 	}
-	return telemetry.ClientUpdate{
+	service := m.service
+	if service == "" {
+		service = resolveSource("", telemetry.ClientRecord{Name: name, Origin: m.origin, UserAgent: m.userAgent})
+	}
+	if service == "unknown" {
+		service = ""
+	}
+	return telemetry.ClientUpdate{Service: service,
 		Name:          name,
 		Version:       ver,
 		Protocol:      proto,
@@ -223,4 +231,22 @@ func appendMapKeysPrefixed(dst []string, prefix string, m map[string]any) []stri
 		dst = append(dst, prefix+k)
 	}
 	return dst
+}
+
+func (s *Server) requestMeta(r *http.Request, transport string) remoteMeta {
+	m := extractRemoteMeta(r, transport)
+	if strings.HasPrefix(m.sessionKey, "oauth:") || strings.HasPrefix(m.sessionKey, "service:") {
+		m.sessionKey = "session:" + m.sessionKey
+	}
+	if s.auth == nil {
+		return m
+	}
+	id, host := s.auth.RegistrationHint(r)
+	if id != "" {
+		m.service = serviceSignal(host)
+		if strings.TrimSpace(firstHeader(r.Header, hdrKeyMCPSessID)) == "" {
+			m.sessionKey = "oauth:" + id
+		}
+	}
+	return m
 }

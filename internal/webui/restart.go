@@ -36,9 +36,13 @@ func (s *Server) handleRestartTunnel(w http.ResponseWriter, r *http.Request) {
 	s.requestRestart(w, r, false, true)
 }
 
+func (s *Server) restartSupported(relay, network bool, provider string) bool {
+	return (!relay || s.restart != nil) && (!network || provider != "")
+}
+
 func (s *Server) requestRestart(w http.ResponseWriter, r *http.Request, relay, network bool) {
 	provider := restartProvider(s.publicURL, s.tunnel.State())
-	if (relay && s.restart == nil) || (network && provider == "") {
+	if !s.restartSupported(relay, network, provider) {
 		writeJSON(w, 409, map[string]string{"error": "Restart unavailable for this configuration"})
 		return
 	}

@@ -48,6 +48,7 @@ type ClientRecord struct {
 
 // ClientUpdate carries optional incremental metadata observed on an MCP request or handshake.
 type ClientUpdate struct {
+	Service       string
 	Name          string
 	Version       string
 	Protocol      string
@@ -141,7 +142,7 @@ func (h *Hub) tryBumpClientFast(id string, u ClientUpdate, nowNs int64) bool {
 }
 
 func clientMetaNeedsUpdate(rec ClientRecord, u ClientUpdate) bool {
-	if stringFieldNeedsUpdate(rec.Name, u.Name) ||
+	if stringFieldNeedsUpdate(rec.Service, u.Service) || stringFieldNeedsUpdate(rec.Name, u.Name) ||
 		stringFieldNeedsUpdate(rec.Version, u.Version) ||
 		stringFieldNeedsUpdate(rec.Protocol, u.Protocol) ||
 		stringFieldNeedsUpdate(rec.Transport, u.Transport) ||
@@ -170,7 +171,8 @@ func stringFieldNeedsUpdate(cur, next string) bool {
 }
 
 func applyClientUpdate(rec *ClientRecord, u ClientUpdate) bool {
-	pairs := [12][2]*string{
+	pairs := [...][2]*string{
+		{&rec.Service, &u.Service},
 		{&rec.Name, &u.Name}, {&rec.Version, &u.Version}, {&rec.Protocol, &u.Protocol},
 		{&rec.Transport, &u.Transport}, {&rec.PeerAddr, &u.PeerAddr}, {&rec.Ingress, &u.Ingress},
 		{&rec.UserAgent, &u.UserAgent}, {&rec.Origin, &u.Origin}, {&rec.Country, &u.Country},

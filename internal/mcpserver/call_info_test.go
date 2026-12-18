@@ -1,7 +1,10 @@
 package mcpserver
 
 import (
+	"cleanrelay/internal/inbox"
 	"cleanrelay/internal/telemetry"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -37,5 +40,36 @@ func TestServiceSignals(t *testing.T) {
 		if got := resolveSource("", telemetry.ClientRecord{UserAgent: sig}); got != want {
 			t.Errorf("%s: %s", sig, got)
 		}
+	}
+}
+
+func TestGuidanceAcrossHTTPNodes(t *testing.T) {
+	s, _ := newTestMCPServer(t)
+	q := inbox.New(nil, nil)
+	s.SetInbox(q)
+	if _, err := q.EnqueueForSession("pause-work", "instruction", "normal", "service:chatgpt.com"); err != nil {
+		t.Fatal(err)
+	}
+	call := func(ip, agent string) string {
+		r := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"."}}}`))
+		r.RemoteAddr = ip + ":1234"
+		r.Header.Set("User-Agent", agent)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		s.HandleHTTPMCP(w, r)
+		if w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		return w.Body.String()
+	}
+	if strings.Contains(call("192.0.2.1", "Claude Code"), "pause-work") {
+		t.Fatal("wrong recipient")
+	}
+	if !strings.Contains(call("192.0.2.2", "ChatGPT"), "pause-work") {
+		t.Fatal("missing delivery")
+	}
+	if strings.Contains(call("192.0.2.3", "ChatGPT"), "pause-work") {
+		t.Fatal("duplicate delivery")
 	}
 }

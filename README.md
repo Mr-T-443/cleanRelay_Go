@@ -66,6 +66,28 @@ make release
 
 ---
 
+## Activity and guidance
+
+Open **MCP Activity** and expand a call for an Hjson preview. **Command** shows a decoded Bash command when a single `cmd` is available. **Raw** shows the recorded request and response, subject to redaction. Preview formatting never changes the executed request. Oversized, clipped, or unsupported previews fall back to the recorded text.
+
+All seven tools accept optional `task_id`, `model_id`, `from`, and `descrip` strings in arguments or request `_meta`. For example, a client can send
+
+```json
+{"name":"read","arguments":{"path":"README.md","task_id":"inspect-readme","from":"Codex","descrip":"Check the documented startup flags."}}
+```
+
+Tool results include the four fields in `result._meta`. The relay generates missing task names and descriptions and uses `unknown` for undisclosed model IDs or unresolved clients. Some clients hide response metadata or cache their tool schemas. Reconnect after upgrading.
+
+For **Live Guidance**, choose a service to deliver once on the next matching successful response across IPs. Choose an individual endpoint to narrow delivery. Stateless OAuth clients share a connection label across IPs for each registration. Without an explicit session or OAuth registration the fallback is transport and IP. A service, registration, or IP can cover several conversations. These labels are routing hints. Keep sensitive data out of guidance.
+
+Dashboard errors count tool errors and timeouts. Policy blocks and denials have separate counters. A command returning a nonzero shell exit status can still be a successful execution of the MCP tool.
+
+## Restart controls
+
+**Overview** offers an authenticated CleanRelay restart for fixed-port Linux HTTP processes with /proc mounted. Stdio, random ports, and startup token rotation disable it. Restart re-executes the current process image with its original arguments, disconnecting active tools and terminals. Use the service manager to deploy a replacement binary.
+
+A running Cloudflare tunnel restarts with the relay. Quick Tunnel URLs can change. A configured `.ts.net` public URL enables Tailscale controls. **Restart Both** restarts tailscaled first and then the relay. This requires existing noninteractive systemd permission for tailscaled.service and can interrupt other tailnet connections. No privileges are granted automatically.
+
 ## CLI Flags
 
 ```text

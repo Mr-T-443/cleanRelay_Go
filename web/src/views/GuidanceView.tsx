@@ -110,7 +110,7 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
               <p className="mt-0.5 text-xs" style={{ color: 'var(--text-muted)' }}>
                 Queue instructions, corrections, or feature requests without interrupting active work. Persists in
                 JSONL history across restarts. Choose a service for rotating IPs. The next matching client receives it once.
-                Service names are inferred or self-reported and can include multiple chats. Use an exact session for private guidance.
+                Service names are inferred or self-reported and can include multiple chats. An OAuth connection or shared IP can also represent several chats. Avoid sending secrets.
               </p>
             </div>
           </div>
@@ -162,10 +162,10 @@ export function GuidanceView({ state, onNotify, onRefresh }: GuidanceViewProps) 
                     <option key={name} value={`service:${name}`}>{name} · {count} endpoints</option>
                   ))}
                 </optgroup>
-                <optgroup label="Specific session or endpoint">
+                <optgroup label="Specific session, OAuth connection or endpoint">
                 {state.clients.map((cl) => (
                   <option key={cl.id} value={cl.id}>
-                    {cl.service || cl.name || 'Unknown'} · {cl.remote} · {cl.id.slice(-8)} · {cl.last_tool || cl.last_method}
+                    {cl.service || cl.name || 'Unknown'} · {cl.id.startsWith('oauth:') ? 'OAuth connection' : cl.remote} · {cl.id.slice(-8)} · {cl.last_tool || cl.last_method}
                   </option>
                 ))}
                 </optgroup>

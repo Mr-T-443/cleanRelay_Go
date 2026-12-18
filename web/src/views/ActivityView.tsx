@@ -13,7 +13,8 @@ import {
   Trash2,
   WrapText,
 } from 'lucide-react';
-import { previewRequest, CommandPreview } from '../components/RequestPreview';
+import { previewRequest } from '../lib/preview';
+import { CommandPreview } from '../components/RequestPreview';
 import { SyntaxCode } from '../components/SyntaxCode';
 import { apiRequest, copyToClipboard, formatBytes, formatCount, statusTone } from '../lib/api';
 import type { AuditEntry, DashboardState, ToolMetric, UsageMetrics } from '../types/api';
@@ -207,7 +208,7 @@ const ActivityRow = memo(function ActivityRow({
           style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {(['overview', 'request', ...(preview.command ? ['command'] : []), 'response', 'raw'] as DetailTab[]).map((dt) => (
                 <button
                   key={dt}
@@ -398,7 +399,7 @@ export function ActivityView({ state, onNotify, onRefresh }: ActivityViewProps) 
       if (a.device) devices.add(a.device);
       if (a.ssh_profile) sshProfiles.add(a.ssh_profile);
       if (a.session_id) {
-        sessions.set(a.session_id, a.client_name ? `${a.client_name} (${a.session_id.slice(0, 10)})` : a.session_id);
+        sessions.set(a.session_id, `${a.from && a.from !== 'unknown' ? a.from : a.client_name || 'Client'} · ${a.session_id.slice(-12)}`);
       }
       if (a.working_dir) projects.add(a.working_dir);
     }
