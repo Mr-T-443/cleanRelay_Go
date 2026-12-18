@@ -16,6 +16,10 @@ const infoKey ctxKey = "call_info"
 func invoke[T any](s *Server, ctx context.Context, tool string, info telemetry.CallInfo, in T, fn func(context.Context, T) (*mcp.CallToolResult, any, error)) (*mcp.CallToolResult, any, error) {
 	info = s.resolveCall(ctx, tool, info)
 	result, out, err := fn(context.WithValue(ctx, infoKey, info), in)
+	if dm, _ := ctx.Value(directMetaCtxKey).(*directCallMeta); dm != nil && dm.fastRPC && result != nil && result.Meta == nil {
+		dm.info = info
+		return result, out, err
+	}
 	if result != nil {
 		if result.Meta == nil {
 			result.Meta = mcp.Meta{}

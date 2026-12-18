@@ -77,3 +77,50 @@ func TestManageStatusJSONParity(t *testing.T) {
 		t.Fatalf("appendManageStatusJSON mismatch:\ngot:  %s\nwant: %s", got, want)
 	}
 }
+
+func FuzzCallInfoRoundTrip(f *testing.F) {
+	f.Add("line\nwith \"quotes\"", "🎯", "Codex", "test \\ backslash")
+	f.Add("", "model", "claude.ai", "a\x00b")
+	f.Fuzz(func(t *testing.T, task, model, from, desc string) {
+		info := telemetry.CallInfo{TaskID: task, ModelID: model, From: from, Descrip: desc}
+		encoded := appendCallInfo([]byte(`{"id":1`), info)
+		var result struct {
+			Info telemetry.CallInfo `json:"_meta"`
+		}
+		if err := json.Unmarshal(append(encoded, '}'), &result); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ref telemetry.CallInfo
+		if err := json.Unmarshal(raw, &ref); err != nil || result.Info != ref {
+			t.Fatalf("bad result %q vs %q", result.Info, ref)
+		}
+		var in readInput
+		if parseReadInputFast(raw, &in) && in.CallInfo != ref {
+			t.Fatal("fast parser mismatch")
+		}
+	})
+}
+
+func TestFastMetadataParity(t *testing.T) {
+	raw := []byte(`{"model_id":"example","task_id":"run","from":"chatgpt.com","descrip":"inspect \"example\""}`)
+	var read readInput
+	var write writeInput
+	var search searchInput
+	var manage manageInput
+	var want telemetry.CallInfo
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	if !parseReadInputFast(raw, &read) || !parseWriteInputFast(raw, &write) || !parseSearchInputFast(raw, &search) || !parseManageInputFast(raw, &manage) {
+		t.Fatal("unexpected fallback")
+	}
+	for _, info := range []telemetry.CallInfo{read.CallInfo, write.CallInfo, search.CallInfo, manage.CallInfo} {
+		if info != want {
+			t.Fatal(info)
+		}
+	}
+}

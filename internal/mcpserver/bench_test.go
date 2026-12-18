@@ -88,3 +88,21 @@ func BenchmarkMCPBatchReadParallel(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkAttributedRead exercises the complete JSON-RPC handler, including
+// the optional fields sent by clients that honor the server instructions.
+func BenchmarkAttributedRead(b *testing.B) {
+	srv := newBenchServer(b)
+	payload := []byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.go","from":"Codex","model_id":"test-model","task_id":"inspect-sample","descrip":"Inspect the Go example."}}}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		r := httptest.NewRequest("POST", "/mcp", bytes.NewReader(payload))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		srv.HandleHTTPMCP(w, r)
+		if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte("hello")) || !bytes.Contains(w.Body.Bytes(), []byte("inspect-sample")) {
+			b.Fatal(w.Body.String())
+		}
+	}
+}

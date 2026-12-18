@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestCallInfo(t *testing.T) {
+func TestCallInfoSchema(t *testing.T) {
 	s, _ := newTestMCPServer(t)
 	list := rpcPost(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	for _, v := range list["result"].(map[string]any)["tools"].([]any) {
@@ -20,6 +20,10 @@ func TestCallInfo(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestCallInfo(t *testing.T) {
+	s, _ := newTestMCPServer(t)
 	resp := rpcPost(t, s, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":".","task_id":"check","from":"claude-code","descrip":"Check files."},"_meta":{"model":"test-1"}}}`)
 	meta := resp["result"].(map[string]any)["_meta"].(map[string]any)
 	if meta["task_id"] != "check" || meta["from"] != "Claude Code" || meta["model_id"] != "test-1" || meta["descrip"] != "Check files." {

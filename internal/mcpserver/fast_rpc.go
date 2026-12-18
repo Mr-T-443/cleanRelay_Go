@@ -36,6 +36,7 @@ type directCallMeta struct {
 	rawArgs    json.RawMessage
 	fastRPC    bool
 	textPrefix string
+	info       telemetry.CallInfo
 }
 
 type fastRPCEnvelope struct {
@@ -103,7 +104,7 @@ func (s *Server) tryFastMCPPost(w http.ResponseWriter, r *http.Request) bool {
 		restoreRequestBody(r, bytes.Clone(buf.Bytes()))
 		return false
 	}
-	writeFastRPCResult(w, env.ID, dm.textPrefix, res)
+	writeFastRPCResult(w, env.ID, dm, res)
 	return true
 }
 
@@ -302,10 +303,10 @@ func (s *Server) recordFastToolSession(meta remoteMeta, toolName string) {
 	}
 }
 
-func writeFastRPCResult(w http.ResponseWriter, id json.RawMessage, textPrefix string, res *mcp.CallToolResult) {
+func writeFastRPCResult(w http.ResponseWriter, id json.RawMessage, dm *directCallMeta, res *mcp.CallToolResult) {
 	buf := rpcBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	out := encodeFastRPCResponse(buf.AvailableBuffer(), id, textPrefix, res)
+	out := encodeFastRPCResponse(buf.AvailableBuffer(), id, dm, res)
 	h := w.Header()
 	h["Content-Type"] = hdrJSONBytes
 	if len(out) > 2048 {
@@ -317,7 +318,7 @@ func writeFastRPCResult(w http.ResponseWriter, id json.RawMessage, textPrefix st
 	recycleRPCBuf(buf)
 }
 
-func encodeFastRPCResponse(dst []byte, id json.RawMessage, textPrefix string, res *mcp.CallToolResult) []byte {
+func encodeFastRPCResponse(dst []byte, id json.RawMessage, dm *directCallMeta, res *mcp.CallToolResult) []byte {
 	dst = append(dst, `{"jsonrpc":"2.0","id":`...)
 	dst = append(dst, bytes.TrimSpace(id)...)
 	dst = append(dst, `,"result":{"content":[`...)
@@ -331,8 +332,8 @@ func encodeFastRPCResponse(dst []byte, id json.RawMessage, textPrefix string, re
 			dst = append(dst, ',')
 		}
 		dst = append(dst, `{"type":"text","text":"`...)
-		if first && textPrefix != "" && !res.IsError {
-			dst = appendFastJSONStringBody(dst, textPrefix)
+		if first && dm.textPrefix != "" && !res.IsError {
+			dst = appendFastJSONStringBody(dst, dm.textPrefix)
 			dst = append(dst, `\n`...)
 		}
 		dst = appendFastJSONStringBody(dst, tc.Text)
@@ -340,12 +341,7 @@ func encodeFastRPCResponse(dst []byte, id json.RawMessage, textPrefix string, re
 		first = false
 	}
 	dst = append(dst, ']')
-	if len(res.Meta) > 0 {
-		if meta, err := json.Marshal(res.Meta); err == nil {
-			dst = append(dst, `,"_meta":`...)
-			dst = append(dst, meta...)
-		}
-	}
+	dst = appendResultMeta(dst, dm.info, res.Meta)
 	if res.IsError {
 		dst = append(dst, `,"isError":true`...)
 	}
@@ -444,4 +440,32 @@ func recycleRPCBuf(buf *bytes.Buffer) {
 	if buf.Cap() <= 256*1024 {
 		rpcBufPool.Put(buf)
 	}
+}
+
+// Match SDK result._meta without allocating a map on direct HTTP calls.
+func appendCallInfo(dst []byte, info telemetry.CallInfo) []byte {
+	dst = append(dst, `,"_meta":{"task_id":`...)
+	dst = appendFastJSONString(dst, info.TaskID)
+	dst = append(dst, `,"model_id":`...)
+	dst = appendFastJSONString(dst, info.ModelID)
+	dst = append(dst, `,"from":`...)
+	dst = appendFastJSONString(dst, info.From)
+	dst = append(dst, `,"descrip":`...)
+	dst = appendFastJSONString(dst, info.Descrip)
+	return append(dst, '}')
+}
+
+func appendResultMeta(dst []byte, info telemetry.CallInfo, fields mcp.Meta) []byte {
+	if info.TaskID != "" {
+		return appendCallInfo(dst, info)
+	}
+	if len(fields) == 0 {
+		return dst
+	}
+	meta, err := json.Marshal(fields)
+	if err != nil {
+		return dst
+	}
+	dst = append(dst, `,"_meta":`...)
+	return append(dst, meta...)
 }

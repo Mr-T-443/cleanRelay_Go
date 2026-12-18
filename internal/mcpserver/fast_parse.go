@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"cleanrelay/internal/telemetry"
 )
 
 // parseFastEnvelopeNoReflect parses a standard JSON-RPC 2.0 tools/call envelope without reflection.
@@ -163,7 +165,7 @@ func applyReadInputScalar(key, b []byte, pos int, dst *readInput) (int, bool) {
 		dst.Refresh = v
 		return n, ok
 	default:
-		return 0, false
+		return applyInfoField(key, b, pos, &dst.CallInfo)
 	}
 }
 
@@ -223,7 +225,7 @@ func applySearchInputScalar(key, b []byte, pos int, dst *searchInput) (int, bool
 		dst.MaxResults = v
 		return n, ok
 	default:
-		return 0, false
+		return applyInfoField(key, b, pos, &dst.CallInfo)
 	}
 }
 
@@ -264,7 +266,7 @@ func applyManageInputField(key, b []byte, pos int, dst *manageInput) (int, bool)
 		dst.Args = v
 		return n, ok
 	default:
-		return 0, false
+		return applyInfoField(key, b, pos, &dst.CallInfo)
 	}
 }
 
@@ -328,7 +330,7 @@ func applyWriteInputScalar(key, b []byte, pos int, dst *writeInput) (int, bool) 
 		dst.Diff = v
 		return n, ok
 	default:
-		return 0, false
+		return applyInfoField(key, b, pos, &dst.CallInfo)
 	}
 }
 
@@ -645,4 +647,25 @@ func skipRPCWS(b []byte, pos int) int {
 		pos++
 	}
 	return pos
+}
+
+func applyInfoField(key, b []byte, pos int, info *telemetry.CallInfo) (int, bool) {
+	var field *string
+	switch string(key) {
+	case "task_id":
+		field = &info.TaskID
+	case "model_id":
+		field = &info.ModelID
+	case "from":
+		field = &info.From
+	case "descrip":
+		field = &info.Descrip
+	default:
+		return 0, false
+	}
+	value, next, ok := parseRPCString(b, pos)
+	if ok {
+		*field = value
+	}
+	return next, ok
 }
