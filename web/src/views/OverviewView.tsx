@@ -86,12 +86,27 @@ export function OverviewView({
     }
   }
 
-  async function restartTunnel() {
+  async function restart(relay: boolean, network: boolean) {
+    const target = [relay && 'CleanRelay', network && state.restart_tunnel].filter(Boolean).join(' + ');
+    const warning = network && state.restart_tunnel === 'Tailscale'
+      ? 'All Tailscale connections on this host may briefly disconnect.'
+      : state.restart_tunnel === 'Cloudflare Quick Tunnel' ? 'The public URL may change.' : '';
+    if (!window.confirm(`Restart ${target}? ${relay ? 'Active tools and terminals may disconnect.' : ''} ${warning}`)) return;
     try {
-      await apiRequest('/api/tunnel/restart', {});
-      onNotify('Restarting Cloudflare tunnel...', 'info');
+      await apiRequest(relay ? '/api/service/restart' + (network ? '?tunnel=1' : '') : '/api/tunnel/restart', {});
+      onNotify(`Restart requested for ${target}`, 'info');
+      if (relay) {
+        for (let n = 0; n < 30; n++) {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          try {
+            const res = await fetch('/', { cache: 'no-store', signal: AbortSignal.timeout(2000) });
+            if (res.ok) { window.location.reload(); return; }
+          } catch { /* Listener still restarting. */ }
+        }
+        onNotify('Relay has not reconnected. Check service logs.', 'error');
+      } else onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Tunnel restart failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Restart failed', 'error');
     }
   }
 
@@ -360,7 +375,7 @@ export function OverviewView({
             <div className="mt-0.5 text-xs" style={{ color: 'var(--text-muted)' }}>
               Port <span className="font-mono-code">{state.connection_modes.port}</span>
               {state.connection_modes.dual_stack ? ' (IPv4+IPv6)' : ''}
-              {' · '}Tunnel: <strong>{state.tunnel.status}</strong>
+              {' · '}Tunnel: <strong>{state.restart_tunnel || state.tunnel.status}</strong>
               {state.connection_modes.stdio_enabled ? ' · Stdio Active' : ''}
             </div>
           </div>
@@ -380,16 +395,19 @@ export function OverviewView({
                 {c.name} <ExternalLink className="h-3 w-3" />
               </button>
             ))}
-            {state.tunnel.status !== 'disabled' && (
-              <button
-                type="button"
-                onClick={() => void restartTunnel()}
+            {[
+              { label: 'CleanRelay', relay: true, network: false, visible: state.restart_available },
+              { label: state.restart_tunnel, relay: false, network: true, visible: state.restart_tunnel },
+              { label: 'Both', relay: true, network: true, visible: state.restart_available && state.restart_tunnel === 'Tailscale' },
+            ].filter(item => item.visible).map(item => (
+              <button key={item.label} type="button"
+                onClick={() => void restart(item.relay, item.network)}
                 className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-85 cursor-pointer"
                 style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
               >
-                <RefreshCw className="h-3.5 w-3.5" /> Restart Tunnel
+                <RefreshCw className="h-3.5 w-3.5" /> Restart {item.label}
               </button>
-            )}
+            ))}
           </div>
         </div>
 

@@ -103,26 +103,28 @@ type Server struct {
 	loopHostPort string
 	loopV6Port   string
 	store        *config.Store
-	hub     *telemetry.Hub
-	cache   *cache.WorkspaceCache
-	gate    *gate.Manager
-	exec    *execx.Manager
-	tunnel  *tunnel.Manager
-	auth    *auth.Manager
-	mcp     *mcpserver.Server
-	safety    *safety.Evaluator
-	sys       *sysinfo.Collector
-	redactor   *security.Redactor
-	history    *history.Store
-	inbox      *inbox.Queue
-	lan        bool
-	stdio      bool
-	pprofOn    bool
-	publicURL  string
-	publicHost string
-	access     netinfo.AccessInfo
-	picking atomic.Bool
-	series  seriesRing
+	hub          *telemetry.Hub
+	cache        *cache.WorkspaceCache
+	gate         *gate.Manager
+	exec         *execx.Manager
+	tunnel       *tunnel.Manager
+	auth         *auth.Manager
+	mcp          *mcpserver.Server
+	safety       *safety.Evaluator
+	sys          *sysinfo.Collector
+	redactor     *security.Redactor
+	history      *history.Store
+	inbox        *inbox.Queue
+	lan          bool
+	stdio        bool
+	pprofOn      bool
+	publicURL    string
+	publicHost   string
+	access       netinfo.AccessInfo
+	restart      func()
+	restarting   atomic.Bool
+	picking      atomic.Bool
+	series       seriesRing
 
 	lanNetsMu sync.Mutex
 	lanCache  atomic.Pointer[cachedLANPrefixes]
@@ -342,6 +344,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/inbox/clear", s.handleClearInbox)
 	mux.HandleFunc("POST /api/project", s.handleSetProject)
 	mux.HandleFunc("POST /api/pick-folder", s.handlePickFolder)
+	mux.HandleFunc("POST /api/service/restart", s.handleServiceRestart)
 	mux.HandleFunc("POST /api/tunnel/restart", s.handleRestartTunnel)
 	mux.HandleFunc("POST /api/cache/refresh", s.handleRefreshCache)
 	mux.HandleFunc("POST /api/cache/clear", s.handleClearCache)
@@ -545,33 +548,35 @@ type connectionModesResponse struct {
 }
 
 type stateResponse struct {
-	StateVer          string                    `json:"state_ver"`
-	Version           string                    `json:"version"`
-	Settings          config.Settings           `json:"settings"`
-	ConnectionModes   connectionModesResponse   `json:"connection_modes"`
-	InstructionsChars int                       `json:"instructions_chars"`
-	InstructionsErr   string                    `json:"instructions_err"`
-	Platform          string                    `json:"platform"`
-	HostInfo          sysinfo.Snapshot          `json:"host_info"`
-	Runtime           sysinfo.RuntimeStats      `json:"runtime"`
-	Timeseries        []TelemetryPoint          `json:"timeseries"`
-	Tunnel            tunnel.State              `json:"tunnel"`
-	MCPURL            string                    `json:"mcp_url"`
-	Stats             telemetry.StatsSnapshot   `json:"stats"`
-	HistoryStats      history.Stats             `json:"history_stats"`
-	Inbox             inbox.Snapshot            `json:"inbox"`
-	Cache             cache.Metrics             `json:"cache"`
-	Clients           []telemetry.ClientRecord  `json:"clients"`
+	RestartAvailable  bool                       `json:"restart_available"`
+	RestartTunnel     string                     `json:"restart_tunnel"`
+	StateVer          string                     `json:"state_ver"`
+	Version           string                     `json:"version"`
+	Settings          config.Settings            `json:"settings"`
+	ConnectionModes   connectionModesResponse    `json:"connection_modes"`
+	InstructionsChars int                        `json:"instructions_chars"`
+	InstructionsErr   string                     `json:"instructions_err"`
+	Platform          string                     `json:"platform"`
+	HostInfo          sysinfo.Snapshot           `json:"host_info"`
+	Runtime           sysinfo.RuntimeStats       `json:"runtime"`
+	Timeseries        []TelemetryPoint           `json:"timeseries"`
+	Tunnel            tunnel.State               `json:"tunnel"`
+	MCPURL            string                     `json:"mcp_url"`
+	Stats             telemetry.StatsSnapshot    `json:"stats"`
+	HistoryStats      history.Stats              `json:"history_stats"`
+	Inbox             inbox.Snapshot             `json:"inbox"`
+	Cache             cache.Metrics              `json:"cache"`
+	Clients           []telemetry.ClientRecord   `json:"clients"`
 	Tools             []mcpserver.ToolDescriptor `json:"tools"`
-	ToolMetrics       []telemetry.ToolMetric    `json:"tool_metrics"`
+	ToolMetrics       []telemetry.ToolMetric     `json:"tool_metrics"`
 	Sessions          int                        `json:"sessions"`
 	Execs             []execx.SessionSnapshot    `json:"execs"`
 	ActiveExecs       []execx.ActiveExec         `json:"active_execs"`
 	Pending           []gate.PendingRequest      `json:"pending"`
-	ApprovalRules     []gate.SessionRule        `json:"approval_rules"`
-	Audit             []telemetry.AuditEntry    `json:"audit"`
-	SafetyEvents      []telemetry.SafetyEvent   `json:"safety_events"`
-	Logs              []telemetry.LogEntry      `json:"logs"`
+	ApprovalRules     []gate.SessionRule         `json:"approval_rules"`
+	Audit             []telemetry.AuditEntry     `json:"audit"`
+	SafetyEvents      []telemetry.SafetyEvent    `json:"safety_events"`
+	Logs              []telemetry.LogEntry       `json:"logs"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -782,6 +787,7 @@ func (s *Server) buildStateResponse(ver string, tun tunnel.State, histStats hist
 		inboxSnap = s.inbox.Snapshot()
 	}
 	return stateResponse{
+		RestartAvailable: s.restart != nil, RestartTunnel: restartProvider(s.publicURL, tun),
 		StateVer:          ver,
 		Version:           mcpserver.ServerVersion,
 		Settings:          s.store.Redacted(),
@@ -899,7 +905,9 @@ func (s *Server) writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, evTy
 }
 
 func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Mode config.PermissionMode `json:"mode"` }
+	var body struct {
+		Mode config.PermissionMode `json:"mode"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
@@ -1008,7 +1016,9 @@ func (s *Server) currentMCPURL() string {
 }
 
 func (s *Server) handleSetProject(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Path string `json:"path"` }
+	var body struct {
+		Path string `json:"path"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
@@ -1052,12 +1062,6 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 		s.hub.Broadcast(telemetry.Event{Type: "cache_changed", Data: s.cache.Stats()})
 	}()
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "settings": s.store.Redacted()})
-}
-
-func (s *Server) handleRestartTunnel(w http.ResponseWriter, _ *http.Request) {
-	s.hub.Log(telemetry.LevelInfo, "TUN", "Restarting Cloudflare tunnel...")
-	s.tunnel.StartAsync()
-	writeJSON(w, http.StatusOK, map[string]any{"tunnel": s.tunnel.State()})
 }
 
 func (s *Server) handleRefreshCache(w http.ResponseWriter, _ *http.Request) {
@@ -1112,7 +1116,9 @@ func (s *Server) handleClearApprovalRules(w http.ResponseWriter, _ *http.Request
 }
 
 func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
-	var body struct{ ID string `json:"id"` }
+	var body struct {
+		ID string `json:"id"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
@@ -1467,4 +1473,3 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 		jsonBufPool.Put(buf)
 	}
 }
-

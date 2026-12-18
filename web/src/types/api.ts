@@ -659,6 +659,8 @@ export interface DashboardState {
   host_info: HostSnapshot;
   runtime: RuntimeStats;
   timeseries: TelemetryPoint[];
+  restart_available: boolean;
+  restart_tunnel: string;
   tunnel: TunnelState;
   mcp_url: string;
   stats: StatsSnapshot;

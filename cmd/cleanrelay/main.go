@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -168,7 +169,12 @@ func main() {
 		hub.Log(telemetry.LevelError, "SYS", "listen failed: %v", err)
 		os.Exit(1)
 	}
-	runServer(f, store, hub, ln, actualPort, dual)
+	if runServer(f, store, hub, ln, actualPort, dual) {
+		if err := syscall.Exec("/proc/self/exe", os.Args, os.Environ()); err != nil {
+			hub.Log(telemetry.LevelError, "SYS", "restart failed: %v", err)
+			os.Exit(1)
+		}
+	}
 }
 
 func handleEarlyCommands(f cliFlags, proj string) bool {
@@ -222,7 +228,7 @@ func loadStore(f cliFlags, proj string) (*config.Store, error) {
 	})
 }
 
-func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Listener, port int, dual bool) {
+func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Listener, port int, dual bool) bool {
 	if limit := sysinfo.ApplyAdaptiveMemoryLimit(); limit > 0 {
 		hub.Log(telemetry.LevelDebug, "SYS", "Adaptive GOMEMLIMIT=%dMB", limit/(1024*1024))
 	}
@@ -305,6 +311,10 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var restart atomic.Bool
+	if runtime.GOOS == "linux" && !f.stdio && !f.rotateToken && !f.randomPort && f.port > 0 {
+		uiSrv.SetRestart(func() { restart.Store(true); stop() })
+	}
 	go uiSrv.StartTelemetryLoop(ctx)
 	go func() {
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -342,6 +352,7 @@ func runServer(f cliFlags, store *config.Store, hub *telemetry.Hub, ln net.Liste
 	stSnap := hub.Stats()
 	hub.Log(telemetry.LevelInfo, "SYS", "Shutdown complete (calls=%d, errors=%d, terminals_stopped=%d, uptime=%ds)",
 		stSnap.TotalCalls, stSnap.TotalErrors, activeTerms, stSnap.UptimeSec)
+	return restart.Load()
 }
 
 func openHistoryStore(homeDir string, cfg config.HistoryConfig, scrub func(string) string, hub *telemetry.Hub, liveInbox *inbox.Queue) *history.Store {
